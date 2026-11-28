@@ -14,6 +14,7 @@
 | **Edge Relay Server** (`relay-server/`) | Go Native Edge Binary, Port 9200 UI, Mobile API Suite, Port 2000 TCP | 8 | **8** | **0** | 🟢 **100% Live-Verified** |
 | **Node Firmware** (`node-firmware/`) | ESP8266 / NodeMCU C++ Firmware Codebase (`esp8266_4m`) | 8 | **8** | **0** | 🟢 **100% Live-Verified** |
 | **GUI & PWA Platform** | 2D Blueprint, 3D Isometric, Appliance Customization, PWA & Mobile Drawer | 6 | **6** | **0** | 🟢 **100% Live-Verified** |
+| **Native Android App** (`android-app/`) | 100% Kotlin, Jetpack Compose, Material 3, Dynamic LAN/WAN IP, SSE Streaming | 6 | **6** | **0** | 🟢 **Ready for Android Studio** |
 
 ---
 
@@ -97,6 +98,11 @@ All firmware tasks (P0, P1, P2) are **fully implemented, compiled, and live-veri
   - Thread-safe sliding window rate limiter enforcing 10 attempts/min on `/api/v1/auth/login` and `/api/v1/mobile/login` with HTTP 429 flood protection.
 - [x] **RS-F6: Autonomous Edge Energy Analytics & Flash-Safe RAM Logging** *(Completed 2026-11-26)*
   - Background power integration engine, embedded SQLite `energy_history` and `energy_settings` tables, continuous 24h/7d/30d timeline endpoints, and full interactive UI parity in Smart Breaker. Verified live with browser subagent.
+- [x] **RS-F7: Real-Time OpenWrt Host Telemetry & Hardware Parity** *(Completed 2026-11-29)*
+  - Real hardware metric probe (`internal/sysmetrics`) reading directly from `/proc/loadavg`, `/proc/meminfo`, `/proc/uptime`, and `/mnt/web_apps` storage.
+  - Eliminated legacy fallback referencing Central Server (`192.168.1.10`, 20 Cores, 31.8 GB RAM); Relay Server now natively displays router specs: `192.168.1.2`, MediaTek MT7986A (4 Cores), 0.47 GB RAM, and 11.4 GB external USB storage.
+  - Aligned timezone handling and local formatting for `Asia/Kolkata` (IST +5:30).
+  - Quick Relays on Dashboard filtered strictly to online nodes with instant DOM toggle.
 
 ### Node Firmware Roadmap (`node-firmware/TODO.md`)
 - [ ] **NF-F1: mDNS Automatic Service Discovery (`_smarthome-receiver._tcp`)**
