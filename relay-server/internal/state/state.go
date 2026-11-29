@@ -1269,6 +1269,73 @@ func (sm *StateManager) CreateHome(name, address string) Home {
 	return h
 }
 
+func (sm *StateManager) UpdateHome(homeID int, name, description, timezone, address string) (Home, error) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	var h Home
+	idStr := strconv.Itoa(homeID)
+	if sm.database != nil {
+		rec, err := sm.database.UpdateHome(homeID, name, description, timezone, address)
+		if err != nil {
+			return h, err
+		}
+		h = Home{
+			ID:        idStr,
+			Name:      rec.Name,
+			Address:   rec.Address,
+			CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		}
+	} else {
+		h = Home{
+			ID:        idStr,
+			Name:      name,
+			Address:   address,
+			CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		}
+	}
+
+	found := false
+	for i, existing := range sm.homes {
+		if existing.ID == idStr || existing.ID == fmt.Sprintf("home-%d", homeID) || (homeID == 1 && existing.ID == "home-primary") {
+			sm.homes[i].Name = name
+			sm.homes[i].Address = address
+			h = sm.homes[i]
+			found = true
+			break
+		}
+	}
+	if !found {
+		sm.homes = append(sm.homes, h)
+	}
+	return h, nil
+}
+
+func (sm *StateManager) DeleteHome(homeID int) error {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	if homeID == 1 {
+		return errors.New("cannot delete default primary home (ID 1)")
+	}
+
+	if sm.database != nil {
+		if err := sm.database.DeleteHome(homeID); err != nil {
+			return err
+		}
+	}
+
+	idStr := strconv.Itoa(homeID)
+	var filtered []Home
+	for _, h := range sm.homes {
+		if h.ID != idStr && h.ID != fmt.Sprintf("home-%d", homeID) {
+			filtered = append(filtered, h)
+		}
+	}
+	sm.homes = filtered
+	return nil
+}
+
 func (sm *StateManager) CreateRoom(homeID int, name, floor, icon string) (Room, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()

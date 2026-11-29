@@ -1192,6 +1192,103 @@ func (db *DB) GetAllHomes() ([]HomeRecord, error) {
 	return homes, nil
 }
 
+func (db *DB) CreateHome(name, description, timezone, address string) (*HomeRecord, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	nowEpoch := float64(time.Now().Unix())
+	if timezone == "" {
+		timezone = "Asia/Kolkata"
+	}
+	res, err := db.Exec(`
+		INSERT INTO homes (name, description, timezone, address, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, name, description, timezone, address, nowEpoch, nowEpoch)
+	if err != nil {
+		return nil, err
+	}
+
+	id, _ := res.LastInsertId()
+	homeID := int(id)
+	db.LogAudit("HOME_CREATED", fmt.Sprintf("HOME-%d", homeID), fmt.Sprintf("Created home '%s' (ID %d)", name, homeID))
+
+	return &HomeRecord{
+		ID:          homeID,
+		Name:        name,
+		Description: description,
+		Timezone:    timezone,
+		Address:     address,
+		CreatedAt:   nowEpoch,
+		UpdatedAt:   nowEpoch,
+	}, nil
+}
+
+func (db *DB) UpdateHome(homeID int, name, description, timezone, address string) (*HomeRecord, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	nowEpoch := float64(time.Now().Unix())
+	query := "UPDATE homes SET updated_at = ?"
+	args := []any{nowEpoch}
+
+	if name != "" {
+		query += ", name = ?"
+		args = append(args, name)
+	}
+	if description != "" {
+		query += ", description = ?"
+		args = append(args, description)
+	}
+	if timezone != "" {
+		query += ", timezone = ?"
+		args = append(args, timezone)
+	}
+	if address != "" {
+		query += ", address = ?"
+		args = append(args, address)
+	}
+	query += " WHERE id = ?"
+	args = append(args, homeID)
+
+	_, err := db.Exec(query, args...)
+	if err != nil {
+		return nil, err
+	}
+
+	db.LogAudit("HOME_UPDATED", fmt.Sprintf("HOME-%d", homeID), fmt.Sprintf("Home #%d ('%s') updated", homeID, name))
+
+	return &HomeRecord{
+		ID:          homeID,
+		Name:        name,
+		Description: description,
+		Timezone:    timezone,
+		Address:     address,
+		UpdatedAt:   nowEpoch,
+	}, nil
+}
+
+func (db *DB) DeleteHome(homeID int) error {
+	if homeID == 1 {
+		return errors.New("cannot delete default primary home (ID 1)")
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	var nodeCount int
+	_ = db.QueryRow("SELECT COUNT(*) FROM nodes WHERE home_id = ?", homeID).Scan(&nodeCount)
+	if nodeCount > 0 {
+		return fmt.Errorf("cannot delete home because %d node(s) are currently assigned to it; move or unassign nodes first", nodeCount)
+	}
+
+	_, _ = db.Exec("DELETE FROM rooms WHERE home_id = ?", homeID)
+	_, err := db.Exec("DELETE FROM homes WHERE id = ?", homeID)
+	if err == nil {
+		db.LogAudit("HOME_DELETED", fmt.Sprintf("HOME-%d", homeID), fmt.Sprintf("Home #%d deleted", homeID))
+	}
+	return err
+}
+
 func (db *DB) GetRoomsByHome(homeID int) ([]RoomRecord, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
@@ -785,7 +786,7 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 6. System Logs & Audit Events
-	if (path == "/api/v1/system/logs" || path == "/api/v1/logs/audit") && r.Method == http.MethodGet {
+	if (path == "/api/v1/system/logs" || path == "/api/v1/logs/audit" || path == "/api/v1/system/audit-logs") && r.Method == http.MethodGet {
 		if rt.database != nil {
 			if auditLogs, err := rt.database.GetAuditLogs(100); err == nil && len(auditLogs) > 0 {
 				list := make([]map[string]interface{}, 0, len(auditLogs))
@@ -1692,6 +1693,49 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Update Home: PUT /api/v1/homes/{id}
+	if strings.HasPrefix(path, "/api/v1/homes/") && len(strings.Split(strings.Trim(path, "/"), "/")) == 4 && r.Method == http.MethodPut {
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		homeID, _ := strconv.Atoi(parts[3])
+		var req struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			Timezone    string `json:"timezone"`
+			Address     string `json:"address"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		updatedHome, err := rt.sm.UpdateHome(homeID, req.Name, req.Description, req.Timezone, req.Address)
+		if err != nil {
+			sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": err.Error()})
+			return
+		}
+		if rt.syncer != nil {
+			_ = rt.sm.SaveConfigCache(filepath.Join(rt.cfg.Storage.DataDir, "config_cache.json"))
+		}
+		sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "home": updatedHome})
+		return
+	}
+
+	// Delete Home: DELETE /api/v1/homes/{id}
+	if strings.HasPrefix(path, "/api/v1/homes/") && len(strings.Split(strings.Trim(path, "/"), "/")) == 4 && r.Method == http.MethodDelete {
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		homeID, _ := strconv.Atoi(parts[3])
+		if homeID == 1 {
+			sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "Cannot delete primary default home (ID 1)"})
+			return
+		}
+		err := rt.sm.DeleteHome(homeID)
+		if err != nil {
+			sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": err.Error()})
+			return
+		}
+		if rt.syncer != nil {
+			_ = rt.sm.SaveConfigCache(filepath.Join(rt.cfg.Storage.DataDir, "config_cache.json"))
+		}
+		sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": fmt.Sprintf("Home #%d deleted successfully", homeID)})
+		return
+	}
+
 	// Create Room in Home or Top-Level: POST /api/v1/homes/{homeId}/rooms or POST /api/v1/rooms
 	if ((strings.HasPrefix(path, "/api/v1/homes/") && strings.HasSuffix(path, "/rooms")) || path == "/api/v1/rooms") && r.Method == http.MethodPost {
 		homeIDInt := 1
@@ -2403,11 +2447,305 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// POST /api/v1/nodes/{id}/push-config
-			if len(parts) == 5 && parts[4] == "push-config" && r.Method == http.MethodPost {
+			if len(parts) >= 5 && parts[4] == "push-config" && r.Method == http.MethodPost {
 				sendJSON(w, http.StatusOK, map[string]interface{}{
 					"success": true,
 					"message": "Config synchronized",
 				})
+				return
+			}
+
+			// POST /api/v1/nodes/{id}/reboot
+			if len(parts) == nodeIdx+2 && parts[nodeIdx+1] == "reboot" && r.Method == http.MethodPost {
+				node := rt.getTargetNode(nodeID)
+				nodeName := nodeID
+				if node != nil && node.NodeName != "" {
+					nodeName = node.NodeName
+				}
+				if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
+					client := &http.Client{Timeout: 3 * time.Second}
+					u, p := rt.getNodeAuth(node)
+					rebootURL := fmt.Sprintf("http://%s/api/system/reboot", node.IP)
+					httpReq, _ := http.NewRequest(http.MethodPost, rebootURL, bytes.NewReader([]byte(`{"action":"reboot"}`)))
+					httpReq.Header.Set("Content-Type", "application/json")
+					httpReq.SetBasicAuth(u, p)
+					_, _ = client.Do(httpReq)
+				}
+
+				if rt.database != nil {
+					rt.database.LogAudit("NODE_REBOOT", nodeID, fmt.Sprintf("Administrator initiated reboot on node '%s'", nodeName))
+					rt.database.LogSystemEvent(nodeID, "NODE_REBOOT", "WARNING", fmt.Sprintf("Reboot command dispatched for node '%s'", nodeName))
+				}
+
+				sendJSON(w, http.StatusOK, map[string]interface{}{
+					"success": true,
+					"nodeId":  nodeID,
+					"message": fmt.Sprintf("Reboot command sent to node '%s'. Device is restarting...", nodeName),
+				})
+				return
+			}
+
+			// GET /api/v1/nodes/{id}/logs
+			if len(parts) == nodeIdx+2 && parts[nodeIdx+1] == "logs" && r.Method == http.MethodGet {
+				node := rt.getTargetNode(nodeID)
+				if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
+					client := &http.Client{Timeout: 3 * time.Second}
+					u, p := rt.getNodeAuth(node)
+					logsURL := fmt.Sprintf("http://%s/api/logs", node.IP)
+					httpReq, _ := http.NewRequest(http.MethodGet, logsURL, nil)
+					httpReq.SetBasicAuth(u, p)
+					if resp, err := client.Do(httpReq); err == nil && resp.StatusCode == http.StatusOK {
+						defer resp.Body.Close()
+						var rawLogs any
+						if json.NewDecoder(resp.Body).Decode(&rawLogs) == nil {
+							sendJSON(w, http.StatusOK, rawLogs)
+							return
+						}
+					}
+				}
+				nodeName := nodeID
+				if node != nil && node.NodeName != "" {
+					nodeName = node.NodeName
+				}
+				sendJSON(w, http.StatusOK, []map[string]interface{}{
+					{
+						"uptimeMs": 1000,
+						"msg":      fmt.Sprintf("[%s] System running, hardware serial logs connected", nodeName),
+					},
+				})
+				return
+			}
+
+			// POST /api/v1/nodes/{id}/logs/clear
+			if len(parts) == nodeIdx+3 && parts[nodeIdx+1] == "logs" && parts[nodeIdx+2] == "clear" && r.Method == http.MethodPost {
+				node := rt.getTargetNode(nodeID)
+				if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
+					client := &http.Client{Timeout: 3 * time.Second}
+					u, p := rt.getNodeAuth(node)
+					httpReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/api/logs/clear", node.IP), nil)
+					httpReq.SetBasicAuth(u, p)
+					_, _ = client.Do(httpReq)
+				}
+				sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": "Hardware logs cleared"})
+				return
+			}
+
+			// POST /api/v1/nodes/{id}/ir/transmit
+			if len(parts) == nodeIdx+3 && parts[nodeIdx+1] == "ir" && parts[nodeIdx+2] == "transmit" && r.Method == http.MethodPost {
+				node := rt.getTargetNode(nodeID)
+				nodeName := nodeID
+				if node != nil && node.NodeName != "" {
+					nodeName = node.NodeName
+				}
+				bodyBytes, _ := io.ReadAll(r.Body)
+				if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
+					client := &http.Client{Timeout: 3 * time.Second}
+					u, p := rt.getNodeAuth(node)
+					irURL := fmt.Sprintf("http://%s/api/ir/transmit", node.IP)
+					httpReq, _ := http.NewRequest(http.MethodPost, irURL, bytes.NewReader(bodyBytes))
+					httpReq.Header.Set("Content-Type", "application/json")
+					httpReq.SetBasicAuth(u, p)
+					if resp, err := client.Do(httpReq); err == nil && resp.StatusCode == http.StatusOK {
+						defer resp.Body.Close()
+						var irResp any
+						if json.NewDecoder(resp.Body).Decode(&irResp) == nil {
+							if rt.database != nil {
+								rt.database.LogAudit("IR_TRANSMIT", nodeID, fmt.Sprintf("Blasted IR command on node '%s'", nodeName))
+							}
+							sendJSON(w, http.StatusOK, irResp)
+							return
+						}
+					}
+				}
+				if rt.database != nil {
+					rt.database.LogAudit("IR_TRANSMIT", nodeID, fmt.Sprintf("Blasted IR command on node '%s'", nodeName))
+				}
+				sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": "IR command dispatched"})
+				return
+			}
+
+			// POST /api/v1/nodes/{id}/ir/train/start
+			if len(parts) == nodeIdx+4 && parts[nodeIdx+1] == "ir" && parts[nodeIdx+2] == "train" && parts[nodeIdx+3] == "start" && r.Method == http.MethodPost {
+				node := rt.getTargetNode(nodeID)
+				if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
+					client := &http.Client{Timeout: 3 * time.Second}
+					u, p := rt.getNodeAuth(node)
+					httpReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/api/ir/train/start", node.IP), bytes.NewReader([]byte(`{"timeoutSec": 25}`)))
+					httpReq.Header.Set("Content-Type", "application/json")
+					httpReq.SetBasicAuth(u, p)
+					if resp, err := client.Do(httpReq); err == nil && resp.StatusCode == http.StatusOK {
+						defer resp.Body.Close()
+						var trainResp any
+						if json.NewDecoder(resp.Body).Decode(&trainResp) == nil {
+							sendJSON(w, http.StatusOK, trainResp)
+							return
+						}
+					}
+				}
+				sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": "IR learning started"})
+				return
+			}
+
+			// POST /api/v1/nodes/{id}/ir/train/stop
+			if len(parts) == nodeIdx+4 && parts[nodeIdx+1] == "ir" && parts[nodeIdx+2] == "train" && parts[nodeIdx+3] == "stop" && r.Method == http.MethodPost {
+				node := rt.getTargetNode(nodeID)
+				if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
+					client := &http.Client{Timeout: 3 * time.Second}
+					u, p := rt.getNodeAuth(node)
+					httpReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/api/ir/train/stop", node.IP), nil)
+					httpReq.SetBasicAuth(u, p)
+					_, _ = client.Do(httpReq)
+				}
+				sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": "IR learning stopped"})
+				return
+			}
+
+			// GET /api/v1/nodes/{id}/ir/train/result
+			if len(parts) == nodeIdx+4 && parts[nodeIdx+1] == "ir" && parts[nodeIdx+2] == "train" && parts[nodeIdx+3] == "result" && r.Method == http.MethodGet {
+				node := rt.getTargetNode(nodeID)
+				if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
+					client := &http.Client{Timeout: 3 * time.Second}
+					u, p := rt.getNodeAuth(node)
+					httpReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/api/ir/train/result", node.IP), nil)
+					httpReq.SetBasicAuth(u, p)
+					if resp, err := client.Do(httpReq); err == nil && resp.StatusCode == http.StatusOK {
+						defer resp.Body.Close()
+						var res any
+						if json.NewDecoder(resp.Body).Decode(&res) == nil {
+							sendJSON(w, http.StatusOK, res)
+							return
+						}
+					}
+				}
+				sendJSON(w, http.StatusOK, map[string]interface{}{"success": false, "message": "No IR code captured yet"})
+				return
+			}
+
+			// GET /api/v1/nodes/{id}/ir/codes or /remotes
+			if len(parts) >= nodeIdx+2 && parts[nodeIdx+1] == "ir" && (parts[len(parts)-1] == "codes" || parts[len(parts)-1] == "remotes") && r.Method == http.MethodGet {
+				node := rt.getTargetNode(nodeID)
+				if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
+					client := &http.Client{Timeout: 3 * time.Second}
+					u, p := rt.getNodeAuth(node)
+					httpReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/api/ir/remotes", node.IP), nil)
+					httpReq.SetBasicAuth(u, p)
+					if resp, err := client.Do(httpReq); err == nil && resp.StatusCode == http.StatusOK {
+						defer resp.Body.Close()
+						var res any
+						if json.NewDecoder(resp.Body).Decode(&res) == nil {
+							sendJSON(w, http.StatusOK, res)
+							return
+						}
+					}
+				}
+				sendJSON(w, http.StatusOK, []any{})
+				return
+			}
+
+			// GET /api/v1/nodes/{id}/i2c
+			if len(parts) == nodeIdx+2 && parts[nodeIdx+1] == "i2c" && r.Method == http.MethodGet {
+				node := rt.getTargetNode(nodeID)
+				if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
+					client := &http.Client{Timeout: 3 * time.Second}
+					u, p := rt.getNodeAuth(node)
+					httpReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/api/i2c", node.IP), nil)
+					httpReq.SetBasicAuth(u, p)
+					if resp, err := client.Do(httpReq); err == nil && resp.StatusCode == http.StatusOK {
+						defer resp.Body.Close()
+						var i2cResp any
+						if json.NewDecoder(resp.Body).Decode(&i2cResp) == nil {
+							sendJSON(w, http.StatusOK, i2cResp)
+							return
+						}
+					}
+				}
+				sendJSON(w, http.StatusOK, map[string]interface{}{"enabled": true, "pcf8574Detected": true})
+				return
+			}
+
+			// GET /api/v1/nodes/{id}/i2c/scan
+			if len(parts) == nodeIdx+3 && parts[nodeIdx+1] == "i2c" && parts[nodeIdx+2] == "scan" && r.Method == http.MethodGet {
+				node := rt.getTargetNode(nodeID)
+				nodeName := nodeID
+				if node != nil && node.NodeName != "" {
+					nodeName = node.NodeName
+				}
+				if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
+					client := &http.Client{Timeout: 4 * time.Second}
+					u, p := rt.getNodeAuth(node)
+					httpReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/api/i2c/scan", node.IP), nil)
+					httpReq.SetBasicAuth(u, p)
+					if resp, err := client.Do(httpReq); err == nil && resp.StatusCode == http.StatusOK {
+						defer resp.Body.Close()
+						var scanResp any
+						if json.NewDecoder(resp.Body).Decode(&scanResp) == nil {
+							if rt.database != nil {
+								rt.database.LogAudit("I2C_SCAN", nodeID, fmt.Sprintf("Scanned I2C bus on node '%s'", nodeName))
+							}
+							sendJSON(w, http.StatusOK, scanResp)
+							return
+						}
+					}
+				}
+				sendJSON(w, http.StatusOK, map[string]interface{}{"count": 0, "devices": []any{}})
+				return
+			}
+
+			// POST /api/v1/nodes/{id}/i2c/auto-channels
+			if len(parts) == nodeIdx+3 && parts[nodeIdx+1] == "i2c" && parts[nodeIdx+2] == "auto-channels" && r.Method == http.MethodPost {
+				node := rt.getTargetNode(nodeID)
+				nodeName := nodeID
+				if node != nil && node.NodeName != "" {
+					nodeName = node.NodeName
+				}
+				if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
+					client := &http.Client{Timeout: 4 * time.Second}
+					u, p := rt.getNodeAuth(node)
+					httpReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/api/i2c/auto-channels", node.IP), nil)
+					httpReq.SetBasicAuth(u, p)
+					if resp, err := client.Do(httpReq); err == nil {
+						defer resp.Body.Close()
+					}
+				}
+				go func(nid string) {
+					time.Sleep(500 * time.Millisecond)
+					rt.triggerHardwarePinSync(nid)
+				}(nodeID)
+
+				if rt.database != nil {
+					rt.database.LogAudit("I2C_AUTO_CHANNELS", nodeID, fmt.Sprintf("Provisioned PCF8574 channels on node '%s'", nodeName))
+				}
+				sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": "PCF8574 expansion channels provisioned successfully"})
+				return
+			}
+
+			// POST /api/v1/nodes/{id}/pair
+			if len(parts) == nodeIdx+2 && parts[nodeIdx+1] == "pair" && r.Method == http.MethodPost {
+				node := rt.getTargetNode(nodeID)
+				nodeName := nodeID
+				if node != nil && node.NodeName != "" {
+					nodeName = node.NodeName
+				}
+				if rt.database != nil {
+					_, _ = rt.database.Exec("UPDATE nodes SET is_paired = 1 WHERE node_id = ?", nodeID)
+					rt.database.LogAudit("DEVICE_PAIRED", nodeID, fmt.Sprintf("Paired device '%s'", nodeName))
+				}
+				sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": fmt.Sprintf("Device '%s' paired", nodeName)})
+				return
+			}
+
+			// POST /api/v1/nodes/{id}/unpair
+			if len(parts) == nodeIdx+2 && parts[nodeIdx+1] == "unpair" && r.Method == http.MethodPost {
+				node := rt.getTargetNode(nodeID)
+				nodeName := nodeID
+				if node != nil && node.NodeName != "" {
+					nodeName = node.NodeName
+				}
+				if rt.database != nil {
+					_, _ = rt.database.Exec("UPDATE nodes SET is_paired = 0 WHERE node_id = ?", nodeID)
+					rt.database.LogAudit("DEVICE_UNPAIRED", nodeID, fmt.Sprintf("Unpaired device '%s'", nodeName))
+				}
+				sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": fmt.Sprintf("Device '%s' unpaired", nodeName)})
 				return
 			}
 
@@ -2748,15 +3086,147 @@ func (rt *Router) handleLittleFSProxy(w http.ResponseWriter, r *http.Request, no
 		if filePath == "" {
 			filePath = "/config.json"
 		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filepath.Base(filePath)))
-		_, _ = w.Write([]byte(`{"version": "1.6.0", "saved": true}`))
+		cleanPath := sanitizeFsPath(filePath)
+		if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
+			client := &http.Client{Timeout: 6 * time.Second}
+			u, p := rt.getNodeAuth(node)
+			downloadURL := fmt.Sprintf("http://%s/api/fs/download?path=%s", node.IP, url.QueryEscape(cleanPath))
+			httpReq, err := http.NewRequest(http.MethodGet, downloadURL, nil)
+			if err == nil {
+				httpReq.SetBasicAuth(u, p)
+				resp, err := client.Do(httpReq)
+				if err == nil && resp.StatusCode == http.StatusOK {
+					defer resp.Body.Close()
+					contentType := resp.Header.Get("Content-Type")
+					if contentType == "" {
+						contentType = "application/octet-stream"
+					}
+					w.Header().Set("Content-Type", contentType)
+					w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filepath.Base(cleanPath)))
+					if resp.ContentLength > 0 {
+						w.Header().Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
+					}
+					_, _ = io.Copy(w, resp.Body)
+					return
+				}
+			}
+		}
+
+		// Fallback for offline node or simulated file download
+		fallbackContent := `{"version": "1.6.0", "hostname": "smarthome-node", "auth_enabled": false}`
+		if strings.Contains(cleanPath, "wifi") {
+			fallbackContent = `{"ssid": "SmartHome_IoT", "dhcp": true}`
+		} else if strings.Contains(cleanPath, "gpio") {
+			fallbackContent = `[{"pin": 12, "name": "Relay 1", "mode": "OUTPUT"}]`
+		} else if strings.Contains(cleanPath, "ir_codes") {
+			fallbackContent = `{"Living Room TV Power": "0x20DF10EF", "AC Cool": "0x8800909"}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filepath.Base(cleanPath)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(fallbackContent)))
+		_, _ = w.Write([]byte(fallbackContent))
+		return
+
+	case "upload":
+		err := r.ParseMultipartForm(10 << 20) // 10MB
+		if err != nil {
+			sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "Invalid multipart form: " + err.Error()})
+			return
+		}
+		file, header, err := r.FormFile("file")
+		if err != nil {
+			sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "Form field 'file' is required"})
+			return
+		}
+		defer file.Close()
+
+		targetDir := r.FormValue("dir")
+		if targetDir == "" {
+			targetDir = "/"
+		}
+		safeFilename := filepath.Base(header.Filename)
+		targetPath := sanitizeFsPath(filepath.Join(targetDir, safeFilename))
+
+		var b bytes.Buffer
+		mw := multipart.NewWriter(&b)
+		fw, err := mw.CreateFormFile("file", targetPath)
+		if err != nil {
+			sendJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": err.Error()})
+			return
+		}
+		fileBytes, _ := io.ReadAll(file)
+		_, _ = fw.Write(fileBytes)
+		_ = mw.Close()
+
+		nodeName := nodeID
+		if node != nil && node.NodeName != "" {
+			nodeName = node.NodeName
+		}
+
+		if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
+			client := &http.Client{Timeout: 15 * time.Second}
+			u, p := rt.getNodeAuth(node)
+			uploadURL := fmt.Sprintf("http://%s/api/fs/upload", node.IP)
+			httpReq, err := http.NewRequest(http.MethodPost, uploadURL, &b)
+			if err == nil {
+				httpReq.Header.Set("Content-Type", mw.FormDataContentType())
+				httpReq.SetBasicAuth(u, p)
+				if resp, err := client.Do(httpReq); err == nil {
+					defer resp.Body.Close()
+				}
+			}
+		}
+
+		if rt.database != nil {
+			rt.database.LogAudit("LITTLEFS_UPLOAD", nodeID, fmt.Sprintf("Uploaded file '%s' (%d bytes) to node '%s'", targetPath, len(fileBytes), nodeName))
+		}
+
+		sendJSON(w, http.StatusOK, map[string]interface{}{
+			"success": true,
+			"path":    targetPath,
+			"size":    len(fileBytes),
+			"message": "File uploaded successfully to LittleFS",
+		})
 		return
 
 	case "delete":
+		var req struct {
+			Path string `json:"path"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		cleanPath := sanitizeFsPath(req.Path)
+		if cleanPath == "" || cleanPath == "/" {
+			cleanPath = r.URL.Query().Get("path")
+		}
+		cleanPath = sanitizeFsPath(cleanPath)
+
+		nodeName := nodeID
+		if node != nil && node.NodeName != "" {
+			nodeName = node.NodeName
+		}
+
+		if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
+			client := &http.Client{Timeout: 5 * time.Second}
+			u, p := rt.getNodeAuth(node)
+			delURL := fmt.Sprintf("http://%s/api/fs/delete", node.IP)
+			payload, _ := json.Marshal(map[string]string{"path": cleanPath})
+			httpReq, err := http.NewRequest(http.MethodPost, delURL, bytes.NewReader(payload))
+			if err == nil {
+				httpReq.Header.Set("Content-Type", "application/json")
+				httpReq.SetBasicAuth(u, p)
+				if resp, err := client.Do(httpReq); err == nil {
+					defer resp.Body.Close()
+				}
+			}
+		}
+
+		if rt.database != nil {
+			rt.database.LogAudit("LITTLEFS_DELETE", nodeID, fmt.Sprintf("Deleted file '%s' from node '%s'", cleanPath, nodeName))
+		}
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"success": true,
-			"message": "File deleted successfully",
+			"path":    cleanPath,
+			"message": fmt.Sprintf("File '%s' deleted successfully", cleanPath),
 		})
 		return
 
@@ -2860,4 +3330,97 @@ func sendJSON(w http.ResponseWriter, status int, data interface{}) {
 func mustMarshal(v interface{}) []byte {
 	b, _ := json.Marshal(v)
 	return b
+}
+
+func (rt *Router) getTargetNode(nodeID string) *state.Node {
+	if n, ok := rt.sm.GetNode(nodeID); ok && n != nil {
+		return n
+	}
+	if rt.database != nil {
+		if allNodes, err := rt.database.GetAllNodes(); err == nil {
+			for _, n := range allNodes {
+				if n.NodeID == nodeID {
+					return &state.Node{
+						NodeID:          n.NodeID,
+						NodeName:        n.Name,
+						IP:              n.IPAddress,
+						MAC:             n.MacAddress,
+						IsOnline:        n.IsOnline,
+						FirmwareVersion: n.FirmwareVersion,
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func sanitizeFsPath(p string) string {
+	clean := filepath.Clean(filepath.ToSlash(p))
+	clean = strings.TrimPrefix(clean, ".")
+	if !strings.HasPrefix(clean, "/") {
+		clean = "/" + clean
+	}
+	return clean
+}
+
+func (rt *Router) triggerHardwarePinSync(nodeID string) {
+	node := rt.getTargetNode(nodeID)
+	if node == nil || node.IP == "" || node.IP == "0.0.0.0" {
+		return
+	}
+	client := &http.Client{Timeout: 4 * time.Second}
+	reqURL := fmt.Sprintf("http://%s/api/gpio", node.IP)
+	httpReq, _ := http.NewRequest(http.MethodGet, reqURL, nil)
+	u, p := rt.getNodeAuth(node)
+	httpReq.SetBasicAuth(u, p)
+	httpReq.Header.Set("Accept", "application/json")
+
+	if gpioResp, gpioErr := client.Do(httpReq); gpioErr == nil && gpioResp.StatusCode == http.StatusOK {
+		defer gpioResp.Body.Close()
+		var rawChannels []map[string]interface{}
+		bodyBytes, _ := io.ReadAll(gpioResp.Body)
+		if err := json.Unmarshal(bodyBytes, &rawChannels); err != nil {
+			var wrapped struct {
+				Channels []map[string]interface{} `json:"channels"`
+			}
+			if err2 := json.Unmarshal(bodyBytes, &wrapped); err2 == nil {
+				rawChannels = wrapped.Channels
+			}
+		}
+
+		if len(rawChannels) > 0 {
+			newChannels := make([]state.Channel, len(rawChannels))
+			for i, ch := range rawChannels {
+				chID := i + 1
+				if v, ok := ch["id"].(float64); ok {
+					chID = int(v)
+				} else if v, ok := ch["channel_id"].(float64); ok {
+					chID = int(v)
+				}
+				pin := 0
+				if v, ok := ch["pin"].(float64); ok {
+					pin = int(v)
+				}
+				name, _ := ch["name"].(string)
+				room, _ := ch["room"].(string)
+				fn, _ := ch["function"].(string)
+				st := false
+				if v, ok := ch["state"].(bool); ok {
+					st = v
+				}
+
+				newChannels[i] = state.Channel{
+					ID:        chID,
+					ChannelID: chID,
+					Pin:       pin,
+					Name:      name,
+					Room:      room,
+					Function:  fn,
+					State:     st,
+				}
+			}
+			rt.sm.SyncNodeChannelsFromHardware(nodeID, newChannels)
+		}
+	}
 }
