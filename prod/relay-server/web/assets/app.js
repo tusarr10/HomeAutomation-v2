@@ -2426,6 +2426,7 @@ function renderDevicesRows(nodes) {
               <button class="btn-action-icon" title="IR Remote & Code Learner" onclick="showNodeIrModal('${n.node_id}')">📡</button>
             ` : ''}
             <button class="btn-action-icon" title="Ping Device" onclick="pingNode('${n.node_id}')">⚡</button>
+            <button class="btn-action-icon" style="color: #ef4444; border-color: rgba(239, 68, 68, 0.4); background: rgba(239, 68, 68, 0.1);" title="Delete Device from Fleet" onclick="confirmDeleteNode('${n.node_id}', '${escapeHtml(n.name || n.node_id)}')">🗑️</button>
           </div>
         </td>
       </tr>
@@ -2639,6 +2640,56 @@ async function submitAddNode() {
 window.submitAddNode = submitAddNode;
 
 // --------------------------------------------------------------------------
+// 🗑️ DELETE DEVICE / NODE
+// --------------------------------------------------------------------------
+async function confirmDeleteNode(nodeId, nodeName) {
+  const displayName = nodeName || nodeId;
+  const ok = confirm(`Are you sure you want to delete device "${displayName}" (${nodeId}) from the fleet?\n\n• This will remove the device, its associated relay channels, and telemetry from the Relay Server.\n• If required in the future, you can easily re-add it using "+ Add Device".\n\nProceed with deletion?`);
+  if (!ok) return;
+
+  try {
+    const res = await fetchWithAuth(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}`, {
+      method: "DELETE"
+    });
+    const result = await res.json();
+    if (result.success !== false) {
+      if (typeof showToast === 'function') {
+        showToast(`Device "${displayName}" successfully removed from fleet`, 'success', 'DEVICES', 'Device Deleted');
+      } else {
+        alert(`Device "${displayName}" successfully removed from fleet.`);
+      }
+
+      // Optimistically remove from in-memory fleet caches
+      if (typeof fleetData !== 'undefined' && fleetData.nodes) {
+        fleetData.nodes = fleetData.nodes.filter(n => n.node_id !== nodeId);
+      }
+      if (typeof allFleetNodes !== 'undefined') {
+        allFleetNodes = allFleetNodes.filter(n => n.node_id !== nodeId);
+      }
+      if (typeof dashFleetNodes !== 'undefined') {
+        dashFleetNodes = dashFleetNodes.filter(n => n.node_id !== nodeId);
+      }
+      if (typeof fleetData !== 'undefined' && fleetData.relays) {
+        fleetData.relays = fleetData.relays.filter(r => r.node_id !== nodeId);
+      }
+      if (typeof dashFleetRelays !== 'undefined') {
+        dashFleetRelays = dashFleetRelays.filter(r => r.node_id !== nodeId);
+      }
+
+      closeModal();
+      loadNodes();
+      if (typeof loadRelays === 'function') loadRelays();
+      if (typeof loadOverview === 'function') loadOverview();
+    } else {
+      alert('Failed to delete device: ' + (result.error || result.message || 'Unknown error'));
+    }
+  } catch (err) {
+    alert('Error deleting device: ' + err.message);
+  }
+}
+window.confirmDeleteNode = confirmDeleteNode;
+
+// --------------------------------------------------------------------------
 // 🚪 ASSIGN NODE TO ROOM MODAL
 // --------------------------------------------------------------------------
 async function showAssignNodeModal(nodeId) {
@@ -2837,9 +2888,12 @@ async function showNodeSettingsModal(nodeId) {
         </div>
       </div>
 
-      <div style="display: flex; justify-content: flex-end; gap: 10px; padding-top: 14px; border-top: 1px solid #1e293b;">
-        <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
-        <button class="btn-save-settings" onclick="saveNodeSettings('${nodeId}')">Save Changes</button>
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-top: 14px; border-top: 1px solid #1e293b;">
+        <button type="button" class="btn btn-danger" style="background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.4); color: #ef4444; padding: 6px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer;" onclick="confirmDeleteNode('${nodeId}', '${escapeHtml(node.name || nodeId)}')">🗑️ Delete Device</button>
+        <div style="display: flex; gap: 10px;">
+          <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+          <button class="btn-save-settings" onclick="saveNodeSettings('${nodeId}')">Save Changes</button>
+        </div>
       </div>
     </div>
   `;
@@ -3022,6 +3076,7 @@ async function showNodeInfoModal(nodeId) {
             <button class="btn-neutral-action" style="color: #38bdf8; border-color: rgba(56,189,248,0.3);" onclick="showNodeLogsModal('${node.node_id}')">📜 Hardware Logs</button>
             <button class="btn-neutral-action" style="color: #a78bfa; border-color: rgba(167,139,250,0.3);" onclick="showNodeIrModal('${node.node_id}')">📡 IR Remote</button>
           ` : ''}
+          <button class="btn-neutral-action" style="color: #ef4444; border-color: rgba(239,68,68,0.4); background: rgba(239,68,68,0.1);" onclick="closeModal(); confirmDeleteNode('${node.node_id}', '${escapeHtml(node.name || node.node_id)}')">🗑️ Delete</button>
         </div>
         <button class="btn btn-primary" onclick="closeModal()">Close</button>
       </div>

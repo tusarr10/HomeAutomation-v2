@@ -1810,18 +1810,89 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if (path == "/api/v1/nodes" || path == "/api/v1/nodes/add") && r.Method == http.MethodPost {
+	if (path == "/api/v1/nodes" || path == "/api/v1/nodes/add" || path == "/api/nodes" || path == "/api/nodes/add") && r.Method == http.MethodPost {
 		var req struct {
-			NodeID string `json:"nodeId"`
-			Name   string `json:"name"`
-			IP     string `json:"ip"`
+			NodeID       string `json:"nodeId"`
+			Name         string `json:"name"`
+			IP           string `json:"ip"`
+			Room         string `json:"room"`
+			HomeID       int    `json:"homeId"`
+			RoomID       int    `json:"roomId"`
+			AuthUsername string `json:"auth_username"`
+			AuthPassword string `json:"auth_password"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if req.NodeID != "" {
-			mockJSON := fmt.Sprintf(`{"nodeId":"%s","nodeName":"%s","ip":"%s","channels":[]}`, req.NodeID, req.Name, req.IP)
+
+		registeredID := req.NodeID
+		probedSuccessfully := false
+
+		// 1. If IP is provided, probe the hardware node on the local LAN
+		if req.IP != "" {
+			client := &http.Client{Timeout: 2500 * time.Millisecond}
+			probeURL := fmt.Sprintf("http://%s/api/status", req.IP)
+			if resp, err := client.Get(probeURL); err == nil && resp.StatusCode == http.StatusOK {
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if len(body) > 0 {
+					var statusMap map[string]interface{}
+					if json.Unmarshal(body, &statusMap) == nil {
+						if nid, ok := statusMap["nodeId"].(string); ok && nid != "" {
+							registeredID = nid
+						} else if mac, ok := statusMap["mac"].(string); ok && mac != "" {
+							registeredID = "NODE-" + strings.ToUpper(strings.ReplaceAll(mac, ":", ""))
+						}
+					}
+					_, _ = rt.sm.IngestRawTelemetry(body, req.IP, "HTTP_ADD")
+					probedSuccessfully = true
+				}
+			}
+		}
+
+		// 2. If node was not reachable live, generate provisioned ID
+		if registeredID == "" {
+			if req.IP != "" {
+				registeredID = "NODE-" + strings.ReplaceAll(req.IP, ".", "")
+			} else {
+				registeredID = fmt.Sprintf("NODE-%d", time.Now().Unix()%1000000)
+			}
+		}
+
+		if req.Name == "" {
+			req.Name = registeredID
+		}
+		if req.Room == "" {
+			req.Room = "General"
+		}
+		if req.HomeID <= 0 {
+			req.HomeID = 1
+		}
+
+		if !probedSuccessfully {
+			mockJSON := fmt.Sprintf(`{"nodeId":"%s","nodeName":"%s","ip":"%s","channels":[]}`, registeredID, req.Name, req.IP)
 			_, _ = rt.sm.IngestRawTelemetry([]byte(mockJSON), req.IP, "MANUAL")
 		}
-		sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "nodeId": req.NodeID})
+
+		// Update database room and home assignment
+		if rt.database != nil {
+			_ = rt.database.UpdateNodeDetails(registeredID, req.Name, req.Room, req.HomeID, req.RoomID)
+			rt.database.LogAudit("DEVICE_ADDED", registeredID, fmt.Sprintf("Registered device '%s' (IP: %s, Room: %s)", req.Name, req.IP, req.Room))
+		}
+
+		// Update config cache
+		if rt.syncer != nil {
+			_ = rt.sm.SaveConfigCache(filepath.Join(rt.cfg.Storage.DataDir, "config_cache.json"))
+		}
+
+		msg := fmt.Sprintf("Device '%s' successfully added to fleet", req.Name)
+		if probedSuccessfully {
+			msg = fmt.Sprintf("Device '%s' (%s) probed live and registered with active channels", req.Name, registeredID)
+		}
+
+		sendJSON(w, http.StatusOK, map[string]interface{}{
+			"success": true,
+			"nodeId":  registeredID,
+			"message": msg,
+		})
 		return
 	}
 
@@ -1840,14 +1911,18 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 17. Node Detail & Specific Actions (/api/v1/nodes/{nodeId}/...)
-	if strings.HasPrefix(path, "/api/v1/nodes/") {
+	// 17. Node Detail & Specific Actions (/api/v1/nodes/{nodeId}/... or /api/nodes/{nodeId}/...)
+	if strings.HasPrefix(path, "/api/v1/nodes/") || strings.HasPrefix(path, "/api/nodes/") {
 		parts := strings.Split(strings.Trim(path, "/"), "/")
-		if len(parts) >= 4 {
-			nodeID := parts[3]
+		nodeIdx := 3
+		if strings.HasPrefix(path, "/api/nodes/") {
+			nodeIdx = 2
+		}
+		if len(parts) > nodeIdx {
+			nodeID := parts[nodeIdx]
 
 			// GET /api/v1/nodes/{id}
-			if len(parts) == 4 && r.Method == http.MethodGet {
+			if len(parts) == nodeIdx+1 && r.Method == http.MethodGet {
 				node, ok := rt.sm.GetNode(nodeID)
 				if !ok {
 					sendJSON(w, http.StatusNotFound, map[string]string{"error": "Node not found"})
@@ -1858,9 +1933,26 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// DELETE /api/v1/nodes/{id}
-			if len(parts) == 4 && r.Method == http.MethodDelete {
+			if len(parts) == nodeIdx+1 && r.Method == http.MethodDelete {
 				ok := rt.sm.DeleteNode(nodeID)
-				sendJSON(w, http.StatusOK, map[string]interface{}{"success": ok})
+				if rt.syncer != nil && rt.syncer.IsCentralOnline() {
+					go func(nid string) {
+						delURL := fmt.Sprintf("%s/api/v1/nodes/%s", rt.cfg.Central.URL, nid)
+						req, _ := http.NewRequest(http.MethodDelete, delURL, nil)
+						_, _ = http.DefaultClient.Do(req)
+					}(nodeID)
+				}
+				if rt.syncer != nil {
+					_ = rt.sm.SaveConfigCache(filepath.Join(rt.cfg.Storage.DataDir, "config_cache.json"))
+				}
+				if rt.database != nil {
+					rt.database.LogAudit("DEVICE_DELETED", nodeID, fmt.Sprintf("Node %s removed from fleet", nodeID))
+				}
+				sendJSON(w, http.StatusOK, map[string]interface{}{
+					"success": ok,
+					"nodeId":  nodeID,
+					"message": fmt.Sprintf("Device '%s' successfully removed from fleet", nodeID),
+				})
 				return
 			}
 

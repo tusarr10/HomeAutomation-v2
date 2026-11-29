@@ -566,7 +566,23 @@ func (db *DB) DeleteNode(nodeID string) error {
 	_, _ = db.Exec("DELETE FROM commands WHERE node_id = ?", nodeID)
 	_, _ = db.Exec("DELETE FROM telemetry_logs WHERE node_id = ?", nodeID)
 	_, _ = db.Exec("DELETE FROM system_events WHERE node_id = ?", nodeID)
+	_, _ = db.Exec("DELETE FROM relay_events WHERE node_id = ?", nodeID)
+	_, _ = db.Exec("DELETE FROM tuya_devices WHERE id = ? OR id = ?", nodeID, strings.ReplaceAll(nodeID, "NODE-", ""))
 	_, err := db.Exec("DELETE FROM nodes WHERE node_id = ?", nodeID)
+	return err
+}
+
+func (db *DB) UpdateNodeDetails(nodeID, name, room string, homeID, roomID int) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	_, err := db.Exec(`
+		UPDATE nodes 
+		SET name = COALESCE(NULLIF(?, ''), name),
+		    room = COALESCE(NULLIF(?, ''), room),
+		    home_id = CASE WHEN ? > 0 THEN ? ELSE home_id END,
+		    room_id = CASE WHEN ? > 0 THEN ? ELSE room_id END
+		WHERE node_id = ?
+	`, name, room, homeID, homeID, roomID, roomID, nodeID)
 	return err
 }
 

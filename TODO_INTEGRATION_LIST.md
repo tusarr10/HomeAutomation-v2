@@ -109,6 +109,10 @@ All firmware tasks (P0, P1, P2) are **fully implemented, compiled, and live-veri
   - Switched `RecordEnergySnapshot`, `GetEnergyHistory`, and `GetEnergySummary` to compute cutoff strings and timestamps in local time (`time.Local`), eliminating UTC drift in SQLite queries.
   - Executed idempotent database migration shifting 12,000+ historical energy records from UTC to true Indian Standard Time (`+5:30`).
   - Verified 24-hour hourly profile X-axis and breakdown table align accurately with current local evening hours (21:00+ IST).
+- [x] **RS-F9: Device/Node Deletion & Dynamic Re-Addition Pipeline** *(Completed 2026-11-29)*
+  - Added full node cascade deletion endpoint (`DELETE /api/v1/nodes/:id` and `/api/nodes/:id`) purging node from memory state, DB (`nodes`, `relays`, `sensors`, `commands`, `telemetry_logs`, `system_events`, `relay_events`, `tuya_devices`), and persistent configuration cache.
+  - Integrated red `🗑️` Delete Action buttons directly on Devices table rows, Edit Device Settings modal, and Device Diagnostics modal with confirmation safeguards.
+  - Enhanced `POST /api/v1/nodes/add` to probe hardware live (`/api/status`), extract channels, and seamlessly register deleted or newly onboarded nodes into the fleet.
 
 ### Node Firmware Roadmap (`node-firmware/TODO.md`)
 - [ ] **NF-F1: mDNS Automatic Service Discovery (`_smarthome-receiver._tcp`)**

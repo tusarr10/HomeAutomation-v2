@@ -1299,16 +1299,21 @@ func (sm *StateManager) DeleteRoom(roomID string) bool {
 func (sm *StateManager) DeleteNode(nodeID string) bool {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+	found := false
 	if _, ok := sm.nodes[nodeID]; ok {
 		delete(sm.nodes, nodeID)
 		delete(sm.commandQueue, nodeID)
-		if sm.database != nil {
-			_ = sm.database.DeleteNode(nodeID)
-		}
-		sm.emit("node_deleted", map[string]string{"nodeId": nodeID})
-		return true
+		found = true
 	}
-	return false
+	if sm.database != nil {
+		if err := sm.database.DeleteNode(nodeID); err == nil {
+			found = true
+		}
+	}
+	if found {
+		sm.emit("node_deleted", map[string]string{"nodeId": nodeID})
+	}
+	return found
 }
 
 func (sm *StateManager) SyncNodeChannelsFromHardware(nodeID string, channels []Channel) {
