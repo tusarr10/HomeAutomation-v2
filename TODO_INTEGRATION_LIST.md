@@ -118,6 +118,7 @@ All firmware tasks (P0, P1, P2) are **fully implemented, compiled, and live-veri
   - **Restore API & UI**: Added `GET /api/v1/nodes/deleted` and `POST /api/v1/nodes/:id/restore`. Added `🗑️ Deleted Devices` action button with live counter badge, `showDeletedNodesModal()`, and restore banner in `+ Add Device` modal.
   - **Room Operations Parity**: Implemented `PUT /api/v1/rooms/:id`, `DELETE /api/v1/rooms/:id` (with assigned nodes validation protection), `POST /api/v1/rooms/:id/assign-devices` (both whole controller and individual channel mapping), and `POST /api/v1/rooms/:id/layout`.
   - **Dark Theme Modal Fix**: Aligned all room, home, and appliance configuration modals (`.modal-box`) with dark theme styling (`#0f172a`, borders, inputs, buttons), live verified on OpenWrt router (`192.168.1.2:9200`).
+  - **Complete Feature Audit**: Compiled exhaustive 76-feature comparison and roadmap in [RELAY_VS_CENTRAL_FEATURE_AUDIT.md](file:///d:/ai/HomeAutomation%20v2/RELAY_VS_CENTRAL_FEATURE_AUDIT.md).
 
 ### Node Firmware Roadmap (`node-firmware/TODO.md`)
 - [ ] **NF-F1: mDNS Automatic Service Discovery (`_smarthome-receiver._tcp`)**
