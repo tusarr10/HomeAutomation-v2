@@ -9,6 +9,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
+	_ "time/tzdata"
 
 	"smarthome-edge/internal/auth"
 	"smarthome-edge/internal/config"
@@ -23,6 +25,16 @@ import (
 )
 
 func main() {
+	// Initialize local timezone (embedded tzdata ensures Asia/Kolkata / IST works on OpenWrt without host zoneinfo)
+	loc, err := time.LoadLocation("Asia/Kolkata")
+	if err == nil {
+		time.Local = loc
+		_ = os.Setenv("TZ", "Asia/Kolkata")
+	} else {
+		time.Local = time.FixedZone("IST", 5*3600+30*60)
+		_ = os.Setenv("TZ", "IST-5:30")
+	}
+
 	configPath := flag.String("config", "./config/config.json", "Path to config.json")
 	showVer := flag.Bool("version", false, "Print server version and exit")
 	flag.Parse()

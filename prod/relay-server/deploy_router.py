@@ -23,7 +23,7 @@ def main():
     print(">>> SSH Connected successfully!")
 
     print(">>> [2/6] Stopping edge service...")
-    stdin, stdout, stderr = ssh.exec_command("/etc/init.d/smarthome-edge stop; killall -9 smarthome-edge 2>/dev/null; sleep 1")
+    stdin, stdout, stderr = ssh.exec_command("/etc/init.d/smarthome-edge stop; killall -9 smarthome-edge 2>/dev/null; sleep 2; rm -f /mnt/web_apps/smarthome-edge/bin/smarthome-edge; sleep 1")
     stdout.channel.recv_exit_status()
     print(">>> Service stopped.")
 

@@ -435,9 +435,10 @@ func (db *DB) seedDefaults() error {
 	if homeCount == 0 {
 		db.Exec(`
 			INSERT INTO homes (id, name, description, timezone, created_at, updated_at)
-			VALUES (1, 'Primary Residence', 'Edge Router Managed Home', 'UTC', ?, ?)
+			VALUES (1, 'Primary Residence', 'Edge Router Managed Home', 'Asia/Kolkata', ?, ?)
 		`, nowEpoch, nowEpoch)
 	}
+	db.Exec("UPDATE homes SET timezone = 'Asia/Kolkata' WHERE timezone = 'UTC' OR timezone IS NULL")
 
 	var roomCount int
 	db.QueryRow("SELECT COUNT(*) FROM rooms").Scan(&roomCount)
@@ -470,19 +471,29 @@ func (db *DB) seedDefaults() error {
 		('monthly_budget', '50.0');
 	`)
 
+	// 5. Migrate energy_history timestamps from legacy UTC to local IST if not already done
+	var tzMigrated string
+	_ = db.QueryRow("SELECT value FROM energy_settings WHERE key = 'timezone_migrated'").Scan(&tzMigrated)
+	if tzMigrated != "v2_ist" {
+		log.Println("[Migration] Migrating energy_history historical timestamps from UTC to Asia/Kolkata (+5:30)...")
+		_, _ = db.Exec("UPDATE energy_history SET timestamp = datetime(timestamp, '+5 hours', '+30 minutes') WHERE timestamp NOT LIKE '%+%'")
+		_, _ = db.Exec("INSERT OR REPLACE INTO energy_settings (key, value) VALUES ('timezone_migrated', 'v2_ist')")
+		log.Println("[Migration] Successfully shifted historical energy timestamps to Asia/Kolkata.")
+	}
+
 	return nil
 }
 
 // LogAudit logs an audit record
 func (db *DB) LogAudit(category, nodeID, message string) {
-	now := time.Now().UTC()
+	now := time.Now()
 	db.Exec("INSERT INTO audit_logs (timestamp_str, epoch, category, node_id, message) VALUES (?, ?, ?, ?, ?)",
 		now.Format(time.RFC3339), float64(now.Unix()), category, nodeID, message)
 }
 
 // LogSystemEvent logs a system event record
 func (db *DB) LogSystemEvent(nodeID, category, severity, description string) {
-	now := time.Now().UTC()
+	now := time.Now()
 	db.Exec(`
 		INSERT INTO system_events (node_id, category, severity, description, execution_result, timestamp)
 		VALUES (?, ?, ?, ?, 'SUCCESS', ?)
@@ -491,7 +502,7 @@ func (db *DB) LogSystemEvent(nodeID, category, severity, description string) {
 
 // LogRelayEvent logs a relay state change event
 func (db *DB) LogRelayEvent(nodeID string, channelID, oldState, newState int, source string) {
-	now := time.Now().UTC()
+	now := time.Now()
 	db.Exec(`
 		INSERT INTO relay_events (node_id, channel_id, old_state, new_state, trigger_source, timestamp, epoch)
 		VALUES (?, ?, ?, ?, ?, ?, ?)

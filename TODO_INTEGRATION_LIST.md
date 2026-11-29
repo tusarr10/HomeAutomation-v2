@@ -103,6 +103,12 @@ All firmware tasks (P0, P1, P2) are **fully implemented, compiled, and live-veri
   - Eliminated legacy fallback referencing Central Server (`192.168.1.10`, 20 Cores, 31.8 GB RAM); Relay Server now natively displays router specs: `192.168.1.2`, MediaTek MT7986A (4 Cores), 0.47 GB RAM, and 11.4 GB external USB storage.
   - Aligned timezone handling and local formatting for `Asia/Kolkata` (IST +5:30).
   - Quick Relays on Dashboard filtered strictly to online nodes with instant DOM toggle.
+- [x] **RS-F8: Energy Analytics Timezone Alignment & 24h Hourly Profile Synchronization** *(Completed 2026-11-29)*
+  - Embedded IANA timezone database (`time/tzdata`) into Go binary so `Asia/Kolkata` / IST (+5:30) functions natively on OpenWrt without host zoneinfo.
+  - Set `time.Local` and `TZ` environment in Go daemon and OpenWrt `procd` init script (`TZ="IST-5:30"`).
+  - Switched `RecordEnergySnapshot`, `GetEnergyHistory`, and `GetEnergySummary` to compute cutoff strings and timestamps in local time (`time.Local`), eliminating UTC drift in SQLite queries.
+  - Executed idempotent database migration shifting 12,000+ historical energy records from UTC to true Indian Standard Time (`+5:30`).
+  - Verified 24-hour hourly profile X-axis and breakdown table align accurately with current local evening hours (21:00+ IST).
 
 ### Node Firmware Roadmap (`node-firmware/TODO.md`)
 - [ ] **NF-F1: mDNS Automatic Service Discovery (`_smarthome-receiver._tcp`)**
