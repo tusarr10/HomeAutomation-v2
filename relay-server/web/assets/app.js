@@ -2146,17 +2146,21 @@ async function loadNodes() {
     allFleetNodes = Array.isArray(data) ? data : (data.nodes || []);
     fleetData.nodes = allFleetNodes;
 
-    // Fetch homes and rooms for filters
-    const [homesRes, roomsRes] = await Promise.all([
+    // Fetch homes, rooms, and deleted nodes for filters & management
+    const [homesRes, roomsRes, deletedRes] = await Promise.all([
       fetchWithAuth(`${API_BASE}/homes`).catch(() => ({ json: () => ({ homes: [] }) })),
-      fetchWithAuth(`${API_BASE}/rooms`).catch(() => ({ json: () => ({ rooms: [] }) }))
+      fetchWithAuth(`${API_BASE}/rooms`).catch(() => ({ json: () => ({ rooms: [] }) })),
+      fetchWithAuth(`${API_BASE}/nodes/deleted`).catch(() => ({ json: () => ({ deletedNodes: [] }) }))
     ]);
     const homesData = await homesRes.json();
     const roomsData = await roomsRes.json();
+    const deletedData = await deletedRes.json().catch(() => ({ deletedNodes: [] }));
     const homesList = homesData.homes || [];
     const roomsList = roomsData.rooms || [];
+    const deletedNodesList = deletedData.deletedNodes || [];
     fleetData.homes = homesList;
     fleetData.rooms = roomsList;
+    fleetData.deletedNodes = deletedNodesList;
 
     const onlineCount = allFleetNodes.filter(n => n.is_online).length;
     const offlineCount = allFleetNodes.length - onlineCount;
@@ -2172,6 +2176,9 @@ async function loadNodes() {
           <div style="display: flex; gap: 8px; flex-wrap: wrap;">
             <button class="btn-action-neutral" onclick="handleBatchPingFleet()">📶 Ping Fleet</button>
             <button class="btn-action-neutral" onclick="handleBatchSyncFleetPins()">🔄 Sync Pins</button>
+            <button class="btn-action-neutral" onclick="showDeletedNodesModal()" title="View and restore removed devices">
+              🗑️ Deleted Devices ${deletedNodesList.length > 0 ? `<span style="background: #ef4444; color: #fff; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 10px; margin-left: 4px;">${deletedNodesList.length}</span>` : ''}
+            </button>
             <button class="btn-add-primary" onclick="showAddNodeModal()">
               <span>+ Add Device</span>
             </button>
@@ -2559,6 +2566,11 @@ function showAddNodeModal(prefillIp = '', prefillName = '', prefillUser = 'admin
 
       <div id="add-node-status-box" style="display: none; font-size: 12.5px; padding: 10px; border-radius: 6px; margin-bottom: 14px;"></div>
 
+      <div style="margin-bottom: 14px; padding: 10px 12px; background: rgba(56, 189, 248, 0.08); border: 1px dashed rgba(56, 189, 248, 0.3); border-radius: 8px; font-size: 12px; color: #94a3b8; display: flex; justify-content: space-between; align-items: center;">
+        <span>💡 Need to restore a previously removed device?</span>
+        <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 10px; background: #1e293b; color: #38bdf8;" onclick="closeModal(); showDeletedNodesModal();">View Deleted Devices</button>
+      </div>
+
       <div style="display: flex; justify-content: flex-end; gap: 10px; padding-top: 14px; border-top: 1px solid #1e293b;">
         <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
         <button class="btn-save-settings" id="btn-submit-add-node" onclick="submitAddNode()">Probe & Register Node</button>
@@ -2688,6 +2700,108 @@ async function confirmDeleteNode(nodeId, nodeName) {
   }
 }
 window.confirmDeleteNode = confirmDeleteNode;
+
+// --------------------------------------------------------------------------
+// 🗑️ DELETED & ARCHIVED FLEET DEVICES MODAL
+// --------------------------------------------------------------------------
+async function showDeletedNodesModal() {
+  let deletedList = [];
+  try {
+    const res = await fetchWithAuth(`${API_BASE}/nodes/deleted`);
+    const data = await res.json();
+    deletedList = data.deletedNodes || [];
+  } catch (err) {
+    console.error("Failed to load deleted nodes:", err);
+  }
+
+  const nowEpoch = Date.now() / 1000;
+
+  const html = `
+    <div class="modal-content" style="max-width: 680px; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; padding: 24px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+      <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #1e293b; padding-bottom: 12px; margin-bottom: 16px;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <h3 style="margin: 0; color: #fff; font-size: 17px;">🗑️ Deleted & Inactive Devices</h3>
+          <span style="background: rgba(239, 68, 68, 0.2); color: #ef4444; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 10px;">${deletedList.length} Archived</span>
+        </div>
+        <button class="btn btn-secondary" style="padding: 4px 8px;" onclick="closeModal()">&times;</button>
+      </div>
+
+      <p style="font-size: 12.5px; color: #94a3b8; margin: 0 0 16px 0; line-height: 1.5;">
+        These devices were previously removed from the fleet. Their telemetry is ignored so they do not auto-reconnect. 
+        You can re-add or restore any device below at any time to bring it back into the active fleet.
+      </p>
+
+      ${deletedList.length === 0 ? `
+        <div style="text-align: center; padding: 40px 20px; color: #64748b; background: rgba(30, 41, 59, 0.4); border-radius: 10px; border: 1px dashed #334155;">
+          <div style="font-size: 32px; margin-bottom: 10px;">✨</div>
+          <div style="font-weight: 600; color: #94a3b8; margin-bottom: 4px;">No Deleted Devices</div>
+          <div style="font-size: 12px;">All discovered fleet nodes are currently active.</div>
+        </div>
+      ` : `
+        <div style="max-height: 380px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px;">
+          ${deletedList.map(item => {
+            const isAliveOnLan = item.last_seen_epoch && (nowEpoch - item.last_seen_epoch < 90);
+            const deletedDateStr = item.deleted_at ? new Date(item.deleted_at * 1000).toLocaleString() : 'Recently';
+            return `
+              <div style="background: rgba(30, 41, 59, 0.6); border: 1px solid #1e293b; border-radius: 10px; padding: 14px; display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+                <div style="flex: 1;">
+                  <div style="display: flex; align-items: center; gap: 8px;">
+                    <span style="font-weight: 600; color: #ffffff; font-size: 14px;">${escapeHtml(item.name || item.node_id)}</span>
+                    <span style="font-size: 10px; font-weight: 600; background: #334155; color: #cbd5e1; padding: 2px 6px; border-radius: 4px;">${escapeHtml(item.hardware_type || 'ESP8266')}</span>
+                  </div>
+                  <div style="font-size: 11.5px; color: #64748b; font-family: monospace; margin-top: 3px;">
+                    ${escapeHtml(item.node_id)} ${item.ip_address ? `• IP: ${escapeHtml(item.ip_address)}` : ''}
+                  </div>
+                  <div style="display: flex; align-items: center; gap: 12px; margin-top: 6px; font-size: 11.5px;">
+                    <span style="color: #94a3b8;">Removed: ${deletedDateStr}</span>
+                    ${isAliveOnLan ? `
+                      <span style="color: #10b981; font-weight: 600;">● Active on LAN (Heard recently)</span>
+                    ` : `
+                      <span style="color: #64748b;">○ Offline</span>
+                    `}
+                  </div>
+                </div>
+                <div>
+                  <button class="btn btn-primary" style="background: #10b981; color: #ffffff; border: none; font-size: 12px; font-weight: 600; padding: 7px 14px; border-radius: 6px; cursor: pointer; display: flex; align-items: center; gap: 6px;" onclick="restoreDeletedNode('${item.node_id}', '${escapeHtml(item.name || item.node_id)}')">
+                    <span>➕ Re-Add Device</span>
+                  </button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `}
+
+      <div style="display: flex; justify-content: flex-end; padding-top: 16px; margin-top: 16px; border-top: 1px solid #1e293b;">
+        <button class="btn btn-secondary" onclick="closeModal()">Close</button>
+      </div>
+    </div>
+  `;
+  openModal(html);
+}
+window.showDeletedNodesModal = showDeletedNodesModal;
+
+async function restoreDeletedNode(nodeId, nodeName) {
+  const displayName = nodeName || nodeId;
+  try {
+    const res = await fetchWithAuth(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}/restore`, {
+      method: "POST"
+    });
+    const result = await res.json();
+    if (result.success) {
+      alert(result.message || `Device '${displayName}' restored to active fleet!`);
+      closeModal();
+      loadNodes();
+      if (typeof loadRelays === 'function') loadRelays();
+    } else {
+      alert("Error restoring device: " + (result.error || "Unknown error"));
+    }
+  } catch (err) {
+    alert("Request failed: " + err.message);
+  }
+}
+window.restoreDeletedNode = restoreDeletedNode;
+
 
 // --------------------------------------------------------------------------
 // 🚪 ASSIGN NODE TO ROOM MODAL
@@ -5964,7 +6078,7 @@ function openEditRoomApplianceModal(nodeId, channelId, roomId) {
   const currentRelayKey = `${nodeId}:${channelId}`;
 
   const html = `
-    <div class="modal-box" style="max-width: 520px; width: 92%;">
+    <div class="modal-box" style="max-width: 520px; width: 92%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header" style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 12px;">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div id="edit-appliance-icon-preview" style="width: 40px; height: 40px; border-radius: 50%; background: #0f172a; border: 2px solid #38bdf8; display: flex; align-items: center; justify-content: center; font-size: 22px; box-shadow: 0 0 15px rgba(56, 189, 248, 0.4);">
@@ -6062,7 +6176,7 @@ function openAddRoomApplianceModal(roomId) {
   const availableRelays = allRelays.filter(r => (r.room || '').toLowerCase() !== (room.name || '').toLowerCase());
 
   const html = `
-    <div class="modal-box" style="max-width: 520px; width: 92%;">
+    <div class="modal-box" style="max-width: 520px; width: 92%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header" style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 12px;">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div id="edit-appliance-icon-preview" style="width: 40px; height: 40px; border-radius: 50%; background: #0f172a; border: 2px solid #10b981; display: flex; align-items: center; justify-content: center; font-size: 22px; box-shadow: 0 0 15px rgba(16, 185, 129, 0.4);">
@@ -6657,7 +6771,7 @@ function showAddRoomModal(preselectedHomeId = null) {
   ).join('');
 
   const modalHtml = `
-    <div class="modal-box" style="max-width: 480px; width: 90%;">
+    <div class="modal-box" style="max-width: 480px; width: 90%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div class="hardware-badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8;">🏠</div>
@@ -6789,7 +6903,7 @@ function showEditRoomModal(roomId) {
   const homes = (cachedHomesList && cachedHomesList.length > 0) ? cachedHomesList : (fleetData.homes || []);
 
   const modalHtml = `
-    <div class="modal-box" style="max-width: 480px; width: 90%;">
+    <div class="modal-box" style="max-width: 480px; width: 90%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div class="hardware-badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8;">✏️</div>
@@ -6928,7 +7042,7 @@ async function handleDeleteRoom(roomId, roomName) {
 
 function showCreateHomeModal() {
   const modalHtml = `
-    <div class="modal-box" style="max-width: 480px; width: 90%;">
+    <div class="modal-box" style="max-width: 480px; width: 90%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div class="hardware-badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8;">🏡</div>
@@ -7046,7 +7160,7 @@ function showEditHomeModal(homeId) {
   if (!home) return;
 
   const modalHtml = `
-    <div class="modal-box" style="max-width: 480px; width: 90%;">
+    <div class="modal-box" style="max-width: 480px; width: 90%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div class="hardware-badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8;">✏️</div>

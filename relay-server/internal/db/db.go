@@ -377,6 +377,19 @@ func (db *DB) initSchema() error {
 		value TEXT,
 		updated_at TEXT DEFAULT (datetime('now', 'localtime'))
 	);
+
+	CREATE TABLE IF NOT EXISTS deleted_nodes (
+		node_id TEXT PRIMARY KEY,
+		mac TEXT,
+		name TEXT,
+		ip_address TEXT,
+		hardware_type TEXT DEFAULT 'ESP8266',
+		deleted_at REAL,
+		deleted_by TEXT DEFAULT 'admin',
+		reason TEXT DEFAULT 'User deleted',
+		last_seen_epoch REAL,
+		last_seen_str TEXT
+	);
 	`
 
 	_, err := db.Exec(schema)

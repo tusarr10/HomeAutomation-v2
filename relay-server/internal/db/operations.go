@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -323,6 +324,21 @@ func (db *DB) UpsertNode(n *NodeRecord) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
+	// Suppress resurrection of deleted nodes
+	var isDeleted int
+	_ = db.QueryRow("SELECT 1 FROM deleted_nodes WHERE node_id = ?", n.NodeID).Scan(&isDeleted)
+	if isDeleted == 1 {
+		nowEpoch := float64(time.Now().Unix())
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		_, _ = db.Exec(`
+			UPDATE deleted_nodes 
+			SET last_seen_epoch = ?, last_seen_str = ?, 
+			    ip_address = CASE WHEN ? != '' THEN ? ELSE ip_address END
+			WHERE node_id = ?
+		`, nowEpoch, nowStr, n.IPAddress, n.IPAddress, n.NodeID)
+		return nil
+	}
+
 	now := time.Now().UTC()
 	epoch := float64(now.Unix())
 	nowStr := now.Format(time.RFC3339)
@@ -363,6 +379,12 @@ func (db *DB) UpsertNode(n *NodeRecord) error {
 func (db *DB) SetNodeOnline(nodeID string, isOnline bool) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+
+	var isDeleted int
+	_ = db.QueryRow("SELECT 1 FROM deleted_nodes WHERE node_id = ?", nodeID).Scan(&isDeleted)
+	if isDeleted == 1 {
+		return nil
+	}
 
 	status := "Offline"
 	onlineVal := 0
@@ -558,9 +580,191 @@ func (db *DB) DeleteRelay(nodeID string, channelID int) error {
 	return err
 }
 
-func (db *DB) DeleteNode(nodeID string) error {
+func (db *DB) getNodeUnlocked(nodeID string) (*NodeRecord, error) {
+	row := db.QueryRow(`
+		SELECT n.node_id, n.name, n.hardware_type, n.firmware_version, n.ip_address, n.mac_address, n.gateway,
+		       n.rssi, n.uptime_sec, n.free_heap, n.is_online, n.status, n.room, n.location, n.category,
+		       n.last_seen_epoch, n.last_seen_str, n.channels_json, n.created_at, n.device_group, n.mcu_type,
+		       n.flash_capacity, n.littlefs_total, n.littlefs_used, n.littlefs_available, n.wifi_ssid,
+		       n.home_id, n.room_id, n.is_paired,
+		       (SELECT COUNT(*) FROM relays r WHERE r.node_id = n.node_id) as relays_count,
+		       COALESCE(h.name, '') as home_name,
+		       COALESCE(rm.name, '') as room_name,
+		       COALESCE(n.auth_username, 'admin') as auth_username,
+		       COALESCE(n.auth_password, 'admin') as auth_password
+		FROM nodes n
+		LEFT JOIN homes h ON h.id = n.home_id
+		LEFT JOIN rooms rm ON rm.id = n.room_id
+		WHERE n.node_id = ?
+	`, nodeID)
+
+	var n NodeRecord
+	var name, hwType, fwVer, ip, mac, gw, status, room, loc, cat, lastSeenStr, chJSON, devGroup, mcu, wifi sql.NullString
+	var rssi, uptime, heap, isOnline, flashCap, lTotal, lUsed, lAvail, homeId, roomId, isPaired, rCount sql.NullInt64
+	var lastSeenEpoch, createdAt sql.NullFloat64
+	var homeName, roomName, authUser, authPass sql.NullString
+
+	err := row.Scan(
+		&n.NodeID, &name, &hwType, &fwVer, &ip, &mac, &gw,
+		&rssi, &uptime, &heap, &isOnline, &status, &room, &loc, &cat,
+		&lastSeenEpoch, &lastSeenStr, &chJSON, &createdAt, &devGroup, &mcu,
+		&flashCap, &lTotal, &lUsed, &lAvail, &wifi,
+		&homeId, &roomId, &isPaired, &rCount,
+		&homeName, &roomName,
+		&authUser, &authPass,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	n.ID = n.NodeID
+	n.NodeId = n.NodeID
+	if name.Valid { n.Name = name.String; n.NodeName = name.String } else { n.Name = n.NodeID; n.NodeName = n.NodeID }
+	if hwType.Valid { n.HardwareType = hwType.String }
+	if fwVer.Valid { n.FirmwareVersion = fwVer.String; n.FirmwareVer = fwVer.String }
+	if ip.Valid { n.IPAddress = ip.String; n.IP = ip.String }
+	if mac.Valid { n.MacAddress = mac.String; n.MAC = mac.String }
+	if gw.Valid { n.Gateway = gw.String }
+	if rssi.Valid { n.RSSI = int(rssi.Int64) }
+	if uptime.Valid { n.UptimeSec = uptime.Int64; n.Uptime = uptime.Int64 }
+	if heap.Valid { n.FreeHeap = heap.Int64; n.Heap = heap.Int64 }
+	if isOnline.Valid { n.IsOnline = isOnline.Int64 == 1; n.IsOnlineCamel = n.IsOnline }
+	if status.Valid { n.Status = status.String }
+	if room.Valid { n.Room = room.String }
+	if loc.Valid { n.Location = loc.String }
+	if cat.Valid { n.Category = cat.String }
+	if lastSeenEpoch.Valid { n.LastSeenEpoch = lastSeenEpoch.Float64 }
+	if lastSeenStr.Valid { n.LastSeenStr = lastSeenStr.String }
+	if chJSON.Valid { n.ChannelsJSON = chJSON.String }
+	if createdAt.Valid { n.CreatedAt = createdAt.Float64 }
+	if devGroup.Valid { n.DeviceGroup = devGroup.String }
+	if mcu.Valid { n.McuType = mcu.String }
+	if flashCap.Valid { n.FlashCapacity = flashCap.Int64 }
+	if lTotal.Valid { n.LittlefsTotal = lTotal.Int64 }
+	if lUsed.Valid { n.LittlefsUsed = lUsed.Int64 }
+	if lAvail.Valid { n.LittlefsAvail = lAvail.Int64 }
+	if wifi.Valid { n.WifiSSID = wifi.String }
+	if homeId.Valid { hVal := int(homeId.Int64); n.HomeID = &hVal }
+	if roomId.Valid { rVal := int(roomId.Int64); n.RoomID = &rVal }
+	if isPaired.Valid { n.IsPaired = int(isPaired.Int64) }
+	if rCount.Valid { n.RelaysCount = int(rCount.Int64) }
+	if homeName.Valid { n.HomeName = homeName.String }
+	if roomName.Valid { n.RoomName = roomName.String }
+	if authUser.Valid { n.AuthUsername = authUser.String }
+	if authPass.Valid { n.AuthPassword = authPass.String }
+
+	return &n, nil
+}
+
+func (db *DB) GetNodeByID(nodeID string) (*NodeRecord, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return db.getNodeUnlocked(nodeID)
+}
+
+func (db *DB) IsNodeDeleted(nodeID string) bool {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	var exists int
+	err := db.QueryRow("SELECT 1 FROM deleted_nodes WHERE node_id = ?", nodeID).Scan(&exists)
+	return err == nil && exists == 1
+}
+
+func (db *DB) GetDeletedNodes() ([]map[string]any, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	rows, err := db.Query(`
+		SELECT node_id, COALESCE(mac, ''), COALESCE(name, node_id), COALESCE(ip_address, ''),
+		       COALESCE(hardware_type, 'ESP8266'), COALESCE(deleted_at, 0), COALESCE(deleted_by, 'admin'),
+		       COALESCE(reason, 'User deleted'), COALESCE(last_seen_epoch, 0), COALESCE(last_seen_str, '')
+		FROM deleted_nodes ORDER BY deleted_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []map[string]any
+	for rows.Next() {
+		var nid, mac, name, ip, hw, by, reason, lastSeenStr string
+		var delAt, lastSeenEpoch float64
+		if err := rows.Scan(&nid, &mac, &name, &ip, &hw, &delAt, &by, &reason, &lastSeenEpoch, &lastSeenStr); err == nil {
+			list = append(list, map[string]any{
+				"node_id":         nid,
+				"mac":             mac,
+				"name":            name,
+				"ip_address":      ip,
+				"hardware_type":   hw,
+				"deleted_at":      delAt,
+				"deleted_by":      by,
+				"reason":          reason,
+				"last_seen_epoch": lastSeenEpoch,
+				"last_seen_str":   lastSeenStr,
+			})
+		}
+	}
+	return list, nil
+}
+
+func (db *DB) GetDeletedNode(nodeID string) (map[string]any, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	var nid, mac, name, ip, hw, by, reason, lastSeenStr string
+	var delAt, lastSeenEpoch float64
+	err := db.QueryRow(`
+		SELECT node_id, COALESCE(mac, ''), COALESCE(name, node_id), COALESCE(ip_address, ''),
+		       COALESCE(hardware_type, 'ESP8266'), COALESCE(deleted_at, 0), COALESCE(deleted_by, 'admin'),
+		       COALESCE(reason, 'User deleted'), COALESCE(last_seen_epoch, 0), COALESCE(last_seen_str, '')
+		FROM deleted_nodes WHERE node_id = ?
+	`, nodeID).Scan(&nid, &mac, &name, &ip, &hw, &delAt, &by, &reason, &lastSeenEpoch, &lastSeenStr)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"node_id":         nid,
+		"mac":             mac,
+		"name":            name,
+		"ip_address":      ip,
+		"hardware_type":   hw,
+		"deleted_at":      delAt,
+		"deleted_by":      by,
+		"reason":          reason,
+		"last_seen_epoch": lastSeenEpoch,
+		"last_seen_str":   lastSeenStr,
+	}, nil
+}
+
+func (db *DB) DeleteNodeWithDetails(nodeID, deletedBy, reason string) error {
+	if nodeID == "NODE-30487DE85D5C" {
+		return errors.New("Main Circuit Breaker is locked and protected from deletion")
+	}
+
 	db.mu.Lock()
 	defer db.mu.Unlock()
+
+	var mac, name, ip, hw, lastSeenStr string
+	var lastSeenEpoch float64
+	_ = db.QueryRow("SELECT COALESCE(mac_address, ''), COALESCE(name, node_id), COALESCE(ip_address, ''), COALESCE(hardware_type, 'ESP8266'), COALESCE(last_seen_epoch, 0), COALESCE(last_seen_str, '') FROM nodes WHERE node_id = ?", nodeID).Scan(&mac, &name, &ip, &hw, &lastSeenEpoch, &lastSeenStr)
+
+	nowEpoch := float64(time.Now().Unix())
+	if deletedBy == "" {
+		deletedBy = "admin"
+	}
+	if reason == "" {
+		reason = "User deleted"
+	}
+	if name == "" {
+		name = nodeID
+	}
+
+	_, _ = db.Exec(`
+		INSERT OR REPLACE INTO deleted_nodes (
+			node_id, mac, name, ip_address, hardware_type, deleted_at, deleted_by, reason, last_seen_epoch, last_seen_str
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, nodeID, mac, name, ip, hw, nowEpoch, deletedBy, reason, lastSeenEpoch, lastSeenStr)
+
 	_, _ = db.Exec("DELETE FROM relays WHERE node_id = ?", nodeID)
 	_, _ = db.Exec("DELETE FROM sensors WHERE node_id = ?", nodeID)
 	_, _ = db.Exec("DELETE FROM commands WHERE node_id = ?", nodeID)
@@ -569,6 +773,41 @@ func (db *DB) DeleteNode(nodeID string) error {
 	_, _ = db.Exec("DELETE FROM relay_events WHERE node_id = ?", nodeID)
 	_, _ = db.Exec("DELETE FROM tuya_devices WHERE id = ? OR id = ?", nodeID, strings.ReplaceAll(nodeID, "NODE-", ""))
 	_, err := db.Exec("DELETE FROM nodes WHERE node_id = ?", nodeID)
+
+	db.LogAudit("NODE_DELETED", nodeID, fmt.Sprintf("Node '%s' removed from active fleet by %s", name, deletedBy))
+	return err
+}
+
+func (db *DB) DeleteNode(nodeID string) error {
+	return db.DeleteNodeWithDetails(nodeID, "admin", "User deleted")
+}
+
+func (db *DB) RestoreNode(nodeID string) (map[string]any, error) {
+	record, err := db.GetDeletedNode(nodeID)
+	if err != nil {
+		return nil, fmt.Errorf("node '%s' not found in deleted pool", nodeID)
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	_, _ = db.Exec("DELETE FROM deleted_nodes WHERE node_id = ?", nodeID)
+	db.LogAudit("NODE_RESTORED", nodeID, fmt.Sprintf("Node '%s' restored to active fleet", nodeID))
+	return record, nil
+}
+
+func (db *DB) RecordDeletedNodeHeartbeat(nodeID, ip string) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	nowEpoch := float64(time.Now().Unix())
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	_, err := db.Exec(`
+		UPDATE deleted_nodes 
+		SET last_seen_epoch = ?, last_seen_str = ?, 
+		    ip_address = CASE WHEN ? != '' THEN ? ELSE ip_address END
+		WHERE node_id = ?
+	`, nowEpoch, nowStr, ip, ip, nodeID)
 	return err
 }
 
@@ -583,6 +822,242 @@ func (db *DB) UpdateNodeDetails(nodeID, name, room string, homeID, roomID int) e
 		    room_id = CASE WHEN ? > 0 THEN ? ELSE room_id END
 		WHERE node_id = ?
 	`, name, room, homeID, homeID, roomID, roomID, nodeID)
+	if room != "" {
+		_, _ = db.Exec("UPDATE relays SET room = ? WHERE node_id = ?", room, nodeID)
+	}
+	return err
+}
+
+func (db *DB) UpdateNodeSettingsFull(nodeID, name, ip, room string, homeID, roomID int, authUser, authPass string) (*NodeRecord, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	name = strings.TrimSpace(name)
+	ip = strings.TrimSpace(ip)
+	room = strings.TrimSpace(room)
+
+	var roomIDVal *int
+	if roomID > 0 {
+		roomIDVal = &roomID
+	}
+
+	_, err := db.Exec(`
+		UPDATE nodes 
+		SET name = COALESCE(NULLIF(?, ''), name),
+		    ip_address = COALESCE(NULLIF(?, ''), ip_address),
+		    room = COALESCE(NULLIF(?, ''), room),
+		    home_id = CASE WHEN ? > 0 THEN ? ELSE home_id END,
+		    room_id = CASE WHEN ? > 0 THEN ? ELSE room_id END,
+		    auth_username = COALESCE(NULLIF(?, ''), auth_username),
+		    auth_password = COALESCE(NULLIF(?, ''), auth_password)
+		WHERE node_id = ?
+	`, name, ip, room, homeID, homeID, roomID, roomIDVal, authUser, authPass, nodeID)
+	if err != nil {
+		return nil, err
+	}
+
+	if room != "" {
+		_, _ = db.Exec("UPDATE relays SET room = ? WHERE node_id = ?", room, nodeID)
+	}
+
+	db.LogAudit("NODE_CONFIG_UPDATE", nodeID, fmt.Sprintf("Updated settings for node '%s' (IP: %s, Room: %s)", name, ip, room))
+	return db.getNodeUnlocked(nodeID)
+}
+
+func (db *DB) CreateRoom(homeID int, name, floor, icon string) (*RoomRecord, error) {
+	if homeID <= 0 {
+		homeID = 1
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("room name is required")
+	}
+	if floor == "" {
+		floor = "Ground"
+	}
+	if icon == "" {
+		icon = "room"
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	nowEpoch := float64(time.Now().Unix())
+	res, err := db.Exec(`
+		INSERT INTO rooms (home_id, name, floor, icon, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, homeID, name, floor, icon, nowEpoch, nowEpoch)
+	if err != nil {
+		return nil, err
+	}
+
+	id, _ := res.LastInsertId()
+	return &RoomRecord{
+		ID:        int(id),
+		HomeID:    homeID,
+		Name:      name,
+		Floor:     floor,
+		Icon:      icon,
+		CreatedAt: nowEpoch,
+		UpdatedAt: nowEpoch,
+	}, nil
+}
+
+func (db *DB) UpdateRoom(roomID int, name, floor, icon string, homeID int) (*RoomRecord, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	var existingName string
+	var existingHomeID int
+	err := db.QueryRow("SELECT name, home_id FROM rooms WHERE id = ?", roomID).Scan(&existingName, &existingHomeID)
+	if err != nil {
+		return nil, fmt.Errorf("room %d not found", roomID)
+	}
+
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = existingName
+	}
+	if homeID <= 0 {
+		homeID = existingHomeID
+	}
+	if floor == "" {
+		floor = "Ground"
+	}
+	if icon == "" {
+		icon = "room"
+	}
+	nowEpoch := float64(time.Now().Unix())
+
+	_, err = db.Exec(`
+		UPDATE rooms 
+		SET name = ?, floor = ?, icon = ?, home_id = ?, updated_at = ?
+		WHERE id = ?
+	`, name, floor, icon, homeID, nowEpoch, roomID)
+	if err != nil {
+		return nil, err
+	}
+
+	// If room name changed, cascade update to nodes and relays
+	if name != existingName {
+		_, _ = db.Exec("UPDATE nodes SET room = ? WHERE room_id = ?", name, roomID)
+		_, _ = db.Exec("UPDATE relays SET room = ? WHERE room = ?", name, existingName)
+	}
+
+	return &RoomRecord{
+		ID:        roomID,
+		HomeID:    homeID,
+		Name:      name,
+		Floor:     floor,
+		Icon:      icon,
+		UpdatedAt: nowEpoch,
+	}, nil
+}
+
+func (db *DB) DeleteRoom(roomID int) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	var assignedCount int
+	_ = db.QueryRow("SELECT COUNT(*) FROM nodes WHERE room_id = ?", roomID).Scan(&assignedCount)
+	if assignedCount > 0 {
+		return fmt.Errorf("cannot delete room because %d node(s) are currently assigned to it; move or unassign nodes first", assignedCount)
+	}
+
+	var roomName string
+	_ = db.QueryRow("SELECT name FROM rooms WHERE id = ?", roomID).Scan(&roomName)
+
+	_, err := db.Exec("DELETE FROM rooms WHERE id = ?", roomID)
+	if err == nil && roomName != "" {
+		_, _ = db.Exec("UPDATE relays SET room = 'General' WHERE room = ?", roomName)
+	}
+	return err
+}
+
+func (db *DB) UpdateRoomLayout(roomID int, layoutJSON, remotesJSON string) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	nowEpoch := float64(time.Now().Unix())
+	_, err := db.Exec(`
+		UPDATE rooms 
+		SET layout_json = COALESCE(NULLIF(?, ''), layout_json),
+		    remotes_json = COALESCE(NULLIF(?, ''), remotes_json),
+		    updated_at = ?
+		WHERE id = ?
+	`, layoutJSON, remotesJSON, nowEpoch, roomID)
+	return err
+}
+
+func (db *DB) AssignNodeToRoom(nodeID string, homeID, roomID int, targetRoom string, isCommon bool) (*NodeRecord, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	nowEpoch := float64(time.Now().Unix())
+	if homeID <= 0 {
+		homeID = 1
+	}
+
+	var finalRoomName string
+	var finalRoomID *int
+
+	if isCommon || targetRoom == "General" || targetRoom == "Mains" || targetRoom == "1st Floor Common" || targetRoom == "Outdoor Common" {
+		if targetRoom == "" {
+			targetRoom = "General"
+		}
+		finalRoomName = targetRoom
+		finalRoomID = nil
+
+		_, err := db.Exec(`
+			UPDATE nodes 
+			SET home_id = ?, room_id = NULL, room = ?, assigned_at = ?
+			WHERE node_id = ?
+		`, homeID, finalRoomName, nowEpoch, nodeID)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Private room
+		if roomID > 0 {
+			var rName string
+			err := db.QueryRow("SELECT name FROM rooms WHERE id = ?", roomID).Scan(&rName)
+			if err == nil && rName != "" {
+				finalRoomName = rName
+			} else if targetRoom != "" {
+				finalRoomName = targetRoom
+			} else {
+				finalRoomName = "Room"
+			}
+			finalRoomID = &roomID
+		} else {
+			finalRoomName = targetRoom
+			if finalRoomName == "" {
+				finalRoomName = "General"
+			}
+		}
+
+		_, err := db.Exec(`
+			UPDATE nodes 
+			SET home_id = ?, room_id = ?, room = ?, assigned_at = ?
+			WHERE node_id = ?
+		`, homeID, finalRoomID, finalRoomName, nowEpoch, nodeID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Update relays of this node to belong to this room
+	_, _ = db.Exec("UPDATE relays SET room = ? WHERE node_id = ?", finalRoomName, nodeID)
+
+	db.LogAudit("NODE_ASSIGNED", nodeID, fmt.Sprintf("Node '%s' assigned to Home ID %d -> Room '%s'", nodeID, homeID, finalRoomName))
+	return db.getNodeUnlocked(nodeID)
+}
+
+func (db *DB) SetRelayChannelRoom(nodeID string, channelID int, roomName string) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	_, err := db.Exec("UPDATE relays SET room = ? WHERE node_id = ? AND channel_id = ?", roomName, nodeID, channelID)
 	return err
 }
 

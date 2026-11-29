@@ -113,6 +113,11 @@ All firmware tasks (P0, P1, P2) are **fully implemented, compiled, and live-veri
   - Added full node cascade deletion endpoint (`DELETE /api/v1/nodes/:id` and `/api/nodes/:id`) purging node from memory state, DB (`nodes`, `relays`, `sensors`, `commands`, `telemetry_logs`, `system_events`, `relay_events`, `tuya_devices`), and persistent configuration cache.
   - Integrated red `🗑️` Delete Action buttons directly on Devices table rows, Edit Device Settings modal, and Device Diagnostics modal with confirmation safeguards.
   - Enhanced `POST /api/v1/nodes/add` to probe hardware live (`/api/status`), extract channels, and seamlessly register deleted or newly onboarded nodes into the fleet.
+- [x] **RS-F10: Architecture Parity: Room Modification & Quarantined Device Lifecycle (Delete & Restore)** *(Completed 2026-11-29)*
+  - **Quarantined Node Protection**: Replicated Central Server's `deleted_nodes` table in Relay Server SQLite schema (`db.go`). Heartbeats and incoming UDP/TCP telemetry from deleted devices update `last_seen` in `deleted_nodes` without resurrecting them into active fleet.
+  - **Restore API & UI**: Added `GET /api/v1/nodes/deleted` and `POST /api/v1/nodes/:id/restore`. Added `🗑️ Deleted Devices` action button with live counter badge, `showDeletedNodesModal()`, and restore banner in `+ Add Device` modal.
+  - **Room Operations Parity**: Implemented `PUT /api/v1/rooms/:id`, `DELETE /api/v1/rooms/:id` (with assigned nodes validation protection), `POST /api/v1/rooms/:id/assign-devices` (both whole controller and individual channel mapping), and `POST /api/v1/rooms/:id/layout`.
+  - **Dark Theme Modal Fix**: Aligned all room, home, and appliance configuration modals (`.modal-box`) with dark theme styling (`#0f172a`, borders, inputs, buttons), live verified on OpenWrt router (`192.168.1.2:9200`).
 
 ### Node Firmware Roadmap (`node-firmware/TODO.md`)
 - [ ] **NF-F1: mDNS Automatic Service Discovery (`_smarthome-receiver._tcp`)**

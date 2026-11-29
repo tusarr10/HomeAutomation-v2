@@ -580,6 +580,24 @@ class FleetDatabase {
       CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
     `);
 
+    // 38. Deleted & Archived Nodes (Suppresses automatic rediscovery until user explicitly restores)
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS deleted_nodes (
+        node_id TEXT PRIMARY KEY,
+        mac TEXT,
+        name TEXT,
+        ip_address TEXT,
+        hardware_type TEXT,
+        deleted_at REAL DEFAULT (unixepoch('now', 'subsec')),
+        deleted_by TEXT DEFAULT 'admin',
+        reason TEXT DEFAULT 'User deleted',
+        last_seen_epoch REAL DEFAULT 0,
+        last_seen_str TEXT DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS idx_deleted_nodes_mac ON deleted_nodes(mac);
+      CREATE INDEX IF NOT EXISTS idx_deleted_nodes_time ON deleted_nodes(deleted_at);
+    `);
+
     // Schema Migrations (backward-compatibility safe)
     try { this.db.exec(`ALTER TABLE automations ADD COLUMN description TEXT DEFAULT ''`); } catch {}
     try { this.db.exec(`ALTER TABLE automations ADD COLUMN trigger_type TEXT DEFAULT 'GPIO State Change'`); } catch {}
@@ -1326,10 +1344,91 @@ class FleetDatabase {
     };
   }
 
-  deleteNode(nodeId) {
+  isNodeDeleted(nodeId) {
+    if (!nodeId) return false;
+    const row = this.db.prepare('SELECT node_id FROM deleted_nodes WHERE node_id = ?').get(nodeId);
+    return Boolean(row);
+  }
+
+  getDeletedNodes() {
+    return this.db.prepare('SELECT * FROM deleted_nodes ORDER BY deleted_at DESC').all();
+  }
+
+  getDeletedNode(nodeId) {
+    if (!nodeId) return null;
+    return this.db.prepare('SELECT * FROM deleted_nodes WHERE node_id = ?').get(nodeId);
+  }
+
+  deleteNode(nodeId, options = {}) {
+    if (!nodeId) return false;
+    if (nodeId === 'NODE-30487DE85D5C' && !options.force) {
+      throw new Error('Main Circuit Breaker is locked and protected from deletion');
+    }
+
+    const existing = this.getNode(nodeId);
+    const deletedBy = options.deletedBy || 'admin';
+    const reason = options.reason || 'User deleted';
+    const now = Date.now() / 1000;
+    const nowStr = new Date().toISOString();
+
+    // Archive in deleted_nodes so incoming telemetry is suppressed and re-adding is supported
+    this.db.prepare(`
+      INSERT OR REPLACE INTO deleted_nodes (
+        node_id, mac, name, ip_address, hardware_type, deleted_at, deleted_by, reason, last_seen_epoch, last_seen_str
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      nodeId,
+      existing?.mac_address || existing?.mac || '',
+      existing?.name || nodeId,
+      existing?.ip_address || existing?.ip || '',
+      existing?.hardware_type || 'ESP8266',
+      now,
+      deletedBy,
+      reason,
+      existing?.last_seen_epoch || now,
+      existing?.last_seen_str || nowStr
+    );
+
+    // Deep clean-up across all active node relations
     this.db.prepare('DELETE FROM nodes WHERE node_id = ?').run(nodeId);
     this.db.prepare('DELETE FROM relays WHERE node_id = ?').run(nodeId);
+    try { this.db.prepare('DELETE FROM sensors WHERE node_id = ?').run(nodeId); } catch {}
+    try { this.db.prepare('DELETE FROM device_capabilities WHERE node_id = ?').run(nodeId); } catch {}
+    try { this.db.prepare('DELETE FROM device_configurations WHERE node_id = ?').run(nodeId); } catch {}
+    try { this.db.prepare('DELETE FROM device_permissions WHERE device_id = ?').run(nodeId); } catch {}
+    try { this.db.prepare('DELETE FROM device_commands WHERE node_id = ?').run(nodeId); } catch {}
+    try { this.db.prepare('DELETE FROM command_results WHERE node_id = ?').run(nodeId); } catch {}
+
+    this.logAudit('NODE_DELETED', nodeId, `Node '${existing?.name || nodeId}' removed from active fleet by ${deletedBy}`);
+    this.logSystemEvent(nodeId, 'FLEET', 'WARN', `Node '${existing?.name || nodeId}' archived to deleted nodes`);
     return true;
+  }
+
+  restoreNode(nodeId) {
+    if (!nodeId) return null;
+    const deletedRecord = this.getDeletedNode(nodeId);
+    if (!deletedRecord) return null;
+
+    this.db.prepare('DELETE FROM deleted_nodes WHERE node_id = ?').run(nodeId);
+
+    this.logAudit('NODE_RESTORED', nodeId, `Node '${deletedRecord.name || nodeId}' restored to active fleet`);
+    this.logSystemEvent(nodeId, 'FLEET', 'INFO', `Node '${deletedRecord.name || nodeId}' restored to fleet`);
+    return deletedRecord;
+  }
+
+  recordDeletedNodeHeartbeat(nodeId, ip, data = {}) {
+    if (!nodeId) return;
+    const now = Date.now() / 1000;
+    const nowStr = new Date().toISOString();
+    try {
+      this.db.prepare(`
+        UPDATE deleted_nodes 
+        SET last_seen_epoch = ?, 
+            last_seen_str = ?, 
+            ip_address = CASE WHEN ? != '' THEN ? ELSE ip_address END
+        WHERE node_id = ?
+      `).run(now, nowStr, ip || '', ip || '', nodeId);
+    } catch {}
   }
 
   renameNode(nodeId, newName) {

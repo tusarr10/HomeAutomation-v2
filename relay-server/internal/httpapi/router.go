@@ -176,6 +176,39 @@ func (rt *Router) getNodeAuth(node *state.Node) (string, string) {
 	return "admin", "admin"
 }
 
+func (rt *Router) probeAndRegisterNode(ip string, homeID, roomID int, preferredName string) (string, bool) {
+	if ip == "" || ip == "0.0.0.0" {
+		return "", false
+	}
+	client := &http.Client{Timeout: 2500 * time.Millisecond}
+	probeURL := fmt.Sprintf("http://%s/api/status", ip)
+	resp, err := client.Get(probeURL)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if len(body) == 0 {
+		return "", false
+	}
+
+	registeredID := ""
+	var statusMap map[string]interface{}
+	if json.Unmarshal(body, &statusMap) == nil {
+		if nid, ok := statusMap["nodeId"].(string); ok && nid != "" {
+			registeredID = nid
+		} else if mac, ok := statusMap["mac"].(string); ok && mac != "" {
+			registeredID = "NODE-" + strings.ToUpper(strings.ReplaceAll(mac, ":", ""))
+		}
+	}
+	_, _ = rt.sm.IngestRawTelemetry(body, ip, "HTTP_PROBE")
+
+	if preferredName != "" && registeredID != "" && rt.database != nil {
+		_ = rt.database.UpdateNodeDetails(registeredID, preferredName, "", homeID, roomID)
+	}
+	return registeredID, true
+}
+
 func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// CORS Headers
 	w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -1659,16 +1692,34 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if strings.HasPrefix(path, "/api/v1/homes/") && strings.HasSuffix(path, "/rooms") && r.Method == http.MethodPost {
-		parts := strings.Split(strings.Trim(path, "/"), "/")
-		homeID := parts[3]
+	// Create Room in Home or Top-Level: POST /api/v1/homes/{homeId}/rooms or POST /api/v1/rooms
+	if ((strings.HasPrefix(path, "/api/v1/homes/") && strings.HasSuffix(path, "/rooms")) || path == "/api/v1/rooms") && r.Method == http.MethodPost {
+		homeIDInt := 1
+		if strings.HasPrefix(path, "/api/v1/homes/") {
+			parts := strings.Split(strings.Trim(path, "/"), "/")
+			if len(parts) >= 4 {
+				homeIDInt, _ = strconv.Atoi(parts[3])
+			}
+		}
 		var req struct {
-			Name string `json:"name"`
-			Icon string `json:"icon"`
+			HomeID int    `json:"home_id"`
+			Name   string `json:"name"`
+			Floor  string `json:"floor"`
+			Icon   string `json:"icon"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		rm := rt.sm.CreateRoom(homeID, req.Name, req.Icon)
-		sendJSON(w, http.StatusOK, rm)
+		if req.HomeID > 0 {
+			homeIDInt = req.HomeID
+		}
+		rm, err := rt.sm.CreateRoom(homeIDInt, req.Name, req.Floor, req.Icon)
+		if err != nil {
+			sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": err.Error()})
+			return
+		}
+		if rt.syncer != nil {
+			_ = rt.sm.SaveConfigCache(filepath.Join(rt.cfg.Storage.DataDir, "config_cache.json"))
+		}
+		sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "room": rm})
 		return
 	}
 
@@ -1683,6 +1734,82 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Layout for Room: POST /api/v1/rooms/{id}/layout
+	if strings.HasPrefix(path, "/api/v1/rooms/") && strings.HasSuffix(path, "/layout") && r.Method == http.MethodPost {
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		roomID, _ := strconv.Atoi(parts[3])
+		var req struct {
+			Layout  interface{} `json:"layout"`
+			Remotes interface{} `json:"remotes"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		lBytes, _ := json.Marshal(req.Layout)
+		rBytes, _ := json.Marshal(req.Remotes)
+		if rt.database != nil {
+			_ = rt.database.UpdateRoomLayout(roomID, string(lBytes), string(rBytes))
+		}
+		sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": "Room layout saved"})
+		return
+	}
+
+	// Assign Devices / Relays to Room: POST /api/v1/rooms/{id}/assign-devices
+	if strings.HasPrefix(path, "/api/v1/rooms/") && strings.HasSuffix(path, "/assign-devices") && r.Method == http.MethodPost {
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		roomID, _ := strconv.Atoi(parts[3])
+		var req struct {
+			NodeID           string `json:"nodeId"`
+			TargetRoom       string `json:"targetRoom"`
+			IsCommon         bool   `json:"isCommon"`
+			RelayAssignments []struct {
+				NodeID     string `json:"nodeId"`
+				ChannelID  int    `json:"channelId"`
+				Assigned   bool   `json:"assigned"`
+				TargetRoom string `json:"targetRoom"`
+			} `json:"relayAssignments"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		if req.NodeID != "" {
+			_, err := rt.sm.AssignNodeToRoom(req.NodeID, 1, roomID, req.TargetRoom, req.IsCommon)
+			if err != nil {
+				sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": err.Error()})
+				return
+			}
+		}
+
+		if len(req.RelayAssignments) > 0 {
+			var rName string = req.TargetRoom
+			if rName == "" && rt.database != nil && roomID > 0 {
+				_ = rt.database.QueryRow("SELECT name FROM rooms WHERE id = ?", roomID).Scan(&rName)
+			}
+			if rName == "" {
+				rName = "General"
+			}
+			for _, item := range req.RelayAssignments {
+				if item.NodeID != "" {
+					finalR := item.TargetRoom
+					if finalR == "" {
+						if item.Assigned {
+							finalR = rName
+						} else {
+							finalR = "General"
+						}
+					}
+					if rt.database != nil {
+						_ = rt.database.SetRelayChannelRoom(item.NodeID, item.ChannelID, finalR)
+					}
+				}
+			}
+		}
+
+		if rt.syncer != nil {
+			_ = rt.sm.SaveConfigCache(filepath.Join(rt.cfg.Storage.DataDir, "config_cache.json"))
+		}
+		sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": "Devices successfully assigned"})
+		return
+	}
+
+	// GET /api/v1/rooms/{id}
 	if strings.HasPrefix(path, "/api/v1/rooms/") && r.Method == http.MethodGet {
 		parts := strings.Split(strings.Trim(path, "/"), "/")
 		roomID := parts[3]
@@ -1694,11 +1821,42 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// PUT /api/v1/rooms/{id}
+	if strings.HasPrefix(path, "/api/v1/rooms/") && r.Method == http.MethodPut {
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		roomID, _ := strconv.Atoi(parts[3])
+		var req struct {
+			Name   string `json:"name"`
+			Floor  string `json:"floor"`
+			Icon   string `json:"icon"`
+			HomeID int    `json:"home_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		rm, err := rt.sm.UpdateRoom(roomID, req.Name, req.Floor, req.Icon, req.HomeID)
+		if err != nil {
+			sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": err.Error()})
+			return
+		}
+		if rt.syncer != nil {
+			_ = rt.sm.SaveConfigCache(filepath.Join(rt.cfg.Storage.DataDir, "config_cache.json"))
+		}
+		sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "room": rm})
+		return
+	}
+
+	// DELETE /api/v1/rooms/{id}
 	if strings.HasPrefix(path, "/api/v1/rooms/") && r.Method == http.MethodDelete {
 		parts := strings.Split(strings.Trim(path, "/"), "/")
 		roomID := parts[3]
-		ok := rt.sm.DeleteRoom(roomID)
-		sendJSON(w, http.StatusOK, map[string]interface{}{"success": ok})
+		ok, err := rt.sm.DeleteRoom(roomID)
+		if err != nil {
+			sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": err.Error()})
+			return
+		}
+		if rt.syncer != nil {
+			_ = rt.sm.SaveConfigCache(filepath.Join(rt.cfg.Storage.DataDir, "config_cache.json"))
+		}
+		sendJSON(w, http.StatusOK, map[string]interface{}{"success": ok, "message": "Room deleted successfully"})
 		return
 	}
 
@@ -1872,8 +2030,9 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 			_, _ = rt.sm.IngestRawTelemetry([]byte(mockJSON), req.IP, "MANUAL")
 		}
 
-		// Update database room and home assignment
+		// Unblock from deleted_nodes if previously archived
 		if rt.database != nil {
+			_, _ = rt.database.Exec("DELETE FROM deleted_nodes WHERE node_id = ?", registeredID)
 			_ = rt.database.UpdateNodeDetails(registeredID, req.Name, req.Room, req.HomeID, req.RoomID)
 			rt.database.LogAudit("DEVICE_ADDED", registeredID, fmt.Sprintf("Registered device '%s' (IP: %s, Room: %s)", req.Name, req.IP, req.Room))
 		}
@@ -1911,6 +2070,22 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if (path == "/api/v1/nodes/deleted" || path == "/api/nodes/deleted") && r.Method == http.MethodGet {
+		var list []map[string]any
+		if rt.database != nil {
+			list, _ = rt.database.GetDeletedNodes()
+		}
+		if list == nil {
+			list = make([]map[string]any, 0)
+		}
+		sendJSON(w, http.StatusOK, map[string]interface{}{
+			"success":      true,
+			"count":        len(list),
+			"deletedNodes": list,
+		})
+		return
+	}
+
 	// 17. Node Detail & Specific Actions (/api/v1/nodes/{nodeId}/... or /api/nodes/{nodeId}/...)
 	if strings.HasPrefix(path, "/api/v1/nodes/") || strings.HasPrefix(path, "/api/nodes/") {
 		parts := strings.Split(strings.Trim(path, "/"), "/")
@@ -1934,77 +2109,173 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 			// DELETE /api/v1/nodes/{id}
 			if len(parts) == nodeIdx+1 && r.Method == http.MethodDelete {
-				ok := rt.sm.DeleteNode(nodeID)
+				if nodeID == "NODE-30487DE85D5C" {
+					sendJSON(w, http.StatusBadRequest, map[string]interface{}{
+						"success": false,
+						"error":   "Main Circuit Breaker is locked and protected from deletion",
+					})
+					return
+				}
+
+				var delReq struct {
+					Reason string `json:"reason"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&delReq)
+				reason := delReq.Reason
+				if reason == "" {
+					reason = "User initiated deletion"
+				}
+
+				ok := rt.sm.DeleteNodeWithDetails(nodeID, "admin", reason)
+				if !ok {
+					sendJSON(w, http.StatusNotFound, map[string]interface{}{
+						"success": false,
+						"error":   fmt.Sprintf("Node '%s' not found or could not be deleted", nodeID),
+					})
+					return
+				}
+
 				if rt.syncer != nil && rt.syncer.IsCentralOnline() {
-					go func(nid string) {
+					go func(nid, rsn string) {
 						delURL := fmt.Sprintf("%s/api/v1/nodes/%s", rt.cfg.Central.URL, nid)
-						req, _ := http.NewRequest(http.MethodDelete, delURL, nil)
+						payload, _ := json.Marshal(map[string]string{"reason": rsn})
+						req, _ := http.NewRequest(http.MethodDelete, delURL, bytes.NewReader(payload))
+						req.Header.Set("Content-Type", "application/json")
 						_, _ = http.DefaultClient.Do(req)
-					}(nodeID)
+					}(nodeID, reason)
 				}
 				if rt.syncer != nil {
 					_ = rt.sm.SaveConfigCache(filepath.Join(rt.cfg.Storage.DataDir, "config_cache.json"))
 				}
-				if rt.database != nil {
-					rt.database.LogAudit("DEVICE_DELETED", nodeID, fmt.Sprintf("Node %s removed from fleet", nodeID))
-				}
 				sendJSON(w, http.StatusOK, map[string]interface{}{
-					"success": ok,
+					"success": true,
 					"nodeId":  nodeID,
-					"message": fmt.Sprintf("Device '%s' successfully removed from fleet", nodeID),
+					"message": fmt.Sprintf("Device '%s' removed from active fleet. It will not auto-reconnect unless restored.", nodeID),
 				})
 				return
 			}
 
-			// POST /api/v1/nodes/{id}/restart
-			if len(parts) == 5 && parts[4] == "restart" && r.Method == http.MethodPost {
-				cmdUUID := fmt.Sprintf("cmd-reboot-%d", time.Now().UnixNano())
-				rebootCmd := &state.Command{
-					CommandUUID: cmdUUID,
-					UUID:        cmdUUID,
-					Action:      "reboot",
-					Type:        "REBOOT",
-					ExpiresAt:   time.Now().Unix() + 30,
+			// POST /api/v1/nodes/{id}/restore
+			if len(parts) == nodeIdx+2 && parts[nodeIdx+1] == "restore" && r.Method == http.MethodPost {
+				record, err := rt.sm.RestoreNode(nodeID)
+				if err != nil {
+					sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": err.Error()})
+					return
 				}
-				rt.sm.QueueCommand(nodeID, rebootCmd)
 
-				if node, ok := rt.sm.GetNode(nodeID); ok && node.IP != "" && node.IP != "127.0.0.1" {
-					go func(ip string) {
-						client := &http.Client{Timeout: 1 * time.Second}
-						resp, err := client.Post(fmt.Sprintf("http://%s/api/system/restart", ip), "application/json", nil)
-						if err == nil && resp != nil {
-							_ = resp.Body.Close()
-						}
-					}(node.IP)
+				// If node has an IP, probe it in background to re-sync channels and bring online
+				if ip, ok := record["ip_address"].(string); ok && ip != "" && ip != "0.0.0.0" {
+					go func(ipAddr, nid string) {
+						rt.probeAndRegisterNode(ipAddr, 1, 0, "")
+					}(ip, nodeID)
+				}
+
+				if rt.syncer != nil && rt.syncer.IsCentralOnline() {
+					go func(nid string) {
+						restoreURL := fmt.Sprintf("%s/api/v1/nodes/%s/restore", rt.cfg.Central.URL, nid)
+						req, _ := http.NewRequest(http.MethodPost, restoreURL, nil)
+						_, _ = http.DefaultClient.Do(req)
+					}(nodeID)
+				}
+
+				if rt.syncer != nil {
+					_ = rt.sm.SaveConfigCache(filepath.Join(rt.cfg.Storage.DataDir, "config_cache.json"))
+				}
+
+				nodeName, _ := record["name"].(string)
+				if nodeName == "" {
+					nodeName = nodeID
+				}
+				sendJSON(w, http.StatusOK, map[string]interface{}{
+					"success": true,
+					"nodeId":  nodeID,
+					"message": fmt.Sprintf("Device '%s' successfully restored to active fleet!", nodeName),
+					"node":    record,
+				})
+				return
+			}
+
+			// POST /api/v1/nodes/{id}/assign or move
+			if len(parts) == nodeIdx+2 && (parts[nodeIdx+1] == "assign" || parts[nodeIdx+1] == "move") && r.Method == http.MethodPost {
+				var assignReq struct {
+					HomeID     int    `json:"homeId"`
+					RoomID     int    `json:"roomId"`
+					IsCommon   bool   `json:"isCommon"`
+					TargetRoom string `json:"targetRoom"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&assignReq)
+
+				updatedNode, err := rt.sm.AssignNodeToRoom(nodeID, assignReq.HomeID, assignReq.RoomID, assignReq.TargetRoom, assignReq.IsCommon)
+				if err != nil {
+					sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": err.Error()})
+					return
+				}
+
+				if rt.syncer != nil && rt.syncer.IsCentralOnline() {
+					go func(nid string, payload []byte) {
+						assignURL := fmt.Sprintf("%s/api/v1/nodes/%s/assign", rt.cfg.Central.URL, nid)
+						req, _ := http.NewRequest(http.MethodPost, assignURL, bytes.NewReader(payload))
+						req.Header.Set("Content-Type", "application/json")
+						_, _ = http.DefaultClient.Do(req)
+					}(nodeID, mustMarshal(assignReq))
+				}
+
+				if rt.syncer != nil {
+					_ = rt.sm.SaveConfigCache(filepath.Join(rt.cfg.Storage.DataDir, "config_cache.json"))
 				}
 
 				sendJSON(w, http.StatusOK, map[string]interface{}{
 					"success": true,
-					"message": "Reboot command dispatched to " + nodeID,
+					"message": fmt.Sprintf("Node '%s' assigned successfully", nodeID),
+					"node":    updatedNode,
 				})
 				return
 			}
 
-			// POST /api/v1/nodes/{id}/test-auth
-			if len(parts) == 5 && parts[4] == "test-auth" && r.Method == http.MethodPost {
-				node, ok := rt.sm.GetNode(nodeID)
-				isOnline := ok && node.IsOnline
-				sendJSON(w, http.StatusOK, map[string]interface{}{
-					"success":       true,
-					"authenticated": true,
-					"online":        isOnline,
-				})
-				return
-			}
-
-			// PUT or POST /api/v1/nodes/{id}/settings
-			if len(parts) == 5 && parts[4] == "settings" && (r.Method == http.MethodPut || r.Method == http.MethodPost) {
+			// PUT /api/v1/nodes/{id} or PUT/POST /api/v1/nodes/{id}/settings
+			isSettingsCall := (len(parts) == nodeIdx+1 && r.Method == http.MethodPut) ||
+				(len(parts) == nodeIdx+2 && parts[nodeIdx+1] == "settings" && (r.Method == http.MethodPut || r.Method == http.MethodPost))
+			if isSettingsCall {
 				var req struct {
-					Name string `json:"name"`
+					Name         string `json:"name"`
+					IP           string `json:"ip"`
+					IPAddress    string `json:"ip_address"`
+					Room         string `json:"room"`
+					HomeID       int    `json:"home_id"`
+					RoomID       int    `json:"room_id"`
+					AuthUsername string `json:"auth_username"`
+					AuthPassword string `json:"auth_password"`
 				}
 				_ = json.NewDecoder(r.Body).Decode(&req)
-				rt.sm.UpdateNodeSettings(nodeID, req.Name)
-				sendJSON(w, http.StatusOK, map[string]interface{}{"success": true})
+				targetIP := req.IP
+				if targetIP == "" {
+					targetIP = req.IPAddress
+				}
+
+				updatedNode, err := rt.sm.UpdateNodeSettings(nodeID, req.Name, targetIP, req.Room, req.HomeID, req.RoomID, req.AuthUsername, req.AuthPassword)
+				if err != nil {
+					sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": err.Error()})
+					return
+				}
+
+				if rt.syncer != nil && rt.syncer.IsCentralOnline() {
+					go func(nid string, payload []byte) {
+						settURL := fmt.Sprintf("%s/api/v1/nodes/%s/settings", rt.cfg.Central.URL, nid)
+						req, _ := http.NewRequest(http.MethodPut, settURL, bytes.NewReader(payload))
+						req.Header.Set("Content-Type", "application/json")
+						_, _ = http.DefaultClient.Do(req)
+					}(nodeID, mustMarshal(req))
+				}
+
+				if rt.syncer != nil {
+					_ = rt.sm.SaveConfigCache(filepath.Join(rt.cfg.Storage.DataDir, "config_cache.json"))
+				}
+
+				sendJSON(w, http.StatusOK, map[string]interface{}{
+					"success": true,
+					"message": fmt.Sprintf("Node '%s' settings saved successfully", nodeID),
+					"node":    updatedNode,
+				})
 				return
 			}
 
@@ -2584,4 +2855,9 @@ func sendJSON(w http.ResponseWriter, status int, data interface{}) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)
+}
+
+func mustMarshal(v interface{}) []byte {
+	b, _ := json.Marshal(v)
+	return b
 }

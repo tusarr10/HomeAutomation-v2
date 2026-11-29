@@ -3,10 +3,12 @@ package state
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +45,9 @@ type Node struct {
 	IsOnline        bool      `json:"isOnline"`
 	Protocol        string    `json:"protocol,omitempty"`
 	LastSeenEpoch   int64     `json:"lastSeenEpoch"`
+	Room            string    `json:"room,omitempty"`
+	RoomID          *int      `json:"room_id,omitempty"`
+	HomeID          *int      `json:"home_id,omitempty"`
 	Channels        []Channel `json:"channels"`
 	Sensors         []Sensor  `json:"sensors"`
 	AuthUsername    string    `json:"auth_username,omitempty"`
@@ -181,6 +186,7 @@ type Room struct {
 	ID        string `json:"id"`
 	HomeID    string `json:"home_id"`
 	Name      string `json:"name"`
+	Floor     string `json:"floor,omitempty"`
 	Icon      string `json:"icon,omitempty"`
 	CreatedAt string `json:"created_at"`
 }
@@ -1263,42 +1269,129 @@ func (sm *StateManager) CreateHome(name, address string) Home {
 	return h
 }
 
-func (sm *StateManager) CreateRoom(homeID, name, icon string) Room {
+func (sm *StateManager) CreateRoom(homeID int, name, floor, icon string) (Room, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	if homeID == "" {
-		homeID = "home-primary"
+
+	var r Room
+	if sm.database != nil {
+		rec, err := sm.database.CreateRoom(homeID, name, floor, icon)
+		if err != nil {
+			return r, err
+		}
+		r = Room{
+			ID:        strconv.Itoa(rec.ID),
+			HomeID:    strconv.Itoa(rec.HomeID),
+			Name:      rec.Name,
+			Floor:     rec.Floor,
+			Icon:      rec.Icon,
+			CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		}
+	} else {
+		if homeID <= 0 {
+			homeID = 1
+		}
+		r = Room{
+			ID:        fmt.Sprintf("%d", time.Now().Unix()),
+			HomeID:    strconv.Itoa(homeID),
+			Name:      name,
+			Floor:     floor,
+			Icon:      icon,
+			CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		}
 	}
-	r := Room{
-		ID:        fmt.Sprintf("room-%d", time.Now().Unix()),
-		HomeID:    homeID,
-		Name:      name,
-		Icon:      icon,
-		CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
-	}
+
 	sm.rooms = append(sm.rooms, r)
-	return r
+	return r, nil
 }
 
-func (sm *StateManager) DeleteRoom(roomID string) bool {
+func (sm *StateManager) UpdateRoom(roomID int, name, floor, icon string, homeID int) (Room, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+
+	var updatedRoom Room
+	if sm.database != nil {
+		rec, err := sm.database.UpdateRoom(roomID, name, floor, icon, homeID)
+		if err != nil {
+			return updatedRoom, err
+		}
+		updatedRoom = Room{
+			ID:        strconv.Itoa(rec.ID),
+			HomeID:    strconv.Itoa(rec.HomeID),
+			Name:      rec.Name,
+			Floor:     rec.Floor,
+			Icon:      rec.Icon,
+			CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		}
+	} else {
+		updatedRoom = Room{
+			ID:        strconv.Itoa(roomID),
+			HomeID:    strconv.Itoa(homeID),
+			Name:      name,
+			Floor:     floor,
+			Icon:      icon,
+			CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		}
+	}
+
+	// Update in-memory sm.rooms
+	rIDStr := strconv.Itoa(roomID)
+	for i, r := range sm.rooms {
+		if r.ID == rIDStr {
+			sm.rooms[i] = updatedRoom
+			break
+		}
+	}
+
+	// Update in-memory nodes if room name changed
+	for _, n := range sm.nodes {
+		if n.RoomID != nil && *n.RoomID == roomID {
+			n.Room = name
+			for cIdx := range n.Channels {
+				n.Channels[cIdx].Room = name
+			}
+		}
+	}
+
+	return updatedRoom, nil
+}
+
+func (sm *StateManager) DeleteRoom(roomIDStr string) (bool, error) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	roomID, _ := strconv.Atoi(roomIDStr)
+	if sm.database != nil && roomID > 0 {
+		if err := sm.database.DeleteRoom(roomID); err != nil {
+			return false, err
+		}
+	}
+
 	filtered := make([]Room, 0, len(sm.rooms))
 	found := false
 	for _, r := range sm.rooms {
-		if r.ID != roomID {
+		if r.ID != roomIDStr {
 			filtered = append(filtered, r)
 		} else {
 			found = true
 		}
 	}
 	sm.rooms = filtered
-	return found
+	return found, nil
 }
 
 func (sm *StateManager) DeleteNode(nodeID string) bool {
+	return sm.DeleteNodeWithDetails(nodeID, "admin", "User deleted")
+}
+
+func (sm *StateManager) DeleteNodeWithDetails(nodeID string, deletedBy, reason string) bool {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+
+	if nodeID == "NODE-30487DE85D5C" {
+		return false
+	}
+
 	found := false
 	if _, ok := sm.nodes[nodeID]; ok {
 		delete(sm.nodes, nodeID)
@@ -1306,7 +1399,7 @@ func (sm *StateManager) DeleteNode(nodeID string) bool {
 		found = true
 	}
 	if sm.database != nil {
-		if err := sm.database.DeleteNode(nodeID); err == nil {
+		if err := sm.database.DeleteNodeWithDetails(nodeID, deletedBy, reason); err == nil {
 			found = true
 		}
 	}
@@ -1314,6 +1407,95 @@ func (sm *StateManager) DeleteNode(nodeID string) bool {
 		sm.emit("node_deleted", map[string]string{"nodeId": nodeID})
 	}
 	return found
+}
+
+func (sm *StateManager) RestoreNode(nodeID string) (map[string]any, error) {
+	if sm.database == nil {
+		return nil, errors.New("database not initialized")
+	}
+
+	record, err := sm.database.RestoreNode(nodeID)
+	if err != nil {
+		return nil, err
+	}
+
+	sm.mu.Lock()
+	name, _ := record["name"].(string)
+	ip, _ := record["ip_address"].(string)
+	mac, _ := record["mac"].(string)
+	if name == "" {
+		name = nodeID
+	}
+
+	sm.nodes[nodeID] = &Node{
+		NodeID:          nodeID,
+		NodeName:        name,
+		IP:              ip,
+		MAC:             mac,
+		FirmwareVersion: "1.6.0",
+		IsOnline:        false,
+		Channels:        make([]Channel, 0),
+		Sensors:         make([]Sensor, 0),
+	}
+	sm.mu.Unlock()
+
+	sm.emit("node_restored", map[string]interface{}{"nodeId": nodeID, "record": record})
+	return record, nil
+}
+
+func (sm *StateManager) IsNodeDeleted(nodeID string) bool {
+	if sm.database == nil {
+		return false
+	}
+	return sm.database.IsNodeDeleted(nodeID)
+}
+
+func (sm *StateManager) AssignNodeToRoom(nodeID string, homeID, roomID int, targetRoom string, isCommon bool) (*Node, error) {
+	var finalRoomName string
+	var finalRoomID *int
+
+	if sm.database != nil {
+		rec, err := sm.database.AssignNodeToRoom(nodeID, homeID, roomID, targetRoom, isCommon)
+		if err != nil {
+			return nil, err
+		}
+		finalRoomName = rec.Room
+		finalRoomID = rec.RoomID
+	} else {
+		finalRoomName = targetRoom
+		if finalRoomName == "" {
+			finalRoomName = "General"
+		}
+		if !isCommon && roomID > 0 {
+			finalRoomID = &roomID
+		}
+	}
+
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	n, ok := sm.nodes[nodeID]
+	if !ok {
+		n = &Node{
+			NodeID:   nodeID,
+			NodeName: nodeID,
+			Channels: make([]Channel, 0),
+			Sensors:  make([]Sensor, 0),
+		}
+		sm.nodes[nodeID] = n
+	}
+
+	n.Room = finalRoomName
+	n.RoomID = finalRoomID
+	if homeID > 0 {
+		n.HomeID = &homeID
+	}
+	for i := range n.Channels {
+		n.Channels[i].Room = finalRoomName
+	}
+
+	sm.emit("node_updated", map[string]interface{}{"nodeId": nodeID, "room": finalRoomName})
+	return n, nil
 }
 
 func (sm *StateManager) SyncNodeChannelsFromHardware(nodeID string, channels []Channel) {
@@ -1381,7 +1563,7 @@ func (sm *StateManager) DeleteRelay(nodeID string, channelID int) bool {
 	return true
 }
 
-func (sm *StateManager) UpdateNodeSettings(nodeID string, name string) bool {
+func (sm *StateManager) UpdateNodeName(nodeID string, name string) bool {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	if n, ok := sm.nodes[nodeID]; ok {
@@ -1391,6 +1573,57 @@ func (sm *StateManager) UpdateNodeSettings(nodeID string, name string) bool {
 		return true
 	}
 	return false
+}
+
+func (sm *StateManager) UpdateNodeSettings(nodeID, name, ip, room string, homeID, roomID int, authUser, authPass string) (*Node, error) {
+	if sm.database != nil {
+		_, err := sm.database.UpdateNodeSettingsFull(nodeID, name, ip, room, homeID, roomID, authUser, authPass)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	n, ok := sm.nodes[nodeID]
+	if !ok {
+		n = &Node{
+			NodeID:   nodeID,
+			NodeName: name,
+			Channels: make([]Channel, 0),
+			Sensors:  make([]Sensor, 0),
+		}
+		sm.nodes[nodeID] = n
+	}
+
+	if name != "" {
+		n.NodeName = name
+	}
+	if ip != "" {
+		n.IP = ip
+	}
+	if room != "" {
+		n.Room = room
+		for i := range n.Channels {
+			n.Channels[i].Room = room
+		}
+	}
+	if roomID > 0 {
+		n.RoomID = &roomID
+	}
+	if homeID > 0 {
+		n.HomeID = &homeID
+	}
+	if authUser != "" {
+		n.AuthUsername = authUser
+	}
+	if authPass != "" {
+		n.AuthPassword = authPass
+	}
+
+	sm.emit("node_updated", map[string]interface{}{"nodeId": nodeID, "name": n.NodeName, "ip": n.IP, "room": n.Room})
+	return n, nil
 }
 
 func (sm *StateManager) UpdateBreaker(b BreakerData) {
@@ -1575,6 +1808,10 @@ func (sm *StateManager) MergeCentralNodes(nodesData []map[string]interface{}) {
 			nodeID, _ = raw["id"].(string)
 		}
 		if nodeID == "" {
+			continue
+		}
+
+		if sm.database != nil && sm.database.IsNodeDeleted(nodeID) {
 			continue
 		}
 

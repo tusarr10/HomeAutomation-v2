@@ -337,6 +337,9 @@ class NodeManager {
       if (Array.isArray(data.nodes)) {
         for (const node of data.nodes) {
           if (node.nodeId) {
+            if (this.db.isNodeDeleted(node.nodeId)) {
+              continue; // Suppress resurrection of user-deleted nodes
+            }
             updatedNodes++;
             this.db.setNodeOnline(node.nodeId, Boolean(node.isOnline));
             if (node.isOnline) {
@@ -369,6 +372,12 @@ class NodeManager {
 
     const nodeId = data.nodeId || data.node_id;
     if (!nodeId) return [];
+
+    // Suppress telemetry and auto-registration for user-deleted nodes
+    if (this.db.isNodeDeleted(nodeId)) {
+      this.db.recordDeletedNodeHeartbeat(nodeId, clientIp || data.ip, data);
+      return [];
+    }
 
     // Optional token validation
     const expectedToken = (this.config.auth_token || '').trim();
@@ -1633,6 +1642,57 @@ class NodeManager {
     if (nodeIp) this.nodeServerKeys.delete(nodeIp);
     this.db.logAudit('NODE_UNPAIRED', nodeId, `Unpaired node '${node.name}' (${nodeIp}) from central server`);
     return { success: true, message: 'Node unpaired successfully' };
+  }
+
+  // === NODE DELETION & RESTORATION (LIFECYCLE MANAGEMENT) ===
+
+  async deleteNode(nodeId, options = {}) {
+    if (nodeId === 'NODE-30487DE85D5C') {
+      throw new Error('Main Circuit Breaker is locked and protected from deletion');
+    }
+
+    // Try graceful unpair over HTTP
+    await this.unpairNode(nodeId).catch(() => {});
+
+    // Clear all in-memory telemetry and status caches
+    this.onlineNodesCache.delete(nodeId);
+    this.nodeUptimes.delete(nodeId);
+    if (this.nodeExpanderStatus) this.nodeExpanderStatus.delete(nodeId);
+    if (this.nodeServerKeys) this.nodeServerKeys.delete(nodeId);
+
+    const ok = this.db.deleteNode(nodeId, options);
+    if (ok) {
+      this.broadcast('node_deleted', { nodeId });
+      this.broadcastNotification(
+        'Device Removed',
+        `Device '${nodeId}' was removed from fleet. It will not auto-reconnect unless restored.`,
+        'WARN',
+        'SYSTEM',
+        { nodeId }
+      );
+    }
+    return ok;
+  }
+
+  async restoreNode(nodeId) {
+    const record = this.db.restoreNode(nodeId);
+    if (!record) return null;
+
+    this.broadcast('node_restored', { nodeId, record });
+    this.broadcastNotification(
+      'Device Restored',
+      `Device '${record.name || nodeId}' was restored to active fleet.`,
+      'INFO',
+      'SYSTEM',
+      { nodeId }
+    );
+
+    // If device has a known IP, attempt immediate probe to re-discover channels and bring online
+    if (record.ip_address) {
+      this.pollSingleNode({ node_id: nodeId, ip_address: record.ip_address }).catch(() => {});
+    }
+
+    return record;
   }
 
   // === I2C & PCF8574 EXPANDER MANAGEMENT ===
