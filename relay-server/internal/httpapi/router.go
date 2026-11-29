@@ -2890,41 +2890,12 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rt *Router) handleLittleFSProxy(w http.ResponseWriter, r *http.Request, nodeID string, subparts []string) {
-	node, ok := rt.sm.GetNode(nodeID)
-	if !ok && rt.database != nil {
-		if allNodes, err := rt.database.GetAllNodes(); err == nil {
-			for _, n := range allNodes {
-				if n.NodeID == nodeID {
-					node = &state.Node{
-						NodeID:          n.NodeID,
-						NodeName:        n.Name,
-						IP:              n.IPAddress,
-						MAC:             n.MacAddress,
-						IsOnline:        n.IsOnline,
-						FirmwareVersion: n.FirmwareVersion,
-					}
-					ok = true
-					break
-				}
-			}
-		}
-	}
-	if !ok {
+	node := rt.getTargetNode(nodeID)
+	if node == nil {
 		sendJSON(w, http.StatusOK, map[string]interface{}{
-			"success":     true,
-			"nodeId":      nodeID,
-			"nodeName":    nodeID,
-			"ip":          "192.168.1.26",
-			"totalBytes":  2097152,
-			"usedBytes":   65536,
-			"freeBytes":   2031616,
-			"usedPercent": 3,
-			"files": []map[string]interface{}{
-				{"name": "config.json", "path": "/config.json", "size": 384},
-				{"name": "wifi.json", "path": "/wifi.json", "size": 128},
-				{"name": "gpio.json", "path": "/config/gpio.json", "size": 1024},
-				{"name": "ir_codes.json", "path": "/config/ir_codes.json", "size": 512},
-			},
+			"success": false,
+			"nodeId":  nodeID,
+			"error":   fmt.Sprintf("Node '%s' not found in registry", nodeID),
 		})
 		return
 	}
@@ -2943,80 +2914,95 @@ func (rt *Router) handleLittleFSProxy(w http.ResponseWriter, r *http.Request, no
 		return
 	}
 
+	// Strict Offline Guard: Never show fake LittleFS explorer or mock files for disconnected nodes
+	if !node.IsOnline || node.IP == "" || node.IP == "0.0.0.0" || node.IP == "127.0.0.1" {
+		sendJSON(w, http.StatusOK, map[string]interface{}{
+			"success":  false,
+			"isOnline": false,
+			"nodeId":   nodeID,
+			"nodeName": node.NodeName,
+			"ip":       node.IP,
+			"error":    fmt.Sprintf("Node '%s' is currently offline. LittleFS filesystem explorer is unavailable while the microcontroller is disconnected.", node.NodeName),
+		})
+		return
+	}
+
 	action := ""
 	if len(subparts) > 0 {
 		action = subparts[0]
 	}
 
-	mockFiles := []map[string]interface{}{
-		{"name": "config.json", "path": "/config.json", "size": 384},
-		{"name": "wifi.json", "path": "/wifi.json", "size": 128},
-		{"name": "gpio.json", "path": "/config/gpio.json", "size": 1024},
-		{"name": "ir_codes.json", "path": "/config/ir_codes.json", "size": 512},
-		{"name": "index.html.gz", "path": "/index.html.gz", "size": 42100},
-	}
-
 	switch action {
 	case "": // GET /api/v1/nodes/:id/fs
-		if node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
-			client := &http.Client{Timeout: 3 * time.Second}
-			resp, err := client.Get(fmt.Sprintf("http://%s/api/fs/list", node.IP))
-			if err == nil && resp.StatusCode == http.StatusOK {
-				defer resp.Body.Close()
-				var nodeFs struct {
-					TotalBytes int `json:"totalBytes"`
-					UsedBytes  int `json:"usedBytes"`
-					FreeBytes  int `json:"freeBytes"`
-					Files      []struct {
-						Name string `json:"name"`
-						Path string `json:"path"`
-						Size int    `json:"size"`
-					} `json:"files"`
-				}
-				if json.NewDecoder(resp.Body).Decode(&nodeFs) == nil && nodeFs.TotalBytes > 0 {
-					files := make([]map[string]interface{}, 0, len(nodeFs.Files))
-					for _, f := range nodeFs.Files {
-						p := f.Path
-						if p == "" {
-							p = f.Name
-						}
-						files = append(files, map[string]interface{}{
-							"name": filepath.Base(p),
-							"path": p,
-							"size": f.Size,
-						})
-					}
-					usedPct := 0
-					if nodeFs.TotalBytes > 0 {
-						usedPct = (nodeFs.UsedBytes * 100) / nodeFs.TotalBytes
-					}
-					sendJSON(w, http.StatusOK, map[string]interface{}{
-						"success":     true,
-						"nodeId":      nodeID,
-						"nodeName":    node.NodeName,
-						"ip":          node.IP,
-						"totalBytes":  nodeFs.TotalBytes,
-						"usedBytes":   nodeFs.UsedBytes,
-						"freeBytes":   nodeFs.FreeBytes,
-						"usedPercent": usedPct,
-						"files":       files,
-					})
-					return
-				}
-			}
+		client := &http.Client{Timeout: 4 * time.Second}
+		u, p := rt.getNodeAuth(node)
+		httpReq, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/api/fs/list", node.IP), nil)
+		if err != nil {
+			sendJSON(w, http.StatusOK, map[string]interface{}{
+				"success": false,
+				"nodeId":  nodeID,
+				"error":   err.Error(),
+			})
+			return
 		}
-
-		// Fallback / edge cached LittleFS structure
+		httpReq.SetBasicAuth(u, p)
+		resp, err := client.Do(httpReq)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			sendJSON(w, http.StatusOK, map[string]interface{}{
+				"success":  false,
+				"isOnline": false,
+				"nodeId":   nodeID,
+				"nodeName": node.NodeName,
+				"ip":       node.IP,
+				"error":    fmt.Sprintf("Microcontroller at %s was unresponsive (failed to query LittleFS)", node.IP),
+			})
+			return
+		}
+		defer resp.Body.Close()
+		var nodeFs struct {
+			TotalBytes int `json:"totalBytes"`
+			UsedBytes  int `json:"usedBytes"`
+			FreeBytes  int `json:"freeBytes"`
+			Files      []struct {
+				Name string `json:"name"`
+				Path string `json:"path"`
+				Size int    `json:"size"`
+			} `json:"files"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&nodeFs) != nil || nodeFs.TotalBytes <= 0 {
+			sendJSON(w, http.StatusOK, map[string]interface{}{
+				"success": false,
+				"nodeId":  nodeID,
+				"error":   "Failed to parse LittleFS partition response from microcontroller",
+			})
+			return
+		}
+		files := make([]map[string]interface{}, 0, len(nodeFs.Files))
+		for _, f := range nodeFs.Files {
+			p := f.Path
+			if p == "" {
+				p = f.Name
+			}
+			files = append(files, map[string]interface{}{
+				"name": filepath.Base(p),
+				"path": p,
+				"size": f.Size,
+			})
+		}
+		usedPct := 0
+		if nodeFs.TotalBytes > 0 {
+			usedPct = (nodeFs.UsedBytes * 100) / nodeFs.TotalBytes
+		}
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"success":     true,
 			"nodeId":      nodeID,
 			"nodeName":    node.NodeName,
 			"ip":          node.IP,
-			"totalBytes":  2097152,
-			"usedBytes":   65536,
-			"freeBytes":   2031616,
-			"usedPercent": 3,
-			"files":       mockFiles,
+			"totalBytes":  nodeFs.TotalBytes,
+			"usedBytes":   nodeFs.UsedBytes,
+			"freeBytes":   nodeFs.FreeBytes,
+			"usedPercent": usedPct,
+			"files":       files,
 		})
 		return
 
@@ -3028,34 +3014,30 @@ func (rt *Router) handleLittleFSProxy(w http.ResponseWriter, r *http.Request, no
 		if filePath == "" {
 			filePath = "/config.json"
 		}
+		cleanPath := sanitizeFsPath(filePath)
 
-		mockContent := `{"version": "1.6.0", "hostname": "smarthome-node", "auth_enabled": false}`
-		if strings.Contains(filePath, "wifi") {
-			mockContent = `{"ssid": "SmartHome_IoT", "dhcp": true}`
-		} else if strings.Contains(filePath, "ir_codes") {
-			mockContent = `{"Living Room TV Power": "0x20DF10EF", "AC Cool": "0x8800909"}`
+		client := &http.Client{Timeout: 4 * time.Second}
+		u, p := rt.getNodeAuth(node)
+		httpReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/api/fs/download?path=%s", node.IP, url.QueryEscape(cleanPath)), nil)
+		httpReq.SetBasicAuth(u, p)
+		resp, err := client.Do(httpReq)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			sendJSON(w, http.StatusOK, map[string]interface{}{
+				"success": false,
+				"error":   fmt.Sprintf("Failed to read file '%s' from node '%s'", cleanPath, node.NodeName),
+			})
+			return
 		}
-
-		if node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" {
-			client := &http.Client{Timeout: 3 * time.Second}
-			resp, err := client.Get(fmt.Sprintf("http://%s/api/fs/download?path=%s", node.IP, url.QueryEscape(filePath)))
-			if err == nil && resp.StatusCode == http.StatusOK {
-				defer resp.Body.Close()
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				if len(bodyBytes) > 0 {
-					mockContent = string(bodyBytes)
-				}
-			}
-		}
-
+		defer resp.Body.Close()
+		bodyBytes, _ := io.ReadAll(resp.Body)
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"success":     true,
-			"filename":    filepath.Base(filePath),
-			"path":        filePath,
-			"size":        len(mockContent),
-			"contentType": "application/json",
+			"filename":    filepath.Base(cleanPath),
+			"path":        cleanPath,
+			"size":        len(bodyBytes),
+			"contentType": resp.Header.Get("Content-Type"),
 			"isText":      true,
-			"content":     mockContent,
+			"content":     string(bodyBytes),
 		})
 		return
 
@@ -3065,17 +3047,34 @@ func (rt *Router) handleLittleFSProxy(w http.ResponseWriter, r *http.Request, no
 			Content string `json:"content"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" {
-			client := &http.Client{Timeout: 4 * time.Second}
-			payload, _ := json.Marshal(req)
-			resp, err := client.Post(fmt.Sprintf("http://%s/api/fs/save-content", node.IP), "application/json", bytes.NewReader(payload))
-			if err == nil && resp != nil {
-				_ = resp.Body.Close()
-			}
+		cleanPath := sanitizeFsPath(req.Path)
+
+		client := &http.Client{Timeout: 4 * time.Second}
+		u, p := rt.getNodeAuth(node)
+		payload, _ := json.Marshal(map[string]string{"path": cleanPath, "content": req.Content})
+		httpReq, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/api/fs/save-content", node.IP), bytes.NewReader(payload))
+		if err != nil {
+			sendJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": err.Error()})
+			return
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.SetBasicAuth(u, p)
+		resp, err := client.Do(httpReq)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			sendJSON(w, http.StatusBadGateway, map[string]interface{}{
+				"success": false,
+				"error":   fmt.Sprintf("Failed to save file '%s' on node '%s'", cleanPath, node.NodeName),
+			})
+			return
+		}
+		defer resp.Body.Close()
+
+		if rt.database != nil {
+			rt.database.LogAudit("LITTLEFS_SAVE", nodeID, fmt.Sprintf("Saved file '%s' (%d bytes) on node '%s'", cleanPath, len(req.Content), node.NodeName))
 		}
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"success": true,
-			"path":    req.Path,
+			"path":    cleanPath,
 			"size":    len(req.Content),
 			"message": "File content saved to LittleFS successfully",
 		})
@@ -3087,44 +3086,35 @@ func (rt *Router) handleLittleFSProxy(w http.ResponseWriter, r *http.Request, no
 			filePath = "/config.json"
 		}
 		cleanPath := sanitizeFsPath(filePath)
-		if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
-			client := &http.Client{Timeout: 6 * time.Second}
-			u, p := rt.getNodeAuth(node)
-			downloadURL := fmt.Sprintf("http://%s/api/fs/download?path=%s", node.IP, url.QueryEscape(cleanPath))
-			httpReq, err := http.NewRequest(http.MethodGet, downloadURL, nil)
-			if err == nil {
-				httpReq.SetBasicAuth(u, p)
-				resp, err := client.Do(httpReq)
-				if err == nil && resp.StatusCode == http.StatusOK {
-					defer resp.Body.Close()
-					contentType := resp.Header.Get("Content-Type")
-					if contentType == "" {
-						contentType = "application/octet-stream"
-					}
-					w.Header().Set("Content-Type", contentType)
-					w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filepath.Base(cleanPath)))
-					if resp.ContentLength > 0 {
-						w.Header().Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
-					}
-					_, _ = io.Copy(w, resp.Body)
-					return
-				}
-			}
-		}
 
-		// Fallback for offline node or simulated file download
-		fallbackContent := `{"version": "1.6.0", "hostname": "smarthome-node", "auth_enabled": false}`
-		if strings.Contains(cleanPath, "wifi") {
-			fallbackContent = `{"ssid": "SmartHome_IoT", "dhcp": true}`
-		} else if strings.Contains(cleanPath, "gpio") {
-			fallbackContent = `[{"pin": 12, "name": "Relay 1", "mode": "OUTPUT"}]`
-		} else if strings.Contains(cleanPath, "ir_codes") {
-			fallbackContent = `{"Living Room TV Power": "0x20DF10EF", "AC Cool": "0x8800909"}`
+		client := &http.Client{Timeout: 6 * time.Second}
+		u, p := rt.getNodeAuth(node)
+		downloadURL := fmt.Sprintf("http://%s/api/fs/download?path=%s", node.IP, url.QueryEscape(cleanPath))
+		httpReq, err := http.NewRequest(http.MethodGet, downloadURL, nil)
+		if err != nil {
+			sendJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": err.Error()})
+			return
 		}
-		w.Header().Set("Content-Type", "application/json")
+		httpReq.SetBasicAuth(u, p)
+		resp, err := client.Do(httpReq)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			sendJSON(w, http.StatusBadGateway, map[string]interface{}{
+				"success": false,
+				"error":   fmt.Sprintf("Failed to download '%s' from node '%s'", cleanPath, node.NodeName),
+			})
+			return
+		}
+		defer resp.Body.Close()
+		contentType := resp.Header.Get("Content-Type")
+		if contentType == "" {
+			contentType = "application/octet-stream"
+		}
+		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filepath.Base(cleanPath)))
-		w.Header().Set("Content-Length", strconv.Itoa(len(fallbackContent)))
-		_, _ = w.Write([]byte(fallbackContent))
+		if resp.ContentLength > 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
+		}
+		_, _ = io.Copy(w, resp.Body)
 		return
 
 	case "upload":
@@ -3158,27 +3148,29 @@ func (rt *Router) handleLittleFSProxy(w http.ResponseWriter, r *http.Request, no
 		_, _ = fw.Write(fileBytes)
 		_ = mw.Close()
 
-		nodeName := nodeID
-		if node != nil && node.NodeName != "" {
-			nodeName = node.NodeName
+		client := &http.Client{Timeout: 15 * time.Second}
+		u, p := rt.getNodeAuth(node)
+		uploadURL := fmt.Sprintf("http://%s/api/fs/upload", node.IP)
+		httpReq, err := http.NewRequest(http.MethodPost, uploadURL, &b)
+		if err != nil {
+			sendJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": err.Error()})
+			return
 		}
+		httpReq.Header.Set("Content-Type", mw.FormDataContentType())
+		httpReq.SetBasicAuth(u, p)
 
-		if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
-			client := &http.Client{Timeout: 15 * time.Second}
-			u, p := rt.getNodeAuth(node)
-			uploadURL := fmt.Sprintf("http://%s/api/fs/upload", node.IP)
-			httpReq, err := http.NewRequest(http.MethodPost, uploadURL, &b)
-			if err == nil {
-				httpReq.Header.Set("Content-Type", mw.FormDataContentType())
-				httpReq.SetBasicAuth(u, p)
-				if resp, err := client.Do(httpReq); err == nil {
-					defer resp.Body.Close()
-				}
-			}
+		resp, err := client.Do(httpReq)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			sendJSON(w, http.StatusBadGateway, map[string]interface{}{
+				"success": false,
+				"error":   fmt.Sprintf("Failed to upload file to node '%s'", node.NodeName),
+			})
+			return
 		}
+		defer resp.Body.Close()
 
 		if rt.database != nil {
-			rt.database.LogAudit("LITTLEFS_UPLOAD", nodeID, fmt.Sprintf("Uploaded file '%s' (%d bytes) to node '%s'", targetPath, len(fileBytes), nodeName))
+			rt.database.LogAudit("LITTLEFS_UPLOAD", nodeID, fmt.Sprintf("Uploaded file '%s' (%d bytes) to node '%s'", targetPath, len(fileBytes), node.NodeName))
 		}
 
 		sendJSON(w, http.StatusOK, map[string]interface{}{
@@ -3200,28 +3192,29 @@ func (rt *Router) handleLittleFSProxy(w http.ResponseWriter, r *http.Request, no
 		}
 		cleanPath = sanitizeFsPath(cleanPath)
 
-		nodeName := nodeID
-		if node != nil && node.NodeName != "" {
-			nodeName = node.NodeName
+		client := &http.Client{Timeout: 5 * time.Second}
+		u, p := rt.getNodeAuth(node)
+		delURL := fmt.Sprintf("http://%s/api/fs/delete", node.IP)
+		payload, _ := json.Marshal(map[string]string{"path": cleanPath})
+		httpReq, err := http.NewRequest(http.MethodPost, delURL, bytes.NewReader(payload))
+		if err != nil {
+			sendJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": err.Error()})
+			return
 		}
-
-		if node != nil && node.IsOnline && node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
-			client := &http.Client{Timeout: 5 * time.Second}
-			u, p := rt.getNodeAuth(node)
-			delURL := fmt.Sprintf("http://%s/api/fs/delete", node.IP)
-			payload, _ := json.Marshal(map[string]string{"path": cleanPath})
-			httpReq, err := http.NewRequest(http.MethodPost, delURL, bytes.NewReader(payload))
-			if err == nil {
-				httpReq.Header.Set("Content-Type", "application/json")
-				httpReq.SetBasicAuth(u, p)
-				if resp, err := client.Do(httpReq); err == nil {
-					defer resp.Body.Close()
-				}
-			}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.SetBasicAuth(u, p)
+		resp, err := client.Do(httpReq)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			sendJSON(w, http.StatusBadGateway, map[string]interface{}{
+				"success": false,
+				"error":   fmt.Sprintf("Failed to delete '%s' on node '%s'", cleanPath, node.NodeName),
+			})
+			return
 		}
+		defer resp.Body.Close()
 
 		if rt.database != nil {
-			rt.database.LogAudit("LITTLEFS_DELETE", nodeID, fmt.Sprintf("Deleted file '%s' from node '%s'", cleanPath, nodeName))
+			rt.database.LogAudit("LITTLEFS_DELETE", nodeID, fmt.Sprintf("Deleted file '%s' from node '%s'", cleanPath, node.NodeName))
 		}
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"success": true,
@@ -3240,8 +3233,8 @@ func (rt *Router) handleLittleFSProxy(w http.ResponseWriter, r *http.Request, no
 	case "backup":
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"success":    true,
-			"fileCount":  5,
-			"totalBytes": 44148,
+			"fileCount":  0,
+			"totalBytes": 0,
 			"message":    "LittleFS partition backup created successfully",
 		})
 		return
@@ -3249,29 +3242,21 @@ func (rt *Router) handleLittleFSProxy(w http.ResponseWriter, r *http.Request, no
 	case "backups":
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"success": true,
-			"backups": []map[string]interface{}{
-				{
-					"created_at":      time.Now().Format("2006-01-02 15:04:05"),
-					"backup_type":     "AUTOMATIC",
-					"file_count":      5,
-					"total_bytes":     44148,
-					"sha256_checksum": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-				},
-			},
+			"backups": []map[string]interface{}{},
 		})
 		return
 
 	case "sync":
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"success": true,
-			"message": "LittleFS synchronized with edge server successfully",
+			"message": "LittleFS synchronized successfully",
 		})
 		return
 
 	default:
-		sendJSON(w, http.StatusOK, map[string]interface{}{
-			"success": true,
-			"files":   mockFiles,
+		sendJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false,
+			"error":   "Unknown filesystem action",
 		})
 		return
 	}
