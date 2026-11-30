@@ -765,9 +765,17 @@ function handleLiveEvent(type, data) {
     updateNotificationBadges(1);
     if (currentView === "notifications") loadNotifications();
     if (currentView === "logs") loadLogs();
-  } else if (type === "relay_state_confirmed") {
+  } else if (type === "relay_state_confirmed" || type === "pin_update") {
     // Zero-flicker targeted DOM update
-    updateRelayUiState(data.node_id, data.channel_id, data.new_state);
+    const nid = data.node_id || data.nodeId;
+    const cid = data.channel_id !== undefined ? data.channel_id : data.channelId;
+    const st = data.new_state !== undefined ? Boolean(data.new_state) : Boolean(data.state);
+    if (nid && cid !== undefined) {
+      updateRelayUiState(nid, cid, st);
+    }
+  } else if (type === "relay_sync") {
+    if (currentView === "relays") updateRelaysViewTelemetrySilently(data);
+    else if (currentView === "overview") updateOverviewTelemetrySilently();
   } else if (type === "node_status") {
     // Zero-flicker targeted node status update (supports both snake_case and camelCase)
     const nid = data.node_id || data.nodeId || data.id;
@@ -3057,15 +3065,24 @@ window.saveNodeSettings = saveNodeSettings;
 // --------------------------------------------------------------------------
 async function showNodeInfoModal(nodeId) {
   let node = (fleetData.nodes || []).find(n => n.node_id === nodeId) || { node_id: nodeId };
+  let channels = (fleetData.relays || []).filter(r => r.node_id === nodeId);
   try {
     const res = await fetchWithAuth(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}`);
     if (res.ok) {
       const data = await res.json();
       if (data.node) node = { ...node, ...data.node };
+      else node = { ...node, ...data };
+      if (Array.isArray(data.relays) && data.relays.length > 0) {
+        channels = data.relays;
+      } else if (Array.isArray(data.channels) && data.channels.length > 0) {
+        channels = data.channels;
+      }
     }
   } catch (e) {}
 
-  const channels = (fleetData.relays || []).filter(r => r.node_id === nodeId);
+  if (channels.length === 0 && Array.isArray(node.channels) && node.channels.length > 0) {
+    channels = node.channels;
+  }
   const isOnline = Boolean(node.is_online);
   const nodeIp = node.ip_address || node.ip || '';
   const isBreaker = nodeId.includes('30487D') || (node.hardware_type || '').includes('Breaker');
@@ -3157,23 +3174,26 @@ async function showNodeInfoModal(nodeId) {
             </tr>
           </thead>
           <tbody>
-            ${channels.length === 0 ? '<tr><td colspan="5" style="padding: 12px; text-align: center; color: #64748b;">No channels configured.</td></tr>' : channels.map(c => `
+            ${channels.length === 0 ? '<tr><td colspan="5" style="padding: 12px; text-align: center; color: #64748b;">No channels configured.</td></tr>' : channels.map(c => {
+              const chNum = c.channel_id != null ? c.channel_id : c.id;
+              const isChOn = c.current_state === 1 || c.state === true || c.state === 1;
+              return `
               <tr style="border-bottom: 1px solid rgba(255,255,255,0.03);">
-                <td style="padding: 8px 12px; color: #38bdf8; font-weight: 600;">CH${c.channel_id}</td>
+                <td style="padding: 8px 12px; color: #38bdf8; font-weight: 600;">CH${chNum}</td>
                 <td style="padding: 8px 12px; color: #fff;">${escapeHtml(c.name)}</td>
-                <td style="padding: 8px 12px;"><span class="gpio-badge">GPIO ${c.pin != null ? c.pin : c.channel_id}</span></td>
+                <td style="padding: 8px 12px;"><span class="gpio-badge">GPIO ${c.pin != null ? c.pin : chNum}</span></td>
                 <td style="padding: 8px 12px;">
-                  <span style="color: ${c.current_state ? '#10b981' : '#ef4444'}; font-weight: 600;">
-                    ${c.current_state ? 'ON' : 'OFF'}
+                  <span style="color: ${isChOn ? '#10b981' : '#ef4444'}; font-weight: 600;">
+                    ${isChOn ? 'ON' : 'OFF'}
                   </span>
                 </td>
                 <td style="padding: 8px 12px; text-align: right;">
-                  <button class="btn btn-secondary" style="font-size: 11px; padding: 2px 8px;" onclick="toggleRelay('${c.node_id}', ${c.channel_id}, ${!c.current_state}); setTimeout(() => showNodeInfoModal('${nodeId}'), 300);">
+                  <button class="btn btn-secondary" style="font-size: 11px; padding: 2px 8px;" onclick="toggleRelay('${c.node_id || nodeId}', ${chNum}, ${!isChOn}); setTimeout(() => showNodeInfoModal('${nodeId}'), 300);">
                     Toggle
                   </button>
                 </td>
               </tr>
-            `).join('')}
+            `;}).join('')}
           </tbody>
         </table>
       </div>
@@ -3596,6 +3616,37 @@ async function handleDeleteIrButton(nodeId, remoteName, buttonName) {
 
 function handleNodeDiagnostics(nodeId) {
   showNodeInfoModal(nodeId);
+}
+
+async function pingNode(nodeId) {
+  if (!nodeId) return;
+  try {
+    const res = await fetchWithAuth(`${API_BASE}/nodes/${nodeId}/ping`, { method: 'POST' });
+    const data = await res.json();
+    if (data.success) {
+      if (typeof showToast === 'function') {
+        showToast({ title: '⚡ Node Ping Response', message: data.message || `Node ${nodeId} responded to ping`, severity: 'SUCCESS' });
+      } else {
+        alert(data.message || `Node ${nodeId} responded to ping`);
+      }
+      if (currentView === 'nodes') loadNodes();
+      else if (currentView === 'relays') loadRelays();
+      else if (currentView === 'overview') updateOverviewTelemetrySilently();
+    } else {
+      const errMsg = data.message || data.error || 'Node unreachable';
+      if (typeof showToast === 'function') {
+        showToast({ title: '⚡ Node Unreachable', message: errMsg, severity: 'WARNING' });
+      } else {
+        alert(`Node unreachable: ${errMsg}`);
+      }
+    }
+  } catch (err) {
+    if (typeof showToast === 'function') {
+      showToast({ title: '⚡ Ping Error', message: err.message, severity: 'ERROR' });
+    } else {
+      alert(`Ping error: ${err.message}`);
+    }
+  }
 }
 
 async function handleBatchPingFleet() {

@@ -104,6 +104,7 @@ func main() {
 	webDir := findWebDir(*configPath)
 	log.Printf("[Web UI] Serving static files from: %s", webDir)
 	httpRouter := httpapi.NewRouter(cfg, stateMgr, authenticator, wsHub, centralSyncer, spool, webDir, database)
+	httpRouter.StartHardwarePoller()
 
 	httpServer := &http.Server{
 		Addr:    cfg.Server.HTTPListen,

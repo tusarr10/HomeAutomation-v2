@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -911,9 +912,12 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 	if path == "/api/v1/system/poll-now" && r.Method == http.MethodPost {
 		_ = rt.syncer.RefreshBreaker()
+		total, polled := rt.PollAllNodes()
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"success": true,
-			"message": "Polled hardware nodes & circuit breaker",
+			"message": fmt.Sprintf("Polled circuit breaker & %d of %d hardware nodes", polled, total),
+			"total":   total,
+			"polled":  polled,
 		})
 		return
 	}
@@ -980,19 +984,24 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Batch Fleet Controls
-	if path == "/api/v1/nodes/batch-ping" && r.Method == http.MethodPost {
+	if (path == "/api/v1/nodes/batch-ping" || path == "/api/nodes/batch-ping") && r.Method == http.MethodPost {
+		total, pinged := rt.PollAllNodes()
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"success": true,
-			"message": "Fleet ping initiated across network nodes",
-			"pinged":  len(rt.sm.GetAllNodes()),
+			"message": fmt.Sprintf("Fleet ping completed: %d of %d nodes responding", pinged, total),
+			"pinged":  pinged,
+			"total":   total,
 		})
 		return
 	}
 
-	if path == "/api/v1/nodes/batch-sync-pins" && r.Method == http.MethodPost {
+	if (path == "/api/v1/nodes/batch-sync-pins" || path == "/api/nodes/batch-sync-pins") && r.Method == http.MethodPost {
+		total, synced := rt.PollAllNodes()
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"success": true,
-			"message": "All hardware GPIO pins synchronized across active fleet",
+			"message": fmt.Sprintf("All hardware GPIO pins synchronized across %d of %d active fleet nodes", synced, total),
+			"synced":  synced,
+			"total":   total,
 		})
 		return
 	}
@@ -1076,72 +1085,15 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if (path == "/api/v1/relays/sync" || path == "/api/relays/sync") && r.Method == http.MethodPost {
-		// Sync all online nodes from physical hardware
-		allNodes := rt.sm.GetAllNodes()
-		syncedNodes := 0
-		client := &http.Client{Timeout: 3 * time.Second}
-		for _, n := range allNodes {
-			if n.IsOnline && n.IP != "" && n.IP != "0.0.0.0" && !strings.Contains(n.NodeID, "30487D") {
-				reqURL := fmt.Sprintf("http://%s/api/gpio", n.IP)
-				httpReq, _ := http.NewRequest(http.MethodGet, reqURL, nil)
-				u, p := rt.getNodeAuth(n)
-				httpReq.SetBasicAuth(u, p)
-				httpReq.Header.Set("Accept", "application/json")
-				if gpioResp, gpioErr := client.Do(httpReq); gpioErr == nil && gpioResp.StatusCode == http.StatusOK {
-					var rawChannels []map[string]interface{}
-					bodyBytes, _ := io.ReadAll(gpioResp.Body)
-					gpioResp.Body.Close()
-					if err := json.Unmarshal(bodyBytes, &rawChannels); err != nil {
-						var wrapped struct {
-							Channels []map[string]interface{} `json:"channels"`
-						}
-						if err2 := json.Unmarshal(bodyBytes, &wrapped); err2 == nil {
-							rawChannels = wrapped.Channels
-						}
-					}
-					if len(rawChannels) > 0 {
-						newChannels := make([]state.Channel, len(rawChannels))
-						for i, ch := range rawChannels {
-							chID := i + 1
-							if v, ok := ch["id"].(float64); ok {
-								chID = int(v)
-							} else if v, ok := ch["channel_id"].(float64); ok {
-								chID = int(v)
-							}
-							pin := 0
-							if v, ok := ch["pin"].(float64); ok {
-								pin = int(v)
-							}
-							name, _ := ch["name"].(string)
-							room, _ := ch["room"].(string)
-							fn, _ := ch["function"].(string)
-							st := false
-							if v, ok := ch["state"].(bool); ok {
-								st = v
-							}
-							newChannels[i] = state.Channel{
-								ID:        chID,
-								ChannelID: chID,
-								Pin:       pin,
-								Name:      name,
-								Room:      room,
-								Function:  fn,
-								State:     st,
-							}
-						}
-						rt.sm.SyncNodeChannelsFromHardware(n.NodeID, newChannels)
-						syncedNodes++
-					}
-				}
-			}
-		}
-
+		total, synced := rt.PollAllNodes()
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"status":      "ok",
 			"success":     true,
-			"message":     fmt.Sprintf("Synchronized %d online hardware node(s)", syncedNodes),
-			"totalRelays": len(rt.sm.GetAllRelays("", "", nil)),
+			"syncedNodes": synced,
+			"totalNodes":  total,
+			"relaysCount": len(rt.sm.GetAllRelays("", "", nil)),
 			"relays":      rt.sm.GetAllRelays("", "", nil),
+			"message":     fmt.Sprintf("Synchronized %d online hardware node(s) from hardware", synced),
 		})
 		return
 	}
@@ -2142,12 +2094,18 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 			// GET /api/v1/nodes/{id}
 			if len(parts) == nodeIdx+1 && r.Method == http.MethodGet {
-				node, ok := rt.sm.GetNode(nodeID)
-				if !ok {
+				node := rt.getTargetNode(nodeID)
+				if node == nil {
 					sendJSON(w, http.StatusNotFound, map[string]string{"error": "Node not found"})
 					return
 				}
-				sendJSON(w, http.StatusOK, node)
+				relays := rt.sm.GetAllRelays("", nodeID, nil)
+				sendJSON(w, http.StatusOK, map[string]interface{}{
+					"success":  true,
+					"node":     node,
+					"channels": node.Channels,
+					"relays":   relays,
+				})
 				return
 			}
 
@@ -2334,98 +2292,75 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// POST /api/v1/nodes/{id}/sync-pins
-			if len(parts) == 5 && parts[4] == "sync-pins" && r.Method == http.MethodPost {
-				node, ok := rt.sm.GetNode(nodeID)
-				if !ok {
+			if len(parts) >= nodeIdx+2 && parts[nodeIdx+1] == "sync-pins" && r.Method == http.MethodPost {
+				node := rt.getTargetNode(nodeID)
+				if node == nil {
 					sendJSON(w, http.StatusNotFound, map[string]string{"error": "Node not found"})
 					return
 				}
 
-				// If node has an IP, fetch authoritative /api/gpio directly from the physical hardware
-				ip := node.IP
-				if ip != "" && ip != "0.0.0.0" {
-					client := &http.Client{Timeout: 4 * time.Second}
-					reqURL := fmt.Sprintf("http://%s/api/gpio", ip)
-					httpReq, _ := http.NewRequest(http.MethodGet, reqURL, nil)
-					u, p := rt.getNodeAuth(node)
-					httpReq.SetBasicAuth(u, p)
-					httpReq.Header.Set("Accept", "application/json")
+				err := rt.PollSingleNode(node)
+				if updated, ok := rt.sm.GetNode(nodeID); ok {
+					node = updated
+				}
 
-					if gpioResp, gpioErr := client.Do(httpReq); gpioErr == nil && gpioResp.StatusCode == http.StatusOK {
-						defer gpioResp.Body.Close()
-						var rawChannels []map[string]interface{}
-						bodyBytes, _ := io.ReadAll(gpioResp.Body)
-						if err := json.Unmarshal(bodyBytes, &rawChannels); err != nil {
-							var wrapped struct {
-								Channels []map[string]interface{} `json:"channels"`
-							}
-							if err2 := json.Unmarshal(bodyBytes, &wrapped); err2 == nil {
-								rawChannels = wrapped.Channels
-							}
-						}
+				// Also trigger Central Server pin sync if connected
+				if rt.syncer != nil && rt.syncer.IsCentralOnline() {
+					go func() {
+						syncURL := fmt.Sprintf("%s/api/v1/nodes/%s/sync-pins", rt.cfg.Central.URL, nodeID)
+						client := &http.Client{Timeout: 3 * time.Second}
+						syncReq, _ := http.NewRequest(http.MethodPost, syncURL, nil)
+						_, _ = client.Do(syncReq)
+					}()
+				}
 
-						if len(rawChannels) > 0 {
-							newChannels := make([]state.Channel, len(rawChannels))
-							for i, ch := range rawChannels {
-								chID := i + 1
-								if v, ok := ch["id"].(float64); ok {
-									chID = int(v)
-								} else if v, ok := ch["channel_id"].(float64); ok {
-									chID = int(v)
-								}
-								pin := 0
-								if v, ok := ch["pin"].(float64); ok {
-									pin = int(v)
-								}
-								name, _ := ch["name"].(string)
-								room, _ := ch["room"].(string)
-								fn, _ := ch["function"].(string)
-								st := false
-								if v, ok := ch["state"].(bool); ok {
-									st = v
-								}
-
-								newChannels[i] = state.Channel{
-									ID:        chID,
-									ChannelID: chID,
-									Pin:       pin,
-									Name:      name,
-									Room:      room,
-									Function:  fn,
-									State:     st,
-								}
-							}
-
-							rt.sm.SyncNodeChannelsFromHardware(nodeID, newChannels)
-
-							// Also trigger Central Server pin sync if connected
-							if rt.syncer != nil && rt.syncer.IsCentralOnline() {
-								go func() {
-									syncURL := fmt.Sprintf("%s/api/v1/nodes/%s/sync-pins", rt.cfg.Central.URL, nodeID)
-									syncReq, _ := http.NewRequest(http.MethodPost, syncURL, nil)
-									_, _ = client.Do(syncReq)
-								}()
-							}
-
-							sendJSON(w, http.StatusOK, map[string]interface{}{
-								"status":   "ok",
-								"success":  true,
-								"nodeId":   nodeID,
-								"count":    len(newChannels),
-								"channels": newChannels,
-								"message":  fmt.Sprintf("Synchronized %d pins from hardware node", len(newChannels)),
-							})
-							return
-						}
-					}
+				if err != nil {
+					sendJSON(w, http.StatusOK, map[string]interface{}{
+						"status":   "warning",
+						"success":  true,
+						"nodeId":   nodeID,
+						"count":    len(node.Channels),
+						"channels": node.Channels,
+						"warning":  err.Error(),
+						"message":  fmt.Sprintf("Synchronized %d channels from state (hardware unreachable: %v)", len(node.Channels), err),
+					})
+					return
 				}
 
 				sendJSON(w, http.StatusOK, map[string]interface{}{
 					"status":   "ok",
 					"success":  true,
-					"channels": node.Channels,
+					"nodeId":   nodeID,
 					"count":    len(node.Channels),
-					"message":  fmt.Sprintf("Synchronized %d pins from state", len(node.Channels)),
+					"channels": node.Channels,
+					"message":  fmt.Sprintf("Synchronized %d pins from physical hardware", len(node.Channels)),
+				})
+				return
+			}
+
+			// POST /api/v1/nodes/{id}/ping
+			if len(parts) >= nodeIdx+2 && parts[nodeIdx+1] == "ping" && r.Method == http.MethodPost {
+				node := rt.getTargetNode(nodeID)
+				if node == nil {
+					sendJSON(w, http.StatusNotFound, map[string]string{"error": "Node not found"})
+					return
+				}
+
+				err := rt.PollSingleNode(node)
+				if err != nil {
+					sendJSON(w, http.StatusOK, map[string]interface{}{
+						"success": false,
+						"nodeId":  nodeID,
+						"message": fmt.Sprintf("Node '%s' (%s) unreachable: %v", node.NodeName, node.IP, err),
+					})
+					return
+				}
+
+				sendJSON(w, http.StatusOK, map[string]interface{}{
+					"success": true,
+					"nodeId":  nodeID,
+					"ip":      node.IP,
+					"message": fmt.Sprintf("Node '%s' (%s) is ONLINE and responding (pins refreshed)", node.NodeName, node.IP),
 				})
 				return
 			}
@@ -3349,63 +3284,295 @@ func sanitizeFsPath(p string) string {
 	return clean
 }
 
+func parseChannelState(ch map[string]interface{}) bool {
+	var rawVal interface{}
+	if v, ok := ch["state"]; ok && v != nil {
+		rawVal = v
+	} else if v, ok := ch["current_state"]; ok && v != nil {
+		rawVal = v
+	} else if v, ok := ch["currentState"]; ok && v != nil {
+		rawVal = v
+	} else if v, ok := ch["value"]; ok && v != nil {
+		rawVal = v
+	} else {
+		return false
+	}
+
+	switch val := rawVal.(type) {
+	case bool:
+		return val
+	case float64:
+		return val > 0
+	case int:
+		return val > 0
+	case int64:
+		return val > 0
+	case string:
+		low := strings.ToLower(strings.TrimSpace(val))
+		return low == "true" || low == "1" || low == "on" || low == "high"
+	default:
+		return false
+	}
+}
+
+func parseChannelID(ch map[string]interface{}, defaultID int) int {
+	if v, ok := ch["id"].(float64); ok && v > 0 {
+		return int(v)
+	}
+	if v, ok := ch["channel_id"].(float64); ok && v > 0 {
+		return int(v)
+	}
+	if v, ok := ch["channelId"].(float64); ok && v > 0 {
+		return int(v)
+	}
+	if v, ok := ch["channel"].(float64); ok && v > 0 {
+		return int(v)
+	}
+	return defaultID
+}
+
+func parseChannelPin(ch map[string]interface{}) int {
+	if v, ok := ch["pin"].(float64); ok {
+		return int(v)
+	}
+	if v, ok := ch["pin"]; ok && v != nil {
+		if s, ok := v.(string); ok {
+			p, _ := strconv.Atoi(s)
+			return p
+		}
+	}
+	return 0
+}
+
+func (rt *Router) PollSingleNode(node *state.Node) error {
+	if node == nil || node.IP == "" || node.IP == "0.0.0.0" || node.IP == "127.0.0.1" {
+		return errors.New("invalid or empty node IP")
+	}
+
+	client := &http.Client{Timeout: 2500 * time.Millisecond}
+	u, p := rt.getNodeAuth(node)
+
+	type httpResult struct {
+		data []byte
+		err  error
+		code int
+	}
+
+	gpioChan := make(chan httpResult, 1)
+	statusChan := make(chan httpResult, 1)
+
+	go func() {
+		reqURL := fmt.Sprintf("http://%s/api/gpio", node.IP)
+		httpReq, err := http.NewRequest(http.MethodGet, reqURL, nil)
+		if err != nil {
+			gpioChan <- httpResult{err: err}
+			return
+		}
+		httpReq.SetBasicAuth(u, p)
+		httpReq.Header.Set("Accept", "application/json")
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			gpioChan <- httpResult{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		gpioChan <- httpResult{data: b, code: resp.StatusCode}
+	}()
+
+	go func() {
+		reqURL := fmt.Sprintf("http://%s/api/status", node.IP)
+		httpReq, err := http.NewRequest(http.MethodGet, reqURL, nil)
+		if err != nil {
+			statusChan <- httpResult{err: err}
+			return
+		}
+		httpReq.SetBasicAuth(u, p)
+		httpReq.Header.Set("Accept", "application/json")
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			statusChan <- httpResult{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		statusChan <- httpResult{data: b, code: resp.StatusCode}
+	}()
+
+	gpioRes := <-gpioChan
+	statusRes := <-statusChan
+
+	if (gpioRes.err != nil || gpioRes.code != http.StatusOK) && (statusRes.err != nil || statusRes.code != http.StatusOK) {
+		return fmt.Errorf("node %s unreachable at %s", node.NodeID, node.IP)
+	}
+
+	var rawChannels []map[string]interface{}
+	if gpioRes.code == http.StatusOK && len(gpioRes.data) > 0 {
+		if err := json.Unmarshal(gpioRes.data, &rawChannels); err != nil {
+			var wrapped struct {
+				Channels []map[string]interface{} `json:"channels"`
+			}
+			if err2 := json.Unmarshal(gpioRes.data, &wrapped); err2 == nil {
+				rawChannels = wrapped.Channels
+			}
+		}
+	}
+
+	var statusData map[string]interface{}
+	if statusRes.code == http.StatusOK && len(statusRes.data) > 0 {
+		_ = json.Unmarshal(statusRes.data, &statusData)
+	}
+
+	payload := map[string]interface{}{
+		"nodeId":    node.NodeID,
+		"nodeName":  node.NodeName,
+		"ip":        node.IP,
+		"eventType": "periodic_poll",
+		"timestamp": time.Now().Unix(),
+	}
+
+	if len(rawChannels) > 0 {
+		normalizedChannels := make([]map[string]interface{}, len(rawChannels))
+		for i, ch := range rawChannels {
+			chID := parseChannelID(ch, i+1)
+			pin := parseChannelPin(ch)
+			st := parseChannelState(ch)
+			name, _ := ch["name"].(string)
+			room, _ := ch["room"].(string)
+			fn, _ := ch["function"].(string)
+
+			normalizedChannels[i] = map[string]interface{}{
+				"id":        chID,
+				"channelId": chID,
+				"pin":       pin,
+				"name":      name,
+				"room":      room,
+				"function":  fn,
+				"state":     st,
+			}
+		}
+		payload["channels"] = normalizedChannels
+	}
+
+	if statusData != nil {
+		if v, ok := statusData["deviceName"].(string); ok && v != "" {
+			payload["nodeName"] = v
+		}
+		if v, ok := statusData["rssi"]; ok {
+			payload["rssi"] = v
+		}
+		if v, ok := statusData["uptimeSec"]; ok {
+			payload["uptimeSec"] = v
+		}
+		if v, ok := statusData["freeHeap"]; ok {
+			payload["freeHeap"] = v
+		}
+		if v, ok := statusData["resetReason"].(string); ok {
+			payload["resetReason"] = v
+		}
+		if v, ok := statusData["firmwareVersion"].(string); ok {
+			payload["firmwareVersion"] = v
+		}
+		if v, ok := statusData["hardware"].(string); ok {
+			payload["hardware"] = v
+		}
+		if v, ok := statusData["mac"].(string); ok {
+			payload["mac"] = v
+		}
+	}
+
+	rawBytes, _ := json.Marshal(payload)
+	_, err := rt.sm.IngestRawTelemetry(rawBytes, node.IP, "HTTP_POLL")
+	return err
+}
+
+func (rt *Router) PollAllNodes() (int, int) {
+	knownNodes := make(map[string]*state.Node)
+	for _, n := range rt.sm.GetAllNodes() {
+		knownNodes[n.NodeID] = n
+	}
+	if rt.database != nil {
+		dbNodes, _ := rt.database.GetAllNodes()
+		for _, dn := range dbNodes {
+			if _, exists := knownNodes[dn.NodeID]; !exists {
+				knownNodes[dn.NodeID] = &state.Node{
+					NodeID:          dn.NodeID,
+					NodeName:        dn.Name,
+					IP:              dn.IPAddress,
+					MAC:             dn.MacAddress,
+					RSSI:            dn.RSSI,
+					UptimeSec:       dn.UptimeSec,
+					FreeHeap:        dn.FreeHeap,
+					FirmwareVersion: dn.FirmwareVersion,
+					IsOnline:        dn.IsOnline,
+					AuthUsername:    dn.AuthUsername,
+					AuthPassword:    dn.AuthPassword,
+				}
+			}
+		}
+	}
+
+	var pollable []*state.Node
+	for _, n := range knownNodes {
+		if n.IP != "" && n.IP != "0.0.0.0" && n.IP != "127.0.0.1" {
+			pollable = append(pollable, n)
+		}
+	}
+
+	total := len(pollable)
+	successCount := 0
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
+	for _, n := range pollable {
+		wg.Add(1)
+		go func(node *state.Node) {
+			defer wg.Done()
+			if strings.Contains(node.NodeID, "30487D") || strings.Contains(strings.ToUpper(node.NodeID), "BREAKER") {
+				if err := rt.syncer.RefreshBreaker(); err == nil {
+					mu.Lock()
+					successCount++
+					mu.Unlock()
+				}
+				return
+			}
+
+			if err := rt.PollSingleNode(node); err == nil {
+				mu.Lock()
+				successCount++
+				mu.Unlock()
+			}
+		}(n)
+	}
+
+	wg.Wait()
+	rt.sm.EmitLiveEvent("poll_cycle_completed", map[string]interface{}{
+		"total":     total,
+		"polled":    successCount,
+		"timestamp": time.Now().Unix(),
+	})
+	return total, successCount
+}
+
+func (rt *Router) StartHardwarePoller() {
+	go func() {
+		// Stagger initial poll slightly to let server start clean
+		time.Sleep(3 * time.Second)
+		rt.PollAllNodes()
+
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+
+		for range ticker.C {
+			rt.PollAllNodes()
+		}
+	}()
+}
+
 func (rt *Router) triggerHardwarePinSync(nodeID string) {
 	node := rt.getTargetNode(nodeID)
 	if node == nil || node.IP == "" || node.IP == "0.0.0.0" {
 		return
 	}
-	client := &http.Client{Timeout: 4 * time.Second}
-	reqURL := fmt.Sprintf("http://%s/api/gpio", node.IP)
-	httpReq, _ := http.NewRequest(http.MethodGet, reqURL, nil)
-	u, p := rt.getNodeAuth(node)
-	httpReq.SetBasicAuth(u, p)
-	httpReq.Header.Set("Accept", "application/json")
-
-	if gpioResp, gpioErr := client.Do(httpReq); gpioErr == nil && gpioResp.StatusCode == http.StatusOK {
-		defer gpioResp.Body.Close()
-		var rawChannels []map[string]interface{}
-		bodyBytes, _ := io.ReadAll(gpioResp.Body)
-		if err := json.Unmarshal(bodyBytes, &rawChannels); err != nil {
-			var wrapped struct {
-				Channels []map[string]interface{} `json:"channels"`
-			}
-			if err2 := json.Unmarshal(bodyBytes, &wrapped); err2 == nil {
-				rawChannels = wrapped.Channels
-			}
-		}
-
-		if len(rawChannels) > 0 {
-			newChannels := make([]state.Channel, len(rawChannels))
-			for i, ch := range rawChannels {
-				chID := i + 1
-				if v, ok := ch["id"].(float64); ok {
-					chID = int(v)
-				} else if v, ok := ch["channel_id"].(float64); ok {
-					chID = int(v)
-				}
-				pin := 0
-				if v, ok := ch["pin"].(float64); ok {
-					pin = int(v)
-				}
-				name, _ := ch["name"].(string)
-				room, _ := ch["room"].(string)
-				fn, _ := ch["function"].(string)
-				st := false
-				if v, ok := ch["state"].(bool); ok {
-					st = v
-				}
-
-				newChannels[i] = state.Channel{
-					ID:        chID,
-					ChannelID: chID,
-					Pin:       pin,
-					Name:      name,
-					Room:      room,
-					Function:  fn,
-					State:     st,
-				}
-			}
-			rt.sm.SyncNodeChannelsFromHardware(nodeID, newChannels)
-		}
-	}
+	_ = rt.PollSingleNode(node)
 }

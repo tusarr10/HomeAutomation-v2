@@ -473,7 +473,7 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 			Name      string `json:"name"`
 			Room      string `json:"room"`
 			Function  string `json:"function"`
-			State     any    `json:"state"` // can be bool, 0/1
+			State     any    `json:"state"` // can be bool, 0/1, string
 		} `json:"channels"`
 		States []struct {
 			Channel  *int   `json:"channel,omitempty"`
@@ -507,7 +507,6 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 	}
 
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 
 	node, exists := sm.nodes[nodeID]
 	wasOnline := false
@@ -555,6 +554,24 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 	node.IsOnline = true
 	node.LastSeenEpoch = time.Now().Unix()
 
+	// Track previous channel states for change detection
+	oldStates := make(map[int]bool)
+	for _, c := range node.Channels {
+		chID := c.ChannelID
+		if chID == 0 {
+			chID = c.ID
+		}
+		oldStates[chID] = c.State
+	}
+
+	type chChange struct {
+		ChannelID int
+		Pin       int
+		Name      string
+		NewState  bool
+	}
+	var detectedChanges []chChange
+
 	// Update channels (if channels array provided)
 	if len(payload.Channels) > 0 {
 		channels := make([]Channel, len(payload.Channels))
@@ -575,6 +592,11 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 				chState = v > 0
 			case int:
 				chState = v > 0
+			case int64:
+				chState = v > 0
+			case string:
+				low := strings.ToLower(strings.TrimSpace(v))
+				chState = (low == "true" || low == "1" || low == "on" || low == "high")
 			}
 
 			name := c.Name
@@ -590,6 +612,15 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 				Room:      c.Room,
 				Function:  c.Function,
 				State:     chState,
+			}
+
+			if oldSt, existed := oldStates[chID]; existed && oldSt != chState {
+				detectedChanges = append(detectedChanges, chChange{
+					ChannelID: chID,
+					Pin:       c.Pin,
+					Name:      name,
+					NewState:  chState,
+				})
 			}
 		}
 		node.Channels = channels
@@ -611,6 +642,11 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 				chState = v > 0
 			case int:
 				chState = v > 0
+			case int64:
+				chState = v > 0
+			case string:
+				low := strings.ToLower(strings.TrimSpace(v))
+				chState = (low == "true" || low == "1" || low == "on" || low == "high")
 			}
 
 			name := s.Name
@@ -626,6 +662,15 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 				Room:      s.Room,
 				Function:  s.Function,
 				State:     chState,
+			}
+
+			if oldSt, existed := oldStates[chID]; existed && oldSt != chState {
+				detectedChanges = append(detectedChanges, chChange{
+					ChannelID: chID,
+					Pin:       s.Pin,
+					Name:      name,
+					NewState:  chState,
+				})
 			}
 		}
 		node.Channels = channels
@@ -661,6 +706,76 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 			"is_online": true,
 			"status":    "Online",
 			"name":      node.NodeName,
+		})
+	}
+
+	// Emit live state changes to WebSocket UI and mobile clients
+	for _, ch := range detectedChanges {
+		sm.emit("relay_state_confirmed", map[string]interface{}{
+			"node_id":    nodeID,
+			"nodeId":     nodeID,
+			"channel_id": ch.ChannelID,
+			"channelId":  ch.ChannelID,
+			"new_state":  ch.NewState,
+			"state":      ch.NewState,
+		})
+		sm.emit("pin_update", map[string]interface{}{
+			"node_id":    nodeID,
+			"nodeId":     nodeID,
+			"channel_id": ch.ChannelID,
+			"channelId":  ch.ChannelID,
+			"pin":        ch.Pin,
+			"state":      ch.NewState,
+		})
+		if sm.database != nil {
+			stStr := "OFF"
+			action := "PIN_OFF"
+			if ch.NewState {
+				stStr = "ON"
+				action = "PIN_ON"
+			}
+			sm.database.LogAudit(action, nodeID, fmt.Sprintf("Channel %d ('%s', GPIO %d) switched %s on node '%s' (Hardware sync)", ch.ChannelID, ch.Name, ch.Pin, stStr, node.NodeName))
+		}
+	}
+
+	// Always emit telemetry_update so browser dashboard & relays view update in place
+	telemetryChannels := make([]map[string]interface{}, len(node.Channels))
+	for idx, c := range node.Channels {
+		stVal := 0
+		if c.State {
+			stVal = 1
+		}
+		telemetryChannels[idx] = map[string]interface{}{
+			"id":            c.ID,
+			"channel_id":    c.ChannelID,
+			"pin":           c.Pin,
+			"name":          c.Name,
+			"room":          c.Room,
+			"function":      c.Function,
+			"state":         c.State,
+			"current_state": stVal,
+		}
+	}
+
+	sm.emit("telemetry_update", map[string]interface{}{
+		"node_id":    nodeID,
+		"nodeId":     nodeID,
+		"name":       node.NodeName,
+		"ip":         node.IP,
+		"rssi":       node.RSSI,
+		"uptime_sec": node.UptimeSec,
+		"free_heap":  node.FreeHeap,
+		"channels":   telemetryChannels,
+		"sensors":    node.Sensors,
+		"timestamp":  time.Now().Unix(),
+	})
+
+	if len(node.Channels) > 0 {
+		sm.emit("relay_sync", map[string]interface{}{
+			"nodeId":   nodeID,
+			"node_id":  nodeID,
+			"count":    len(node.Channels),
+			"channels": node.Channels,
 		})
 	}
 
@@ -713,6 +828,8 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 			}
 		}(nodeRecord, node.Channels)
 	}
+
+	sm.mu.Unlock()
 
 	return pending, nil
 }
@@ -794,28 +911,51 @@ func (sm *StateManager) SetChannelState(nodeID string, channelID int, state bool
 
 	// Direct HTTP push for instant sub-30ms switching if node IP is reachable on LAN
 	if node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
-		go func(ip string, chID int, targetState bool) {
+		u, p := node.GetCredentials()
+		if u == "" {
+			u = "admin"
+		}
+		if p == "" {
+			p = "admin"
+		}
+		go func(ip string, chID int, targetState bool, user, pass string) {
 			payload, err := json.Marshal(map[string]interface{}{
 				"id":     chID,
 				"state":  targetState,
 				"action": "setState",
 			})
 			if err == nil {
-				client := &http.Client{Timeout: 1200 * time.Millisecond}
+				client := &http.Client{Timeout: 1500 * time.Millisecond}
 				url := fmt.Sprintf("http://%s/api/gpio/state", ip)
-				resp, postErr := client.Post(url, "application/json", bytes.NewReader(payload))
-				if postErr == nil && resp != nil {
-					_ = resp.Body.Close()
+				req, reqErr := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
+				if reqErr == nil {
+					req.Header.Set("Content-Type", "application/json")
+					req.SetBasicAuth(user, pass)
+					resp, postErr := client.Do(req)
+					if postErr == nil && resp != nil {
+						_ = resp.Body.Close()
+					}
 				}
 			}
-		}(node.IP, channelID, state)
+		}(node.IP, channelID, state, u, p)
 	}
 
+	sm.emit("relay_state_confirmed", map[string]interface{}{
+		"node_id":    nodeID,
+		"nodeId":     nodeID,
+		"channel_id": channelID,
+		"channelId":  channelID,
+		"new_state":  state,
+		"state":      state,
+	})
+
 	sm.emit("pin_update", map[string]interface{}{
-		"nodeId":    nodeID,
-		"channelId": channelID,
-		"pin":       pin,
-		"state":     state,
+		"node_id":    nodeID,
+		"nodeId":     nodeID,
+		"channel_id": channelID,
+		"channelId":  channelID,
+		"pin":        pin,
+		"state":      state,
 	})
 
 	// Record history & command tracking
@@ -1041,19 +1181,48 @@ func (sm *StateManager) BroadcastRelays(targetState bool, room string) []*Comman
 
 			// Fast LAN HTTP push
 			if node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
-				go func(ip string, ch int, st bool) {
+				u, p := node.GetCredentials()
+				if u == "" {
+					u = "admin"
+				}
+				if p == "" {
+					p = "admin"
+				}
+				go func(ip string, ch int, st bool, user, pass string) {
 					payload, _ := json.Marshal(map[string]interface{}{
 						"id":     ch,
 						"state":  st,
 						"action": "setState",
 					})
-					client := &http.Client{Timeout: 1 * time.Second}
-					resp, err := client.Post(fmt.Sprintf("http://%s/api/gpio/state", ip), "application/json", bytes.NewReader(payload))
-					if err == nil && resp != nil {
-						_ = resp.Body.Close()
+					client := &http.Client{Timeout: 1500 * time.Millisecond}
+					req, reqErr := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/api/gpio/state", ip), bytes.NewReader(payload))
+					if reqErr == nil {
+						req.Header.Set("Content-Type", "application/json")
+						req.SetBasicAuth(user, pass)
+						resp, err := client.Do(req)
+						if err == nil && resp != nil {
+							_ = resp.Body.Close()
+						}
 					}
-				}(node.IP, chID, targetState)
+				}(node.IP, chID, targetState, u, p)
 			}
+
+			sm.emit("relay_state_confirmed", map[string]interface{}{
+				"node_id":    nodeID,
+				"nodeId":     nodeID,
+				"channel_id": chID,
+				"channelId":  chID,
+				"new_state":  targetState,
+				"state":      targetState,
+			})
+			sm.emit("pin_update", map[string]interface{}{
+				"node_id":    nodeID,
+				"nodeId":     nodeID,
+				"channel_id": chID,
+				"channelId":  chID,
+				"pin":        pin,
+				"state":      targetState,
+			})
 		}
 	}
 	return commands
@@ -1598,11 +1767,67 @@ func (sm *StateManager) SyncNodeChannelsFromHardware(nodeID string, channels []C
 		_ = sm.database.SyncNodeRelays(nodeID, relayRecords)
 	}
 
+	for _, ch := range channels {
+		sm.emit("relay_state_confirmed", map[string]interface{}{
+			"node_id":    nodeID,
+			"nodeId":     nodeID,
+			"channel_id": ch.ID,
+			"channelId":  ch.ID,
+			"new_state":  ch.State,
+			"state":      ch.State,
+		})
+		sm.emit("pin_update", map[string]interface{}{
+			"node_id":    nodeID,
+			"nodeId":     nodeID,
+			"channel_id": ch.ID,
+			"channelId":  ch.ID,
+			"pin":        ch.Pin,
+			"state":      ch.State,
+		})
+	}
+
+	telemetryChannels := make([]map[string]interface{}, len(channels))
+	for idx, c := range channels {
+		stVal := 0
+		if c.State {
+			stVal = 1
+		}
+		telemetryChannels[idx] = map[string]interface{}{
+			"id":            c.ID,
+			"channel_id":    c.ID,
+			"pin":           c.Pin,
+			"name":          c.Name,
+			"room":          c.Room,
+			"function":      c.Function,
+			"state":         c.State,
+			"current_state": stVal,
+		}
+	}
+
+	sm.emit("telemetry_update", map[string]interface{}{
+		"node_id":    nodeID,
+		"nodeId":     nodeID,
+		"name":       node.NodeName,
+		"ip":         node.IP,
+		"rssi":       node.RSSI,
+		"uptime_sec": node.UptimeSec,
+		"free_heap":  node.FreeHeap,
+		"channels":   telemetryChannels,
+		"sensors":    node.Sensors,
+		"timestamp":  time.Now().Unix(),
+	})
+
 	sm.emit("relay_sync", map[string]interface{}{
 		"nodeId":   nodeID,
+		"node_id":  nodeID,
 		"count":    len(channels),
 		"channels": channels,
 	})
+}
+
+// EmitLiveEvent manually broadcasts a live event through the WebSocket hub
+func (sm *StateManager) EmitLiveEvent(eventType string, data interface{}) {
+	sm.emit(eventType, data)
 }
 
 func (sm *StateManager) DeleteRelay(nodeID string, channelID int) bool {
