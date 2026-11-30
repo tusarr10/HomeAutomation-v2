@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -53,6 +55,8 @@ type NodeRecord struct {
 	RoomName        string  `json:"room_name"`
 	IsPaired        int     `json:"is_paired"`
 	RelaysCount     int     `json:"relays_count"`
+	AuthUsername    string  `json:"auth_username"`
+	AuthPassword    string  `json:"auth_password"`
 }
 
 type RelayRecord struct {
@@ -233,7 +237,9 @@ func (db *DB) GetAllNodes() ([]NodeRecord, error) {
 		       n.home_id, n.room_id, n.is_paired,
 		       (SELECT COUNT(*) FROM relays r WHERE r.node_id = n.node_id) as relays_count,
 		       COALESCE(h.name, '') as home_name,
-		       COALESCE(rm.name, '') as room_name
+		       COALESCE(rm.name, '') as room_name,
+		       COALESCE(n.auth_username, 'admin') as auth_username,
+		       COALESCE(n.auth_password, 'admin') as auth_password
 		FROM nodes n
 		LEFT JOIN homes h ON h.id = n.home_id
 		LEFT JOIN rooms rm ON rm.id = n.room_id
@@ -250,7 +256,7 @@ func (db *DB) GetAllNodes() ([]NodeRecord, error) {
 		var name, hwType, fwVer, ip, mac, gw, status, room, loc, cat, lastSeenStr, chJSON, devGroup, mcu, wifi sql.NullString
 		var rssi, uptime, heap, isOnline, flashCap, lTotal, lUsed, lAvail, homeId, roomId, isPaired, rCount sql.NullInt64
 		var lastSeenEpoch, createdAt sql.NullFloat64
-		var homeName, roomName sql.NullString
+		var homeName, roomName, authUser, authPass sql.NullString
 
 		err := rows.Scan(
 			&n.NodeID, &name, &hwType, &fwVer, &ip, &mac, &gw,
@@ -259,6 +265,7 @@ func (db *DB) GetAllNodes() ([]NodeRecord, error) {
 			&flashCap, &lTotal, &lUsed, &lAvail, &wifi,
 			&homeId, &roomId, &isPaired, &rCount,
 			&homeName, &roomName,
+			&authUser, &authPass,
 		)
 		if err != nil {
 			continue
@@ -292,6 +299,8 @@ func (db *DB) GetAllNodes() ([]NodeRecord, error) {
 		if wifi.Valid { n.WifiSSID = wifi.String }
 		if homeId.Valid { val := int(homeId.Int64); n.HomeID = &val }
 		if roomId.Valid { val := int(roomId.Int64); n.RoomID = &val }
+		if authUser.Valid && authUser.String != "" { n.AuthUsername = authUser.String } else { n.AuthUsername = "admin" }
+		if authPass.Valid && authPass.String != "" { n.AuthPassword = authPass.String } else { n.AuthPassword = "admin" }
 		if homeName.Valid { n.HomeName = homeName.String }
 		if roomName.Valid { n.RoomName = roomName.String }
 		if isPaired.Valid { n.IsPaired = int(isPaired.Int64) }
@@ -314,6 +323,21 @@ func (db *DB) GetAllNodes() ([]NodeRecord, error) {
 func (db *DB) UpsertNode(n *NodeRecord) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+
+	// Suppress resurrection of deleted nodes
+	var isDeleted int
+	_ = db.QueryRow("SELECT 1 FROM deleted_nodes WHERE node_id = ?", n.NodeID).Scan(&isDeleted)
+	if isDeleted == 1 {
+		nowEpoch := float64(time.Now().Unix())
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		_, _ = db.Exec(`
+			UPDATE deleted_nodes 
+			SET last_seen_epoch = ?, last_seen_str = ?, 
+			    ip_address = CASE WHEN ? != '' THEN ? ELSE ip_address END
+			WHERE node_id = ?
+		`, nowEpoch, nowStr, n.IPAddress, n.IPAddress, n.NodeID)
+		return nil
+	}
 
 	now := time.Now().UTC()
 	epoch := float64(now.Unix())
@@ -350,6 +374,65 @@ func (db *DB) UpsertNode(n *NodeRecord) error {
 		epoch, nowStr, n.ChannelsJSON, epoch, n.WifiSSID, n.IsPaired,
 	)
 	return err
+}
+
+func (db *DB) SetNodeOnline(nodeID string, isOnline bool) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	var isDeleted int
+	_ = db.QueryRow("SELECT 1 FROM deleted_nodes WHERE node_id = ?", nodeID).Scan(&isDeleted)
+	if isDeleted == 1 {
+		return nil
+	}
+
+	status := "Offline"
+	onlineVal := 0
+	if isOnline {
+		status = "Online"
+		onlineVal = 1
+		nowEpoch := float64(time.Now().Unix())
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		_, err := db.Exec("UPDATE nodes SET is_online = 1, status = ?, last_seen_epoch = ?, last_seen_str = ? WHERE node_id = ? OR node_id LIKE '%' || ?", status, nowEpoch, nowStr, nodeID, nodeID)
+		return err
+	}
+
+	_, err := db.Exec("UPDATE nodes SET is_online = ?, status = ? WHERE node_id = ? OR node_id LIKE '%' || ?", onlineVal, status, nodeID, nodeID)
+	return err
+}
+
+func (db *DB) CheckAndExpireOfflineNodes(timeoutSec int) ([]string, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	nowEpoch := float64(time.Now().Unix())
+	rows, err := db.Query(`
+		SELECT node_id FROM nodes 
+		WHERE is_online = 1 
+		  AND (? - last_seen_epoch) > ?
+		  AND node_id NOT LIKE '%30487D%'
+		  AND hardware_type NOT LIKE '%Breaker%'
+	`, nowEpoch, float64(timeoutSec))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var expired []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil && id != "" {
+			expired = append(expired, id)
+		}
+	}
+
+	if len(expired) > 0 {
+		for _, id := range expired {
+			_, _ = db.Exec("UPDATE nodes SET is_online = 0, status = 'Offline' WHERE node_id = ?", id)
+		}
+	}
+
+	return expired, nil
 }
 
 // ------------------- Relays -------------------
@@ -440,6 +523,541 @@ func (db *DB) UpsertRelay(r *RelayRecord) error {
 		r.InitialMode, r.Enabled, r.CurrentState, r.RequestedState, r.IsSyncing,
 		nowStr, r.Icon, r.PinMode,
 	)
+	return err
+}
+
+func (db *DB) SyncNodeRelays(nodeID string, channels []RelayRecord) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	if len(channels) == 0 {
+		return nil
+	}
+
+	activeIDs := make([]interface{}, 0, len(channels))
+	placeholders := make([]string, 0, len(channels))
+	for _, ch := range channels {
+		activeIDs = append(activeIDs, ch.ChannelID)
+		placeholders = append(placeholders, "?")
+	}
+
+	// Purge stale relays that no longer exist on the node (Except Tuya breaker)
+	if !strings.Contains(nodeID, "30487D") && !strings.Contains(strings.ToUpper(nodeID), "BREAKER") {
+		args := append([]interface{}{nodeID}, activeIDs...)
+		query := fmt.Sprintf("DELETE FROM relays WHERE node_id = ? AND channel_id NOT IN (%s)", strings.Join(placeholders, ","))
+		_, _ = db.Exec(query, args...)
+	}
+
+	// Upsert active relays
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	for _, r := range channels {
+		_, _ = db.Exec(`
+			INSERT INTO relays (
+				node_id, channel_id, pin, name, room, function, active_low,
+				initial_mode, enabled, current_state, requested_state, is_syncing,
+				last_changed_at, icon, pin_mode
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(node_id, channel_id) DO UPDATE SET
+				pin = excluded.pin,
+				name = CASE WHEN relays.name IS NULL OR relays.name = '' THEN excluded.name ELSE relays.name END,
+				current_state = excluded.current_state,
+				requested_state = excluded.requested_state,
+				is_syncing = excluded.is_syncing,
+				last_changed_at = excluded.last_changed_at
+		`,
+			r.NodeID, r.ChannelID, r.Pin, r.Name, r.Room, r.Function, r.ActiveLow,
+			r.InitialMode, r.Enabled, r.CurrentState, r.RequestedState, r.IsSyncing,
+			nowStr, r.Icon, r.PinMode,
+		)
+	}
+	return nil
+}
+
+func (db *DB) DeleteRelay(nodeID string, channelID int) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	_, err := db.Exec("DELETE FROM relays WHERE node_id = ? AND channel_id = ?", nodeID, channelID)
+	return err
+}
+
+func (db *DB) getNodeUnlocked(nodeID string) (*NodeRecord, error) {
+	row := db.QueryRow(`
+		SELECT n.node_id, n.name, n.hardware_type, n.firmware_version, n.ip_address, n.mac_address, n.gateway,
+		       n.rssi, n.uptime_sec, n.free_heap, n.is_online, n.status, n.room, n.location, n.category,
+		       n.last_seen_epoch, n.last_seen_str, n.channels_json, n.created_at, n.device_group, n.mcu_type,
+		       n.flash_capacity, n.littlefs_total, n.littlefs_used, n.littlefs_available, n.wifi_ssid,
+		       n.home_id, n.room_id, n.is_paired,
+		       (SELECT COUNT(*) FROM relays r WHERE r.node_id = n.node_id) as relays_count,
+		       COALESCE(h.name, '') as home_name,
+		       COALESCE(rm.name, '') as room_name,
+		       COALESCE(n.auth_username, 'admin') as auth_username,
+		       COALESCE(n.auth_password, 'admin') as auth_password
+		FROM nodes n
+		LEFT JOIN homes h ON h.id = n.home_id
+		LEFT JOIN rooms rm ON rm.id = n.room_id
+		WHERE n.node_id = ?
+	`, nodeID)
+
+	var n NodeRecord
+	var name, hwType, fwVer, ip, mac, gw, status, room, loc, cat, lastSeenStr, chJSON, devGroup, mcu, wifi sql.NullString
+	var rssi, uptime, heap, isOnline, flashCap, lTotal, lUsed, lAvail, homeId, roomId, isPaired, rCount sql.NullInt64
+	var lastSeenEpoch, createdAt sql.NullFloat64
+	var homeName, roomName, authUser, authPass sql.NullString
+
+	err := row.Scan(
+		&n.NodeID, &name, &hwType, &fwVer, &ip, &mac, &gw,
+		&rssi, &uptime, &heap, &isOnline, &status, &room, &loc, &cat,
+		&lastSeenEpoch, &lastSeenStr, &chJSON, &createdAt, &devGroup, &mcu,
+		&flashCap, &lTotal, &lUsed, &lAvail, &wifi,
+		&homeId, &roomId, &isPaired, &rCount,
+		&homeName, &roomName,
+		&authUser, &authPass,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	n.ID = n.NodeID
+	n.NodeId = n.NodeID
+	if name.Valid { n.Name = name.String; n.NodeName = name.String } else { n.Name = n.NodeID; n.NodeName = n.NodeID }
+	if hwType.Valid { n.HardwareType = hwType.String }
+	if fwVer.Valid { n.FirmwareVersion = fwVer.String; n.FirmwareVer = fwVer.String }
+	if ip.Valid { n.IPAddress = ip.String; n.IP = ip.String }
+	if mac.Valid { n.MacAddress = mac.String; n.MAC = mac.String }
+	if gw.Valid { n.Gateway = gw.String }
+	if rssi.Valid { n.RSSI = int(rssi.Int64) }
+	if uptime.Valid { n.UptimeSec = uptime.Int64; n.Uptime = uptime.Int64 }
+	if heap.Valid { n.FreeHeap = heap.Int64; n.Heap = heap.Int64 }
+	if isOnline.Valid { n.IsOnline = isOnline.Int64 == 1; n.IsOnlineCamel = n.IsOnline }
+	if status.Valid { n.Status = status.String }
+	if room.Valid { n.Room = room.String }
+	if loc.Valid { n.Location = loc.String }
+	if cat.Valid { n.Category = cat.String }
+	if lastSeenEpoch.Valid { n.LastSeenEpoch = lastSeenEpoch.Float64 }
+	if lastSeenStr.Valid { n.LastSeenStr = lastSeenStr.String }
+	if chJSON.Valid { n.ChannelsJSON = chJSON.String }
+	if createdAt.Valid { n.CreatedAt = createdAt.Float64 }
+	if devGroup.Valid { n.DeviceGroup = devGroup.String }
+	if mcu.Valid { n.McuType = mcu.String }
+	if flashCap.Valid { n.FlashCapacity = flashCap.Int64 }
+	if lTotal.Valid { n.LittlefsTotal = lTotal.Int64 }
+	if lUsed.Valid { n.LittlefsUsed = lUsed.Int64 }
+	if lAvail.Valid { n.LittlefsAvail = lAvail.Int64 }
+	if wifi.Valid { n.WifiSSID = wifi.String }
+	if homeId.Valid { hVal := int(homeId.Int64); n.HomeID = &hVal }
+	if roomId.Valid { rVal := int(roomId.Int64); n.RoomID = &rVal }
+	if isPaired.Valid { n.IsPaired = int(isPaired.Int64) }
+	if rCount.Valid { n.RelaysCount = int(rCount.Int64) }
+	if homeName.Valid { n.HomeName = homeName.String }
+	if roomName.Valid { n.RoomName = roomName.String }
+	if authUser.Valid { n.AuthUsername = authUser.String }
+	if authPass.Valid { n.AuthPassword = authPass.String }
+
+	return &n, nil
+}
+
+func (db *DB) GetNodeByID(nodeID string) (*NodeRecord, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return db.getNodeUnlocked(nodeID)
+}
+
+func (db *DB) IsNodeDeleted(nodeID string) bool {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	var exists int
+	err := db.QueryRow("SELECT 1 FROM deleted_nodes WHERE node_id = ?", nodeID).Scan(&exists)
+	return err == nil && exists == 1
+}
+
+func (db *DB) GetDeletedNodes() ([]map[string]any, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	rows, err := db.Query(`
+		SELECT node_id, COALESCE(mac, ''), COALESCE(name, node_id), COALESCE(ip_address, ''),
+		       COALESCE(hardware_type, 'ESP8266'), COALESCE(deleted_at, 0), COALESCE(deleted_by, 'admin'),
+		       COALESCE(reason, 'User deleted'), COALESCE(last_seen_epoch, 0), COALESCE(last_seen_str, '')
+		FROM deleted_nodes ORDER BY deleted_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []map[string]any
+	for rows.Next() {
+		var nid, mac, name, ip, hw, by, reason, lastSeenStr string
+		var delAt, lastSeenEpoch float64
+		if err := rows.Scan(&nid, &mac, &name, &ip, &hw, &delAt, &by, &reason, &lastSeenEpoch, &lastSeenStr); err == nil {
+			list = append(list, map[string]any{
+				"node_id":         nid,
+				"mac":             mac,
+				"name":            name,
+				"ip_address":      ip,
+				"hardware_type":   hw,
+				"deleted_at":      delAt,
+				"deleted_by":      by,
+				"reason":          reason,
+				"last_seen_epoch": lastSeenEpoch,
+				"last_seen_str":   lastSeenStr,
+			})
+		}
+	}
+	return list, nil
+}
+
+func (db *DB) GetDeletedNode(nodeID string) (map[string]any, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	var nid, mac, name, ip, hw, by, reason, lastSeenStr string
+	var delAt, lastSeenEpoch float64
+	err := db.QueryRow(`
+		SELECT node_id, COALESCE(mac, ''), COALESCE(name, node_id), COALESCE(ip_address, ''),
+		       COALESCE(hardware_type, 'ESP8266'), COALESCE(deleted_at, 0), COALESCE(deleted_by, 'admin'),
+		       COALESCE(reason, 'User deleted'), COALESCE(last_seen_epoch, 0), COALESCE(last_seen_str, '')
+		FROM deleted_nodes WHERE node_id = ?
+	`, nodeID).Scan(&nid, &mac, &name, &ip, &hw, &delAt, &by, &reason, &lastSeenEpoch, &lastSeenStr)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"node_id":         nid,
+		"mac":             mac,
+		"name":            name,
+		"ip_address":      ip,
+		"hardware_type":   hw,
+		"deleted_at":      delAt,
+		"deleted_by":      by,
+		"reason":          reason,
+		"last_seen_epoch": lastSeenEpoch,
+		"last_seen_str":   lastSeenStr,
+	}, nil
+}
+
+func (db *DB) DeleteNodeWithDetails(nodeID, deletedBy, reason string) error {
+	if nodeID == "NODE-30487DE85D5C" {
+		return errors.New("Main Circuit Breaker is locked and protected from deletion")
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	var mac, name, ip, hw, lastSeenStr string
+	var lastSeenEpoch float64
+	_ = db.QueryRow("SELECT COALESCE(mac_address, ''), COALESCE(name, node_id), COALESCE(ip_address, ''), COALESCE(hardware_type, 'ESP8266'), COALESCE(last_seen_epoch, 0), COALESCE(last_seen_str, '') FROM nodes WHERE node_id = ?", nodeID).Scan(&mac, &name, &ip, &hw, &lastSeenEpoch, &lastSeenStr)
+
+	nowEpoch := float64(time.Now().Unix())
+	if deletedBy == "" {
+		deletedBy = "admin"
+	}
+	if reason == "" {
+		reason = "User deleted"
+	}
+	if name == "" {
+		name = nodeID
+	}
+
+	_, _ = db.Exec(`
+		INSERT OR REPLACE INTO deleted_nodes (
+			node_id, mac, name, ip_address, hardware_type, deleted_at, deleted_by, reason, last_seen_epoch, last_seen_str
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, nodeID, mac, name, ip, hw, nowEpoch, deletedBy, reason, lastSeenEpoch, lastSeenStr)
+
+	_, _ = db.Exec("DELETE FROM relays WHERE node_id = ?", nodeID)
+	_, _ = db.Exec("DELETE FROM sensors WHERE node_id = ?", nodeID)
+	_, _ = db.Exec("DELETE FROM commands WHERE node_id = ?", nodeID)
+	_, _ = db.Exec("DELETE FROM telemetry_logs WHERE node_id = ?", nodeID)
+	_, _ = db.Exec("DELETE FROM system_events WHERE node_id = ?", nodeID)
+	_, _ = db.Exec("DELETE FROM relay_events WHERE node_id = ?", nodeID)
+	_, _ = db.Exec("DELETE FROM tuya_devices WHERE id = ? OR id = ?", nodeID, strings.ReplaceAll(nodeID, "NODE-", ""))
+	_, err := db.Exec("DELETE FROM nodes WHERE node_id = ?", nodeID)
+
+	db.LogAudit("NODE_DELETED", nodeID, fmt.Sprintf("Node '%s' removed from active fleet by %s", name, deletedBy))
+	return err
+}
+
+func (db *DB) DeleteNode(nodeID string) error {
+	return db.DeleteNodeWithDetails(nodeID, "admin", "User deleted")
+}
+
+func (db *DB) RestoreNode(nodeID string) (map[string]any, error) {
+	record, err := db.GetDeletedNode(nodeID)
+	if err != nil {
+		return nil, fmt.Errorf("node '%s' not found in deleted pool", nodeID)
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	_, _ = db.Exec("DELETE FROM deleted_nodes WHERE node_id = ?", nodeID)
+	db.LogAudit("NODE_RESTORED", nodeID, fmt.Sprintf("Node '%s' restored to active fleet", nodeID))
+	return record, nil
+}
+
+func (db *DB) RecordDeletedNodeHeartbeat(nodeID, ip string) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	nowEpoch := float64(time.Now().Unix())
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	_, err := db.Exec(`
+		UPDATE deleted_nodes 
+		SET last_seen_epoch = ?, last_seen_str = ?, 
+		    ip_address = CASE WHEN ? != '' THEN ? ELSE ip_address END
+		WHERE node_id = ?
+	`, nowEpoch, nowStr, ip, ip, nodeID)
+	return err
+}
+
+func (db *DB) UpdateNodeDetails(nodeID, name, room string, homeID, roomID int) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	_, err := db.Exec(`
+		UPDATE nodes 
+		SET name = COALESCE(NULLIF(?, ''), name),
+		    room = COALESCE(NULLIF(?, ''), room),
+		    home_id = CASE WHEN ? > 0 THEN ? ELSE home_id END,
+		    room_id = CASE WHEN ? > 0 THEN ? ELSE room_id END
+		WHERE node_id = ?
+	`, name, room, homeID, homeID, roomID, roomID, nodeID)
+	if room != "" {
+		_, _ = db.Exec("UPDATE relays SET room = ? WHERE node_id = ?", room, nodeID)
+	}
+	return err
+}
+
+func (db *DB) UpdateNodeSettingsFull(nodeID, name, ip, room string, homeID, roomID int, authUser, authPass string) (*NodeRecord, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	name = strings.TrimSpace(name)
+	ip = strings.TrimSpace(ip)
+	room = strings.TrimSpace(room)
+
+	var roomIDVal *int
+	if roomID > 0 {
+		roomIDVal = &roomID
+	}
+
+	_, err := db.Exec(`
+		UPDATE nodes 
+		SET name = COALESCE(NULLIF(?, ''), name),
+		    ip_address = COALESCE(NULLIF(?, ''), ip_address),
+		    room = COALESCE(NULLIF(?, ''), room),
+		    home_id = CASE WHEN ? > 0 THEN ? ELSE home_id END,
+		    room_id = CASE WHEN ? > 0 THEN ? ELSE room_id END,
+		    auth_username = COALESCE(NULLIF(?, ''), auth_username),
+		    auth_password = COALESCE(NULLIF(?, ''), auth_password)
+		WHERE node_id = ?
+	`, name, ip, room, homeID, homeID, roomID, roomIDVal, authUser, authPass, nodeID)
+	if err != nil {
+		return nil, err
+	}
+
+	if room != "" {
+		_, _ = db.Exec("UPDATE relays SET room = ? WHERE node_id = ?", room, nodeID)
+	}
+
+	db.LogAudit("NODE_CONFIG_UPDATE", nodeID, fmt.Sprintf("Updated settings for node '%s' (IP: %s, Room: %s)", name, ip, room))
+	return db.getNodeUnlocked(nodeID)
+}
+
+func (db *DB) CreateRoom(homeID int, name, floor, icon string) (*RoomRecord, error) {
+	if homeID <= 0 {
+		homeID = 1
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("room name is required")
+	}
+	if floor == "" {
+		floor = "Ground"
+	}
+	if icon == "" {
+		icon = "room"
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	nowEpoch := float64(time.Now().Unix())
+	res, err := db.Exec(`
+		INSERT INTO rooms (home_id, name, floor, icon, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, homeID, name, floor, icon, nowEpoch, nowEpoch)
+	if err != nil {
+		return nil, err
+	}
+
+	id, _ := res.LastInsertId()
+	return &RoomRecord{
+		ID:        int(id),
+		HomeID:    homeID,
+		Name:      name,
+		Floor:     floor,
+		Icon:      icon,
+		CreatedAt: nowEpoch,
+		UpdatedAt: nowEpoch,
+	}, nil
+}
+
+func (db *DB) UpdateRoom(roomID int, name, floor, icon string, homeID int) (*RoomRecord, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	var existingName string
+	var existingHomeID int
+	err := db.QueryRow("SELECT name, home_id FROM rooms WHERE id = ?", roomID).Scan(&existingName, &existingHomeID)
+	if err != nil {
+		return nil, fmt.Errorf("room %d not found", roomID)
+	}
+
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = existingName
+	}
+	if homeID <= 0 {
+		homeID = existingHomeID
+	}
+	if floor == "" {
+		floor = "Ground"
+	}
+	if icon == "" {
+		icon = "room"
+	}
+	nowEpoch := float64(time.Now().Unix())
+
+	_, err = db.Exec(`
+		UPDATE rooms 
+		SET name = ?, floor = ?, icon = ?, home_id = ?, updated_at = ?
+		WHERE id = ?
+	`, name, floor, icon, homeID, nowEpoch, roomID)
+	if err != nil {
+		return nil, err
+	}
+
+	// If room name changed, cascade update to nodes and relays
+	if name != existingName {
+		_, _ = db.Exec("UPDATE nodes SET room = ? WHERE room_id = ?", name, roomID)
+		_, _ = db.Exec("UPDATE relays SET room = ? WHERE room = ?", name, existingName)
+	}
+
+	return &RoomRecord{
+		ID:        roomID,
+		HomeID:    homeID,
+		Name:      name,
+		Floor:     floor,
+		Icon:      icon,
+		UpdatedAt: nowEpoch,
+	}, nil
+}
+
+func (db *DB) DeleteRoom(roomID int) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	var assignedCount int
+	_ = db.QueryRow("SELECT COUNT(*) FROM nodes WHERE room_id = ?", roomID).Scan(&assignedCount)
+	if assignedCount > 0 {
+		return fmt.Errorf("cannot delete room because %d node(s) are currently assigned to it; move or unassign nodes first", assignedCount)
+	}
+
+	var roomName string
+	_ = db.QueryRow("SELECT name FROM rooms WHERE id = ?", roomID).Scan(&roomName)
+
+	_, err := db.Exec("DELETE FROM rooms WHERE id = ?", roomID)
+	if err == nil && roomName != "" {
+		_, _ = db.Exec("UPDATE relays SET room = 'General' WHERE room = ?", roomName)
+	}
+	return err
+}
+
+func (db *DB) UpdateRoomLayout(roomID int, layoutJSON, remotesJSON string) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	nowEpoch := float64(time.Now().Unix())
+	_, err := db.Exec(`
+		UPDATE rooms 
+		SET layout_json = COALESCE(NULLIF(?, ''), layout_json),
+		    remotes_json = COALESCE(NULLIF(?, ''), remotes_json),
+		    updated_at = ?
+		WHERE id = ?
+	`, layoutJSON, remotesJSON, nowEpoch, roomID)
+	return err
+}
+
+func (db *DB) AssignNodeToRoom(nodeID string, homeID, roomID int, targetRoom string, isCommon bool) (*NodeRecord, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	nowEpoch := float64(time.Now().Unix())
+	if homeID <= 0 {
+		homeID = 1
+	}
+
+	var finalRoomName string
+	var finalRoomID *int
+
+	if isCommon || targetRoom == "General" || targetRoom == "Mains" || targetRoom == "1st Floor Common" || targetRoom == "Outdoor Common" {
+		if targetRoom == "" {
+			targetRoom = "General"
+		}
+		finalRoomName = targetRoom
+		finalRoomID = nil
+
+		_, err := db.Exec(`
+			UPDATE nodes 
+			SET home_id = ?, room_id = NULL, room = ?, assigned_at = ?
+			WHERE node_id = ?
+		`, homeID, finalRoomName, nowEpoch, nodeID)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Private room
+		if roomID > 0 {
+			var rName string
+			err := db.QueryRow("SELECT name FROM rooms WHERE id = ?", roomID).Scan(&rName)
+			if err == nil && rName != "" {
+				finalRoomName = rName
+			} else if targetRoom != "" {
+				finalRoomName = targetRoom
+			} else {
+				finalRoomName = "Room"
+			}
+			finalRoomID = &roomID
+		} else {
+			finalRoomName = targetRoom
+			if finalRoomName == "" {
+				finalRoomName = "General"
+			}
+		}
+
+		_, err := db.Exec(`
+			UPDATE nodes 
+			SET home_id = ?, room_id = ?, room = ?, assigned_at = ?
+			WHERE node_id = ?
+		`, homeID, finalRoomID, finalRoomName, nowEpoch, nodeID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Update relays of this node to belong to this room
+	_, _ = db.Exec("UPDATE relays SET room = ? WHERE node_id = ?", finalRoomName, nodeID)
+
+	db.LogAudit("NODE_ASSIGNED", nodeID, fmt.Sprintf("Node '%s' assigned to Home ID %d -> Room '%s'", nodeID, homeID, finalRoomName))
+	return db.getNodeUnlocked(nodeID)
+}
+
+func (db *DB) SetRelayChannelRoom(nodeID string, channelID int, roomName string) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	_, err := db.Exec("UPDATE relays SET room = ? WHERE node_id = ? AND channel_id = ?", roomName, nodeID, channelID)
 	return err
 }
 
@@ -572,6 +1190,103 @@ func (db *DB) GetAllHomes() ([]HomeRecord, error) {
 		homes = append(homes, h)
 	}
 	return homes, nil
+}
+
+func (db *DB) CreateHome(name, description, timezone, address string) (*HomeRecord, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	nowEpoch := float64(time.Now().Unix())
+	if timezone == "" {
+		timezone = "Asia/Kolkata"
+	}
+	res, err := db.Exec(`
+		INSERT INTO homes (name, description, timezone, address, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, name, description, timezone, address, nowEpoch, nowEpoch)
+	if err != nil {
+		return nil, err
+	}
+
+	id, _ := res.LastInsertId()
+	homeID := int(id)
+	db.LogAudit("HOME_CREATED", fmt.Sprintf("HOME-%d", homeID), fmt.Sprintf("Created home '%s' (ID %d)", name, homeID))
+
+	return &HomeRecord{
+		ID:          homeID,
+		Name:        name,
+		Description: description,
+		Timezone:    timezone,
+		Address:     address,
+		CreatedAt:   nowEpoch,
+		UpdatedAt:   nowEpoch,
+	}, nil
+}
+
+func (db *DB) UpdateHome(homeID int, name, description, timezone, address string) (*HomeRecord, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	nowEpoch := float64(time.Now().Unix())
+	query := "UPDATE homes SET updated_at = ?"
+	args := []any{nowEpoch}
+
+	if name != "" {
+		query += ", name = ?"
+		args = append(args, name)
+	}
+	if description != "" {
+		query += ", description = ?"
+		args = append(args, description)
+	}
+	if timezone != "" {
+		query += ", timezone = ?"
+		args = append(args, timezone)
+	}
+	if address != "" {
+		query += ", address = ?"
+		args = append(args, address)
+	}
+	query += " WHERE id = ?"
+	args = append(args, homeID)
+
+	_, err := db.Exec(query, args...)
+	if err != nil {
+		return nil, err
+	}
+
+	db.LogAudit("HOME_UPDATED", fmt.Sprintf("HOME-%d", homeID), fmt.Sprintf("Home #%d ('%s') updated", homeID, name))
+
+	return &HomeRecord{
+		ID:          homeID,
+		Name:        name,
+		Description: description,
+		Timezone:    timezone,
+		Address:     address,
+		UpdatedAt:   nowEpoch,
+	}, nil
+}
+
+func (db *DB) DeleteHome(homeID int) error {
+	if homeID == 1 {
+		return errors.New("cannot delete default primary home (ID 1)")
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	var nodeCount int
+	_ = db.QueryRow("SELECT COUNT(*) FROM nodes WHERE home_id = ?", homeID).Scan(&nodeCount)
+	if nodeCount > 0 {
+		return fmt.Errorf("cannot delete home because %d node(s) are currently assigned to it; move or unassign nodes first", nodeCount)
+	}
+
+	_, _ = db.Exec("DELETE FROM rooms WHERE home_id = ?", homeID)
+	_, err := db.Exec("DELETE FROM homes WHERE id = ?", homeID)
+	if err == nil {
+		db.LogAudit("HOME_DELETED", fmt.Sprintf("HOME-%d", homeID), fmt.Sprintf("Home #%d deleted", homeID))
+	}
+	return err
 }
 
 func (db *DB) GetRoomsByHome(homeID int) ([]RoomRecord, error) {
@@ -1084,23 +1799,23 @@ func (db *DB) GetOverviewStats(isCentralOnline bool) map[string]any {
 			},
 		},
 		"system": map[string]any{
-			"host_ip":          "192.168.1.10",
-			"cpu_percent":      14,
-			"ram_percent":      48,
-			"storage_percent":  28,
-			"storage_used_gb":  36,
-			"storage_total_gb": 128,
-			"ram_used_gb":      15.3,
-			"ram_total_gb":     31.8,
-			"cpu_cores":        20,
-			"cpu_used_cores":   "2.8",
-			"uptime_sec":       7293,
-			"uptime_str":       "2h 1m",
-			"rx_mb_s":          "1.24 MB/s",
-			"tx_mb_s":          "0.68 MB/s",
-			"total_messages":   "2,916",
-			"commands_tx":      "347",
-			"updates_rx":       "3,263",
+			"host_ip":          "192.168.1.2",
+			"cpu_percent":      3,
+			"ram_percent":      43,
+			"storage_percent":  1,
+			"storage_used_gb":  0.1,
+			"storage_total_gb": 11.4,
+			"ram_used_gb":      0.21,
+			"ram_total_gb":     0.48,
+			"cpu_cores":        4,
+			"cpu_used_cores":   "0.1",
+			"uptime_sec":       175896,
+			"uptime_str":       "2d 0h",
+			"rx_mb_s":          "0.12 MB/s",
+			"tx_mb_s":          "0.08 MB/s",
+			"total_messages":   "1,420",
+			"commands_tx":      "182",
+			"updates_rx":       "1,640",
 			"errors_count":     0,
 		},
 		"server": map[string]any{
@@ -1335,18 +2050,27 @@ func (db *DB) RecordEnergySnapshot(data map[string]any) (int64, float64, error) 
 	// Check previous snapshot for delta calculation
 	var prevID int64
 	var prevTotal, prevPower float64
-	var elapsedSec int64
+	var prevTs string
 
 	row := db.QueryRow(`
-		SELECT id, total_energy_kwh, power_w,
-		       (strftime('%s', 'now', 'localtime') - strftime('%s', timestamp)) as elapsed_sec
+		SELECT id, total_energy_kwh, power_w, timestamp
 		FROM energy_history
 		WHERE node_id = ?
 		ORDER BY id DESC LIMIT 1
 	`, nodeID)
 
 	deltaEnergyKWh := 0.0
-	if err := row.Scan(&prevID, &prevTotal, &prevPower, &elapsedSec); err == nil && prevID > 0 {
+	now := time.Now()
+	nowStr := now.Format("2006-01-02 15:04:05")
+
+	if err := row.Scan(&prevID, &prevTotal, &prevPower, &prevTs); err == nil && prevID > 0 {
+		var elapsedSec int64 = 30
+		if pt, err := time.ParseInLocation("2006-01-02 15:04:05", prevTs, time.Local); err == nil {
+			elapsedSec = int64(now.Sub(pt).Seconds())
+			if elapsedSec < 0 {
+				elapsedSec = 30
+			}
+		}
 		// Throttle: Skip if less than 20 seconds elapsed and power changed by < 25W
 		if elapsedSec < 20 && mathAbs(powerW-prevPower) < 25 {
 			return prevID, 0, nil
@@ -1375,11 +2099,11 @@ func (db *DB) RecordEnergySnapshot(data map[string]any) (int64, float64, error) 
 
 	res, err := db.Exec(`
 		INSERT INTO energy_history (
-			node_id, source, voltage_v, current_a, power_w, power_factor,
+			timestamp, node_id, source, voltage_v, current_a, power_w, power_factor,
 			frequency_hz, total_energy_kwh, delta_energy_kwh, leakage_current_ma,
 			temperature_c, interval_type
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'raw')
-	`, nodeID, source, voltageV, currentA, powerW, powerFactor, frequencyHz, totalEnergyKWh, deltaEnergyKWh, leakageCurrentMA, temperatureC)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'raw')
+	`, nowStr, nodeID, source, voltageV, currentA, powerW, powerFactor, frequencyHz, totalEnergyKWh, deltaEnergyKWh, leakageCurrentMA, temperatureC)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1465,18 +2189,24 @@ func (db *DB) GetEnergySummary(nodeID string) EnergySummary {
 	}
 
 	// 2. Today's total delta kWh
+	now := time.Now()
+	todayStr := now.Format("2006-01-02")
+	yestStr := now.AddDate(0, 0, -1).Format("2006-01-02")
+	cutoff24h := now.Add(-24 * time.Hour).Format("2006-01-02 15:04:05")
+	monthStr := now.Format("2006-01")
+
 	queryToday := `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w, AVG(voltage_v) as avg_v, AVG(power_w) as avg_w
-		FROM energy_history WHERE date(timestamp) = date('now', 'localtime')`
+		FROM energy_history WHERE date(timestamp) = ?`
 	var (
 		todayKwh, todayPeak, todayAvgV, todayAvgW float64
 	)
 	var errToday error
 	if nodeID != "" {
 		queryToday = `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w, AVG(voltage_v) as avg_v, AVG(power_w) as avg_w
-			FROM energy_history WHERE date(timestamp) = date('now', 'localtime') AND node_id = ?`
-		errToday = db.QueryRow(queryToday, nodeID).Scan(&todayKwh, &todayPeak, &todayAvgV, &todayAvgW)
+			FROM energy_history WHERE date(timestamp) = ? AND node_id = ?`
+		errToday = db.QueryRow(queryToday, todayStr, nodeID).Scan(&todayKwh, &todayPeak, &todayAvgV, &todayAvgW)
 	} else {
-		errToday = db.QueryRow(queryToday).Scan(&todayKwh, &todayPeak, &todayAvgV, &todayAvgW)
+		errToday = db.QueryRow(queryToday, todayStr).Scan(&todayKwh, &todayPeak, &todayAvgV, &todayAvgW)
 	}
 	if errToday == nil {
 		todayKwh = mathRound(todayKwh, 3)
@@ -1491,17 +2221,17 @@ func (db *DB) GetEnergySummary(nodeID string) EnergySummary {
 
 	// 3. Yesterday's total delta kWh
 	queryYesterday := `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w
-		FROM energy_history WHERE date(timestamp) = date('now', 'localtime', '-1 day')`
+		FROM energy_history WHERE date(timestamp) = ?`
 	var (
 		yestKwh, yestPeak float64
 	)
 	var errYest error
 	if nodeID != "" {
 		queryYesterday = `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w
-			FROM energy_history WHERE date(timestamp) = date('now', 'localtime', '-1 day') AND node_id = ?`
-		errYest = db.QueryRow(queryYesterday, nodeID).Scan(&yestKwh, &yestPeak)
+			FROM energy_history WHERE date(timestamp) = ? AND node_id = ?`
+		errYest = db.QueryRow(queryYesterday, yestStr, nodeID).Scan(&yestKwh, &yestPeak)
 	} else {
-		errYest = db.QueryRow(queryYesterday).Scan(&yestKwh, &yestPeak)
+		errYest = db.QueryRow(queryYesterday, yestStr).Scan(&yestKwh, &yestPeak)
 	}
 	if errYest == nil {
 		yestKwh = mathRound(yestKwh, 3)
@@ -1514,17 +2244,17 @@ func (db *DB) GetEnergySummary(nodeID string) EnergySummary {
 
 	// 4. Rolling 24 Hours summary metrics
 	query24h := `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w, AVG(voltage_v) as avg_v, AVG(power_w) as avg_w
-		FROM energy_history WHERE timestamp >= datetime('now', 'localtime', '-24 hours')`
+		FROM energy_history WHERE timestamp >= ?`
 	var (
 		k24, p24, v24, w24 float64
 	)
 	var err24h error
 	if nodeID != "" {
 		query24h = `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w, AVG(voltage_v) as avg_v, AVG(power_w) as avg_w
-			FROM energy_history WHERE timestamp >= datetime('now', 'localtime', '-24 hours') AND node_id = ?`
-		err24h = db.QueryRow(query24h, nodeID).Scan(&k24, &p24, &v24, &w24)
+			FROM energy_history WHERE timestamp >= ? AND node_id = ?`
+		err24h = db.QueryRow(query24h, cutoff24h, nodeID).Scan(&k24, &p24, &v24, &w24)
 	} else {
-		err24h = db.QueryRow(query24h).Scan(&k24, &p24, &v24, &w24)
+		err24h = db.QueryRow(query24h, cutoff24h).Scan(&k24, &p24, &v24, &w24)
 	}
 	if err24h == nil {
 		k24 = mathRound(k24, 3)
@@ -1540,17 +2270,17 @@ func (db *DB) GetEnergySummary(nodeID string) EnergySummary {
 
 	// 5. This Month's total delta kWh & projections
 	queryMonth := `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w
-		FROM energy_history WHERE strftime('%Y-%m', timestamp) = strftime('%Y-%m', 'now', 'localtime')`
+		FROM energy_history WHERE strftime('%Y-%m', timestamp) = ?`
 	var (
 		monthKwh, monthPeak float64
 	)
 	var errMonth error
 	if nodeID != "" {
 		queryMonth = `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w
-			FROM energy_history WHERE strftime('%Y-%m', timestamp) = strftime('%Y-%m', 'now', 'localtime') AND node_id = ?`
-		errMonth = db.QueryRow(queryMonth, nodeID).Scan(&monthKwh, &monthPeak)
+			FROM energy_history WHERE strftime('%Y-%m', timestamp) = ? AND node_id = ?`
+		errMonth = db.QueryRow(queryMonth, monthStr, nodeID).Scan(&monthKwh, &monthPeak)
 	} else {
-		errMonth = db.QueryRow(queryMonth).Scan(&monthKwh, &monthPeak)
+		errMonth = db.QueryRow(queryMonth, monthStr).Scan(&monthKwh, &monthPeak)
 	}
 	if errMonth == nil {
 		monthKwh = mathRound(monthKwh, 3)
@@ -1583,6 +2313,7 @@ func (db *DB) GetEnergyHistory(rangeStr string, nodeID string) []EnergyHistorySl
 			days = 30
 		}
 
+		sinceStr := now.AddDate(0, 0, -days).Format("2006-01-02 00:00:00")
 		rowMap := make(map[string]EnergyHistorySlot)
 		q := `SELECT date(timestamp) as slot,
 		             strftime('%m/%d', timestamp) as lbl,
@@ -1591,7 +2322,7 @@ func (db *DB) GetEnergyHistory(rangeStr string, nodeID string) []EnergyHistorySl
 		             ROUND(MAX(power_w), 1) as peak_w,
 		             ROUND(AVG(voltage_v), 1) as avg_v
 		      FROM energy_history
-		      WHERE timestamp >= datetime('now', 'localtime', ? || ' days')
+		      WHERE timestamp >= ?
 		      GROUP BY slot ORDER BY slot ASC`
 		var rows *sql.Rows
 		var err error
@@ -1603,11 +2334,11 @@ func (db *DB) GetEnergyHistory(rangeStr string, nodeID string) []EnergyHistorySl
 			             ROUND(MAX(power_w), 1) as peak_w,
 			             ROUND(AVG(voltage_v), 1) as avg_v
 			      FROM energy_history
-			      WHERE timestamp >= datetime('now', 'localtime', ? || ' days') AND node_id = ?
+			      WHERE timestamp >= ? AND node_id = ?
 			      GROUP BY slot ORDER BY slot ASC`
-			rows, err = db.Query(q, fmt.Sprintf("-%d", days), nodeID)
+			rows, err = db.Query(q, sinceStr, nodeID)
 		} else {
-			rows, err = db.Query(q, fmt.Sprintf("-%d", days))
+			rows, err = db.Query(q, sinceStr)
 		}
 		if err == nil {
 			defer rows.Close()
@@ -1641,6 +2372,7 @@ func (db *DB) GetEnergyHistory(rangeStr string, nodeID string) []EnergyHistorySl
 	}
 
 	// Default: 24h continuous hourly timeline
+	sinceStr := now.Add(-24 * time.Hour).Format("2006-01-02 15:04:05")
 	rowMap := make(map[string]EnergyHistorySlot)
 	q := `SELECT strftime('%Y-%m-%d %H:00', timestamp) as slot,
 	             strftime('%H:00', timestamp) as lbl,
@@ -1649,7 +2381,7 @@ func (db *DB) GetEnergyHistory(rangeStr string, nodeID string) []EnergyHistorySl
 	             ROUND(MAX(power_w), 1) as peak_w,
 	             ROUND(AVG(voltage_v), 1) as avg_v
 	      FROM energy_history
-	      WHERE timestamp >= datetime('now', 'localtime', '-24 hours')
+	      WHERE timestamp >= ?
 	      GROUP BY slot ORDER BY slot ASC`
 	var rows *sql.Rows
 	var err error
@@ -1661,11 +2393,11 @@ func (db *DB) GetEnergyHistory(rangeStr string, nodeID string) []EnergyHistorySl
 		             ROUND(MAX(power_w), 1) as peak_w,
 		             ROUND(AVG(voltage_v), 1) as avg_v
 		      FROM energy_history
-		      WHERE timestamp >= datetime('now', 'localtime', '-24 hours') AND node_id = ?
+		      WHERE timestamp >= ? AND node_id = ?
 		      GROUP BY slot ORDER BY slot ASC`
-		rows, err = db.Query(q, nodeID)
+		rows, err = db.Query(q, sinceStr, nodeID)
 	} else {
-		rows, err = db.Query(q)
+		rows, err = db.Query(q, sinceStr)
 	}
 	if err == nil {
 		defer rows.Close()

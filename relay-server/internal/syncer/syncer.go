@@ -107,6 +107,9 @@ func (s *CentralSyncer) healthCheckLoop() {
 
 	for range ticker.C {
 		s.checkHealth()
+		if s.IsCentralOnline() {
+			s.pushLiveStateSnapshot()
+		}
 	}
 }
 
@@ -154,15 +157,34 @@ func (s *CentralSyncer) PullCentralConfig() {
 
 	log.Printf("[Central Syncer] Pulling master device & room configurations from Central Server (%s)...", s.cfg.Central.URL)
 
-	// 1. Fetch nodes: GET /api/v1/nodes
-	nodesURL := fmt.Sprintf("%s/api/v1/nodes", s.cfg.Central.URL)
-	if resp, err := s.httpClient.Get(nodesURL); err == nil && resp.StatusCode == http.StatusOK {
-		var nodes []map[string]interface{}
-		if err := json.NewDecoder(resp.Body).Decode(&nodes); err == nil && len(nodes) > 0 {
-			s.sm.MergeCentralNodes(nodes)
-			log.Printf("[Central Syncer] Merged %d node configurations from Central Server.", len(nodes))
+	// 1. Fetch nodes: GET /api/nodes (fallback to /api/v1/nodes)
+	nodesURL := fmt.Sprintf("%s/api/nodes", s.cfg.Central.URL)
+	resp, err := s.httpClient.Get(nodesURL)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			_ = resp.Body.Close()
 		}
+		nodesURL = fmt.Sprintf("%s/api/v1/nodes", s.cfg.Central.URL)
+		resp, err = s.httpClient.Get(nodesURL)
+	}
+
+	if err == nil && resp.StatusCode == http.StatusOK {
+		bodyBytes, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
+
+		var bodyObj struct {
+			Nodes []map[string]interface{} `json:"nodes"`
+		}
+		if json.Unmarshal(bodyBytes, &bodyObj) == nil && len(bodyObj.Nodes) > 0 {
+			s.sm.MergeCentralNodes(bodyObj.Nodes)
+			log.Printf("[Central Syncer] Merged %d node configurations from Central Server (/api/nodes).", len(bodyObj.Nodes))
+		} else {
+			var directNodes []map[string]interface{}
+			if json.Unmarshal(bodyBytes, &directNodes) == nil && len(directNodes) > 0 {
+				s.sm.MergeCentralNodes(directNodes)
+				log.Printf("[Central Syncer] Merged %d node configurations from Central Server (/api/v1/nodes).", len(directNodes))
+			}
+		}
 	}
 
 	// 2. Fetch homes: GET /api/v1/homes
@@ -288,13 +310,38 @@ func (s *CentralSyncer) pushLiveStateSnapshot() {
 		return
 	}
 
-	nodes := s.sm.GetAllNodes()
+	var nodesList []interface{}
+	s.mu.RLock()
+	d := s.database
+	s.mu.RUnlock()
+
+	if d != nil {
+		if dbNodes, err := d.GetAllNodes(); err == nil && len(dbNodes) > 0 {
+			for _, dn := range dbNodes {
+				nodesList = append(nodesList, map[string]interface{}{
+					"nodeId":    dn.NodeID,
+					"node_id":   dn.NodeID,
+					"name":      dn.Name,
+					"ip":        dn.IPAddress,
+					"isOnline":  dn.IsOnline,
+					"is_online": dn.IsOnline,
+					"channels":  dn.Channels,
+				})
+			}
+		}
+	}
+	if len(nodesList) == 0 {
+		for _, n := range s.sm.GetAllNodes() {
+			nodesList = append(nodesList, n)
+		}
+	}
+
 	breaker := s.sm.GetBreaker()
 
 	snapshot := map[string]interface{}{
 		"eventType": "edge_snapshot",
 		"timestamp": time.Now().Format("2006-01-02 15:04:05"),
-		"nodes":     nodes,
+		"nodes":     nodesList,
 		"breaker":   breaker,
 	}
 

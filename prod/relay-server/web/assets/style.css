@@ -390,9 +390,9 @@ input:checked + .slider:before {
   gap: 16px;
 }
 
-.modal-card {
-  background: var(--bg-secondary);
-  border: 1px solid var(--border-color);
+.modal-card, .modal-box {
+  background: #0f172a;
+  border: 1px solid #1e293b;
   border-radius: 14px;
   width: 92%;
   max-width: 600px;
@@ -400,6 +400,75 @@ input:checked + .slider:before {
   box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5), 0 10px 10px -5px rgba(0, 0, 0, 0.4);
   display: flex;
   flex-direction: column;
+}
+
+.modal-box .search-input,
+.modal-box input[type="text"],
+.modal-box input[type="password"] {
+  background: #0b1120 !important;
+  border: 1px solid #334155 !important;
+  border-radius: 8px !important;
+  color: #f8fafc !important;
+  padding: 8px 12px !important;
+  font-size: 13px !important;
+  outline: none !important;
+}
+
+.modal-box .search-input:focus,
+.modal-box input[type="text"]:focus,
+.modal-box input[type="password"]:focus {
+  border-color: #38bdf8 !important;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2) !important;
+}
+
+.modal-box .filter-select,
+.modal-box select {
+  background: #0b1120 !important;
+  border: 1px solid #334155 !important;
+  border-radius: 8px !important;
+  color: #f8fafc !important;
+  padding: 8px 12px !important;
+  font-size: 13px !important;
+  outline: none !important;
+}
+
+.modal-box .filter-select:focus,
+.modal-box select:focus {
+  border-color: #38bdf8 !important;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2) !important;
+}
+
+.modal-box .btn-cancel {
+  background: #1e293b !important;
+  border: 1px solid #334155 !important;
+  color: #cbd5e1 !important;
+  padding: 8px 16px !important;
+  border-radius: 6px !important;
+  font-size: 12.5px !important;
+  font-weight: 600 !important;
+  cursor: pointer !important;
+  transition: all 0.15s ease !important;
+}
+
+.modal-box .btn-cancel:hover {
+  background: #334155 !important;
+  color: #ffffff !important;
+}
+
+.modal-box .btn-primary {
+  background: #0284c7 !important;
+  border: none !important;
+  color: #ffffff !important;
+  padding: 8px 18px !important;
+  border-radius: 6px !important;
+  font-size: 12.5px !important;
+  font-weight: 700 !important;
+  cursor: pointer !important;
+  transition: all 0.15s ease !important;
+}
+
+.modal-box .btn-primary:hover {
+  background: #0369a1 !important;
 }
 
 .modal-header {
@@ -4369,6 +4438,7 @@ input, textarea, select {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  margin-bottom: 20px;
 }
 
 .dash-breaker-sensor-grid {

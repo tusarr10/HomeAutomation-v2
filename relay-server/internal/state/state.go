@@ -3,10 +3,13 @@ package state
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,8 +45,25 @@ type Node struct {
 	IsOnline        bool      `json:"isOnline"`
 	Protocol        string    `json:"protocol,omitempty"`
 	LastSeenEpoch   int64     `json:"lastSeenEpoch"`
+	Room            string    `json:"room,omitempty"`
+	RoomID          *int      `json:"room_id,omitempty"`
+	HomeID          *int      `json:"home_id,omitempty"`
 	Channels        []Channel `json:"channels"`
 	Sensors         []Sensor  `json:"sensors"`
+	AuthUsername    string    `json:"auth_username,omitempty"`
+	AuthPassword    string    `json:"auth_password,omitempty"`
+}
+
+func (n *Node) GetCredentials() (string, string) {
+	u := n.AuthUsername
+	if u == "" {
+		u = "admin"
+	}
+	p := n.AuthPassword
+	if p == "" {
+		p = "admin"
+	}
+	return u, p
 }
 
 type Command struct {
@@ -166,6 +186,7 @@ type Room struct {
 	ID        string `json:"id"`
 	HomeID    string `json:"home_id"`
 	Name      string `json:"name"`
+	Floor     string `json:"floor,omitempty"`
 	Icon      string `json:"icon,omitempty"`
 	CreatedAt string `json:"created_at"`
 }
@@ -348,6 +369,8 @@ func (sm *StateManager) restoreFromDatabase() {
 				FirmwareVersion: dn.FirmwareVersion,
 				IsOnline:        dn.IsOnline,
 				Channels:        chs,
+				AuthUsername:    dn.AuthUsername,
+				AuthPassword:    dn.AuthPassword,
 			}
 		}
 	}
@@ -450,7 +473,7 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 			Name      string `json:"name"`
 			Room      string `json:"room"`
 			Function  string `json:"function"`
-			State     any    `json:"state"` // can be bool, 0/1
+			State     any    `json:"state"` // can be bool, 0/1, string
 		} `json:"channels"`
 		States []struct {
 			Channel  *int   `json:"channel,omitempty"`
@@ -484,7 +507,6 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 	}
 
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 
 	node, exists := sm.nodes[nodeID]
 	wasOnline := false
@@ -532,6 +554,24 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 	node.IsOnline = true
 	node.LastSeenEpoch = time.Now().Unix()
 
+	// Track previous channel states for change detection
+	oldStates := make(map[int]bool)
+	for _, c := range node.Channels {
+		chID := c.ChannelID
+		if chID == 0 {
+			chID = c.ID
+		}
+		oldStates[chID] = c.State
+	}
+
+	type chChange struct {
+		ChannelID int
+		Pin       int
+		Name      string
+		NewState  bool
+	}
+	var detectedChanges []chChange
+
 	// Update channels (if channels array provided)
 	if len(payload.Channels) > 0 {
 		channels := make([]Channel, len(payload.Channels))
@@ -552,6 +592,11 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 				chState = v > 0
 			case int:
 				chState = v > 0
+			case int64:
+				chState = v > 0
+			case string:
+				low := strings.ToLower(strings.TrimSpace(v))
+				chState = (low == "true" || low == "1" || low == "on" || low == "high")
 			}
 
 			name := c.Name
@@ -567,6 +612,15 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 				Room:      c.Room,
 				Function:  c.Function,
 				State:     chState,
+			}
+
+			if oldSt, existed := oldStates[chID]; existed && oldSt != chState {
+				detectedChanges = append(detectedChanges, chChange{
+					ChannelID: chID,
+					Pin:       c.Pin,
+					Name:      name,
+					NewState:  chState,
+				})
 			}
 		}
 		node.Channels = channels
@@ -588,6 +642,11 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 				chState = v > 0
 			case int:
 				chState = v > 0
+			case int64:
+				chState = v > 0
+			case string:
+				low := strings.ToLower(strings.TrimSpace(v))
+				chState = (low == "true" || low == "1" || low == "on" || low == "high")
 			}
 
 			name := s.Name
@@ -603,6 +662,15 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 				Room:      s.Room,
 				Function:  s.Function,
 				State:     chState,
+			}
+
+			if oldSt, existed := oldStates[chID]; existed && oldSt != chState {
+				detectedChanges = append(detectedChanges, chChange{
+					ChannelID: chID,
+					Pin:       s.Pin,
+					Name:      name,
+					NewState:  chState,
+				})
 			}
 		}
 		node.Channels = channels
@@ -632,9 +700,82 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 
 	if !wasOnline {
 		sm.emit("node_status", map[string]interface{}{
+			"nodeId":    nodeID,
+			"node_id":   nodeID,
+			"isOnline":  true,
+			"is_online": true,
+			"status":    "Online",
+			"name":      node.NodeName,
+		})
+	}
+
+	// Emit live state changes to WebSocket UI and mobile clients
+	for _, ch := range detectedChanges {
+		sm.emit("relay_state_confirmed", map[string]interface{}{
+			"node_id":    nodeID,
+			"nodeId":     nodeID,
+			"channel_id": ch.ChannelID,
+			"channelId":  ch.ChannelID,
+			"new_state":  ch.NewState,
+			"state":      ch.NewState,
+		})
+		sm.emit("pin_update", map[string]interface{}{
+			"node_id":    nodeID,
+			"nodeId":     nodeID,
+			"channel_id": ch.ChannelID,
+			"channelId":  ch.ChannelID,
+			"pin":        ch.Pin,
+			"state":      ch.NewState,
+		})
+		if sm.database != nil {
+			stStr := "OFF"
+			action := "PIN_OFF"
+			if ch.NewState {
+				stStr = "ON"
+				action = "PIN_ON"
+			}
+			sm.database.LogAudit(action, nodeID, fmt.Sprintf("Channel %d ('%s', GPIO %d) switched %s on node '%s' (Hardware sync)", ch.ChannelID, ch.Name, ch.Pin, stStr, node.NodeName))
+		}
+	}
+
+	// Always emit telemetry_update so browser dashboard & relays view update in place
+	telemetryChannels := make([]map[string]interface{}, len(node.Channels))
+	for idx, c := range node.Channels {
+		stVal := 0
+		if c.State {
+			stVal = 1
+		}
+		telemetryChannels[idx] = map[string]interface{}{
+			"id":            c.ID,
+			"channel_id":    c.ChannelID,
+			"pin":           c.Pin,
+			"name":          c.Name,
+			"room":          c.Room,
+			"function":      c.Function,
+			"state":         c.State,
+			"current_state": stVal,
+		}
+	}
+
+	sm.emit("telemetry_update", map[string]interface{}{
+		"node_id":    nodeID,
+		"nodeId":     nodeID,
+		"name":       node.NodeName,
+		"ip":         node.IP,
+		"rssi":       node.RSSI,
+		"uptime_sec": node.UptimeSec,
+		"free_heap":  node.FreeHeap,
+		"channels":   telemetryChannels,
+		"sensors":    node.Sensors,
+		"timestamp":  time.Now().Unix(),
+	})
+
+	if len(node.Channels) > 0 {
+		sm.emit("relay_sync", map[string]interface{}{
 			"nodeId":   nodeID,
-			"isOnline": true,
-			"name":     node.NodeName,
+			"node_id":  nodeID,
+			"count":    len(node.Channels),
+			"channels": node.Channels,
 		})
 	}
 
@@ -664,25 +805,31 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 		}
 		go func(nr *db.NodeRecord, chs []Channel) {
 			_ = sm.database.UpsertNode(nr)
-			for _, ch := range chs {
-				st := 0
-				if ch.State {
-					st = 1
+			if len(chs) > 0 {
+				relayRecords := make([]db.RelayRecord, len(chs))
+				for i, ch := range chs {
+					st := 0
+					if ch.State {
+						st = 1
+					}
+					relayRecords[i] = db.RelayRecord{
+						NodeID:         nr.NodeID,
+						ChannelID:      ch.ID,
+						Pin:            ch.Pin,
+						Name:           ch.Name,
+						Room:           ch.Room,
+						Function:       ch.Function,
+						CurrentState:   st,
+						RequestedState: st,
+						Enabled:        1,
+					}
 				}
-				_ = sm.database.UpsertRelay(&db.RelayRecord{
-					NodeID:         nr.NodeID,
-					ChannelID:      ch.ID,
-					Pin:            ch.Pin,
-					Name:           ch.Name,
-					Room:           ch.Room,
-					Function:       ch.Function,
-					CurrentState:   st,
-					RequestedState: st,
-					Enabled:        1,
-				})
+				_ = sm.database.SyncNodeRelays(nr.NodeID, relayRecords)
 			}
 		}(nodeRecord, node.Channels)
 	}
+
+	sm.mu.Unlock()
 
 	return pending, nil
 }
@@ -764,28 +911,51 @@ func (sm *StateManager) SetChannelState(nodeID string, channelID int, state bool
 
 	// Direct HTTP push for instant sub-30ms switching if node IP is reachable on LAN
 	if node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
-		go func(ip string, chID int, targetState bool) {
+		u, p := node.GetCredentials()
+		if u == "" {
+			u = "admin"
+		}
+		if p == "" {
+			p = "admin"
+		}
+		go func(ip string, chID int, targetState bool, user, pass string) {
 			payload, err := json.Marshal(map[string]interface{}{
 				"id":     chID,
 				"state":  targetState,
 				"action": "setState",
 			})
 			if err == nil {
-				client := &http.Client{Timeout: 1200 * time.Millisecond}
+				client := &http.Client{Timeout: 1500 * time.Millisecond}
 				url := fmt.Sprintf("http://%s/api/gpio/state", ip)
-				resp, postErr := client.Post(url, "application/json", bytes.NewReader(payload))
-				if postErr == nil && resp != nil {
-					_ = resp.Body.Close()
+				req, reqErr := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
+				if reqErr == nil {
+					req.Header.Set("Content-Type", "application/json")
+					req.SetBasicAuth(user, pass)
+					resp, postErr := client.Do(req)
+					if postErr == nil && resp != nil {
+						_ = resp.Body.Close()
+					}
 				}
 			}
-		}(node.IP, channelID, state)
+		}(node.IP, channelID, state, u, p)
 	}
 
+	sm.emit("relay_state_confirmed", map[string]interface{}{
+		"node_id":    nodeID,
+		"nodeId":     nodeID,
+		"channel_id": channelID,
+		"channelId":  channelID,
+		"new_state":  state,
+		"state":      state,
+	})
+
 	sm.emit("pin_update", map[string]interface{}{
-		"nodeId":    nodeID,
-		"channelId": channelID,
-		"pin":       pin,
-		"state":     state,
+		"node_id":    nodeID,
+		"nodeId":     nodeID,
+		"channel_id": channelID,
+		"channelId":  channelID,
+		"pin":        pin,
+		"state":      state,
 	})
 
 	// Record history & command tracking
@@ -1011,19 +1181,48 @@ func (sm *StateManager) BroadcastRelays(targetState bool, room string) []*Comman
 
 			// Fast LAN HTTP push
 			if node.IP != "" && node.IP != "127.0.0.1" && node.IP != "0.0.0.0" {
-				go func(ip string, ch int, st bool) {
+				u, p := node.GetCredentials()
+				if u == "" {
+					u = "admin"
+				}
+				if p == "" {
+					p = "admin"
+				}
+				go func(ip string, ch int, st bool, user, pass string) {
 					payload, _ := json.Marshal(map[string]interface{}{
 						"id":     ch,
 						"state":  st,
 						"action": "setState",
 					})
-					client := &http.Client{Timeout: 1 * time.Second}
-					resp, err := client.Post(fmt.Sprintf("http://%s/api/gpio/state", ip), "application/json", bytes.NewReader(payload))
-					if err == nil && resp != nil {
-						_ = resp.Body.Close()
+					client := &http.Client{Timeout: 1500 * time.Millisecond}
+					req, reqErr := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/api/gpio/state", ip), bytes.NewReader(payload))
+					if reqErr == nil {
+						req.Header.Set("Content-Type", "application/json")
+						req.SetBasicAuth(user, pass)
+						resp, err := client.Do(req)
+						if err == nil && resp != nil {
+							_ = resp.Body.Close()
+						}
 					}
-				}(node.IP, chID, targetState)
+				}(node.IP, chID, targetState, u, p)
 			}
+
+			sm.emit("relay_state_confirmed", map[string]interface{}{
+				"node_id":    nodeID,
+				"nodeId":     nodeID,
+				"channel_id": chID,
+				"channelId":  chID,
+				"new_state":  targetState,
+				"state":      targetState,
+			})
+			sm.emit("pin_update", map[string]interface{}{
+				"node_id":    nodeID,
+				"nodeId":     nodeID,
+				"channel_id": chID,
+				"channelId":  chID,
+				"pin":        pin,
+				"state":      targetState,
+			})
 		}
 	}
 	return commands
@@ -1239,52 +1438,424 @@ func (sm *StateManager) CreateHome(name, address string) Home {
 	return h
 }
 
-func (sm *StateManager) CreateRoom(homeID, name, icon string) Room {
+func (sm *StateManager) UpdateHome(homeID int, name, description, timezone, address string) (Home, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	if homeID == "" {
-		homeID = "home-primary"
+
+	var h Home
+	idStr := strconv.Itoa(homeID)
+	if sm.database != nil {
+		rec, err := sm.database.UpdateHome(homeID, name, description, timezone, address)
+		if err != nil {
+			return h, err
+		}
+		h = Home{
+			ID:        idStr,
+			Name:      rec.Name,
+			Address:   rec.Address,
+			CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		}
+	} else {
+		h = Home{
+			ID:        idStr,
+			Name:      name,
+			Address:   address,
+			CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		}
 	}
-	r := Room{
-		ID:        fmt.Sprintf("room-%d", time.Now().Unix()),
-		HomeID:    homeID,
-		Name:      name,
-		Icon:      icon,
-		CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
+
+	found := false
+	for i, existing := range sm.homes {
+		if existing.ID == idStr || existing.ID == fmt.Sprintf("home-%d", homeID) || (homeID == 1 && existing.ID == "home-primary") {
+			sm.homes[i].Name = name
+			sm.homes[i].Address = address
+			h = sm.homes[i]
+			found = true
+			break
+		}
 	}
-	sm.rooms = append(sm.rooms, r)
-	return r
+	if !found {
+		sm.homes = append(sm.homes, h)
+	}
+	return h, nil
 }
 
-func (sm *StateManager) DeleteRoom(roomID string) bool {
+func (sm *StateManager) DeleteHome(homeID int) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+
+	if homeID == 1 {
+		return errors.New("cannot delete default primary home (ID 1)")
+	}
+
+	if sm.database != nil {
+		if err := sm.database.DeleteHome(homeID); err != nil {
+			return err
+		}
+	}
+
+	idStr := strconv.Itoa(homeID)
+	var filtered []Home
+	for _, h := range sm.homes {
+		if h.ID != idStr && h.ID != fmt.Sprintf("home-%d", homeID) {
+			filtered = append(filtered, h)
+		}
+	}
+	sm.homes = filtered
+	return nil
+}
+
+func (sm *StateManager) CreateRoom(homeID int, name, floor, icon string) (Room, error) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	var r Room
+	if sm.database != nil {
+		rec, err := sm.database.CreateRoom(homeID, name, floor, icon)
+		if err != nil {
+			return r, err
+		}
+		r = Room{
+			ID:        strconv.Itoa(rec.ID),
+			HomeID:    strconv.Itoa(rec.HomeID),
+			Name:      rec.Name,
+			Floor:     rec.Floor,
+			Icon:      rec.Icon,
+			CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		}
+	} else {
+		if homeID <= 0 {
+			homeID = 1
+		}
+		r = Room{
+			ID:        fmt.Sprintf("%d", time.Now().Unix()),
+			HomeID:    strconv.Itoa(homeID),
+			Name:      name,
+			Floor:     floor,
+			Icon:      icon,
+			CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		}
+	}
+
+	sm.rooms = append(sm.rooms, r)
+	return r, nil
+}
+
+func (sm *StateManager) UpdateRoom(roomID int, name, floor, icon string, homeID int) (Room, error) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	var updatedRoom Room
+	if sm.database != nil {
+		rec, err := sm.database.UpdateRoom(roomID, name, floor, icon, homeID)
+		if err != nil {
+			return updatedRoom, err
+		}
+		updatedRoom = Room{
+			ID:        strconv.Itoa(rec.ID),
+			HomeID:    strconv.Itoa(rec.HomeID),
+			Name:      rec.Name,
+			Floor:     rec.Floor,
+			Icon:      rec.Icon,
+			CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		}
+	} else {
+		updatedRoom = Room{
+			ID:        strconv.Itoa(roomID),
+			HomeID:    strconv.Itoa(homeID),
+			Name:      name,
+			Floor:     floor,
+			Icon:      icon,
+			CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		}
+	}
+
+	// Update in-memory sm.rooms
+	rIDStr := strconv.Itoa(roomID)
+	for i, r := range sm.rooms {
+		if r.ID == rIDStr {
+			sm.rooms[i] = updatedRoom
+			break
+		}
+	}
+
+	// Update in-memory nodes if room name changed
+	for _, n := range sm.nodes {
+		if n.RoomID != nil && *n.RoomID == roomID {
+			n.Room = name
+			for cIdx := range n.Channels {
+				n.Channels[cIdx].Room = name
+			}
+		}
+	}
+
+	return updatedRoom, nil
+}
+
+func (sm *StateManager) DeleteRoom(roomIDStr string) (bool, error) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	roomID, _ := strconv.Atoi(roomIDStr)
+	if sm.database != nil && roomID > 0 {
+		if err := sm.database.DeleteRoom(roomID); err != nil {
+			return false, err
+		}
+	}
+
 	filtered := make([]Room, 0, len(sm.rooms))
 	found := false
 	for _, r := range sm.rooms {
-		if r.ID != roomID {
+		if r.ID != roomIDStr {
 			filtered = append(filtered, r)
 		} else {
 			found = true
 		}
 	}
 	sm.rooms = filtered
-	return found
+	return found, nil
 }
 
 func (sm *StateManager) DeleteNode(nodeID string) bool {
+	return sm.DeleteNodeWithDetails(nodeID, "admin", "User deleted")
+}
+
+func (sm *StateManager) DeleteNodeWithDetails(nodeID string, deletedBy, reason string) bool {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+
+	if nodeID == "NODE-30487DE85D5C" {
+		return false
+	}
+
+	found := false
 	if _, ok := sm.nodes[nodeID]; ok {
 		delete(sm.nodes, nodeID)
 		delete(sm.commandQueue, nodeID)
-		sm.emit("node_deleted", map[string]string{"nodeId": nodeID})
-		return true
+		found = true
 	}
-	return false
+	if sm.database != nil {
+		if err := sm.database.DeleteNodeWithDetails(nodeID, deletedBy, reason); err == nil {
+			found = true
+		}
+	}
+	if found {
+		sm.emit("node_deleted", map[string]string{"nodeId": nodeID})
+	}
+	return found
 }
 
-func (sm *StateManager) UpdateNodeSettings(nodeID string, name string) bool {
+func (sm *StateManager) RestoreNode(nodeID string) (map[string]any, error) {
+	if sm.database == nil {
+		return nil, errors.New("database not initialized")
+	}
+
+	record, err := sm.database.RestoreNode(nodeID)
+	if err != nil {
+		return nil, err
+	}
+
+	sm.mu.Lock()
+	name, _ := record["name"].(string)
+	ip, _ := record["ip_address"].(string)
+	mac, _ := record["mac"].(string)
+	if name == "" {
+		name = nodeID
+	}
+
+	sm.nodes[nodeID] = &Node{
+		NodeID:          nodeID,
+		NodeName:        name,
+		IP:              ip,
+		MAC:             mac,
+		FirmwareVersion: "1.6.0",
+		IsOnline:        false,
+		Channels:        make([]Channel, 0),
+		Sensors:         make([]Sensor, 0),
+	}
+	sm.mu.Unlock()
+
+	sm.emit("node_restored", map[string]interface{}{"nodeId": nodeID, "record": record})
+	return record, nil
+}
+
+func (sm *StateManager) IsNodeDeleted(nodeID string) bool {
+	if sm.database == nil {
+		return false
+	}
+	return sm.database.IsNodeDeleted(nodeID)
+}
+
+func (sm *StateManager) AssignNodeToRoom(nodeID string, homeID, roomID int, targetRoom string, isCommon bool) (*Node, error) {
+	var finalRoomName string
+	var finalRoomID *int
+
+	if sm.database != nil {
+		rec, err := sm.database.AssignNodeToRoom(nodeID, homeID, roomID, targetRoom, isCommon)
+		if err != nil {
+			return nil, err
+		}
+		finalRoomName = rec.Room
+		finalRoomID = rec.RoomID
+	} else {
+		finalRoomName = targetRoom
+		if finalRoomName == "" {
+			finalRoomName = "General"
+		}
+		if !isCommon && roomID > 0 {
+			finalRoomID = &roomID
+		}
+	}
+
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	n, ok := sm.nodes[nodeID]
+	if !ok {
+		n = &Node{
+			NodeID:   nodeID,
+			NodeName: nodeID,
+			Channels: make([]Channel, 0),
+			Sensors:  make([]Sensor, 0),
+		}
+		sm.nodes[nodeID] = n
+	}
+
+	n.Room = finalRoomName
+	n.RoomID = finalRoomID
+	if homeID > 0 {
+		n.HomeID = &homeID
+	}
+	for i := range n.Channels {
+		n.Channels[i].Room = finalRoomName
+	}
+
+	sm.emit("node_updated", map[string]interface{}{"nodeId": nodeID, "room": finalRoomName})
+	return n, nil
+}
+
+func (sm *StateManager) SyncNodeChannelsFromHardware(nodeID string, channels []Channel) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	node, ok := sm.nodes[nodeID]
+	if !ok {
+		return
+	}
+
+	node.Channels = channels
+
+	if sm.database != nil && len(channels) > 0 {
+		relayRecords := make([]db.RelayRecord, len(channels))
+		for i, ch := range channels {
+			st := 0
+			if ch.State {
+				st = 1
+			}
+			relayRecords[i] = db.RelayRecord{
+				NodeID:         nodeID,
+				ChannelID:      ch.ID,
+				Pin:            ch.Pin,
+				Name:           ch.Name,
+				Room:           ch.Room,
+				Function:       ch.Function,
+				CurrentState:   st,
+				RequestedState: st,
+				Enabled:        1,
+			}
+		}
+		_ = sm.database.SyncNodeRelays(nodeID, relayRecords)
+	}
+
+	for _, ch := range channels {
+		sm.emit("relay_state_confirmed", map[string]interface{}{
+			"node_id":    nodeID,
+			"nodeId":     nodeID,
+			"channel_id": ch.ID,
+			"channelId":  ch.ID,
+			"new_state":  ch.State,
+			"state":      ch.State,
+		})
+		sm.emit("pin_update", map[string]interface{}{
+			"node_id":    nodeID,
+			"nodeId":     nodeID,
+			"channel_id": ch.ID,
+			"channelId":  ch.ID,
+			"pin":        ch.Pin,
+			"state":      ch.State,
+		})
+	}
+
+	telemetryChannels := make([]map[string]interface{}, len(channels))
+	for idx, c := range channels {
+		stVal := 0
+		if c.State {
+			stVal = 1
+		}
+		telemetryChannels[idx] = map[string]interface{}{
+			"id":            c.ID,
+			"channel_id":    c.ID,
+			"pin":           c.Pin,
+			"name":          c.Name,
+			"room":          c.Room,
+			"function":      c.Function,
+			"state":         c.State,
+			"current_state": stVal,
+		}
+	}
+
+	sm.emit("telemetry_update", map[string]interface{}{
+		"node_id":    nodeID,
+		"nodeId":     nodeID,
+		"name":       node.NodeName,
+		"ip":         node.IP,
+		"rssi":       node.RSSI,
+		"uptime_sec": node.UptimeSec,
+		"free_heap":  node.FreeHeap,
+		"channels":   telemetryChannels,
+		"sensors":    node.Sensors,
+		"timestamp":  time.Now().Unix(),
+	})
+
+	sm.emit("relay_sync", map[string]interface{}{
+		"nodeId":   nodeID,
+		"node_id":  nodeID,
+		"count":    len(channels),
+		"channels": channels,
+	})
+}
+
+// EmitLiveEvent manually broadcasts a live event through the WebSocket hub
+func (sm *StateManager) EmitLiveEvent(eventType string, data interface{}) {
+	sm.emit(eventType, data)
+}
+
+func (sm *StateManager) DeleteRelay(nodeID string, channelID int) bool {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	if node, ok := sm.nodes[nodeID]; ok {
+		newChannels := make([]Channel, 0, len(node.Channels))
+		for _, ch := range node.Channels {
+			if ch.ID != channelID && ch.ChannelID != channelID {
+				newChannels = append(newChannels, ch)
+			}
+		}
+		node.Channels = newChannels
+	}
+
+	if sm.database != nil {
+		_ = sm.database.DeleteRelay(nodeID, channelID)
+	}
+
+	sm.emit("relay_deleted", map[string]interface{}{
+		"nodeId":    nodeID,
+		"channelId": channelID,
+	})
+	return true
+}
+
+func (sm *StateManager) UpdateNodeName(nodeID string, name string) bool {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	if n, ok := sm.nodes[nodeID]; ok {
@@ -1296,11 +1867,97 @@ func (sm *StateManager) UpdateNodeSettings(nodeID string, name string) bool {
 	return false
 }
 
+func (sm *StateManager) UpdateNodeSettings(nodeID, name, ip, room string, homeID, roomID int, authUser, authPass string) (*Node, error) {
+	if sm.database != nil {
+		_, err := sm.database.UpdateNodeSettingsFull(nodeID, name, ip, room, homeID, roomID, authUser, authPass)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	n, ok := sm.nodes[nodeID]
+	if !ok {
+		n = &Node{
+			NodeID:   nodeID,
+			NodeName: name,
+			Channels: make([]Channel, 0),
+			Sensors:  make([]Sensor, 0),
+		}
+		sm.nodes[nodeID] = n
+	}
+
+	if name != "" {
+		n.NodeName = name
+	}
+	if ip != "" {
+		n.IP = ip
+	}
+	if room != "" {
+		n.Room = room
+		for i := range n.Channels {
+			n.Channels[i].Room = room
+		}
+	}
+	if roomID > 0 {
+		n.RoomID = &roomID
+	}
+	if homeID > 0 {
+		n.HomeID = &homeID
+	}
+	if authUser != "" {
+		n.AuthUsername = authUser
+	}
+	if authPass != "" {
+		n.AuthPassword = authPass
+	}
+
+	sm.emit("node_updated", map[string]interface{}{"nodeId": nodeID, "name": n.NodeName, "ip": n.IP, "room": n.Room})
+	return n, nil
+}
+
 func (sm *StateManager) UpdateBreaker(b BreakerData) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	sm.breaker = b
-	sm.emit("breaker_update", b)
+
+	breakerNodeID := b.Config.DeviceID
+	if breakerNodeID == "" {
+		breakerNodeID = "NODE-30487DE85D5C"
+	}
+
+	payload := map[string]interface{}{
+		"nodeId":        breakerNodeID,
+		"isOnline":      b.Reading.Online,
+		"timestamp":     b.Reading.Timestamp,
+		"config":        b.Config,
+		"reading":       b.Reading,
+		"decoded":       b.Reading.Decoded,
+		"dps":           b.Reading.DPS,
+		"source":        b.Reading.Source,
+	}
+
+	sm.emit("breaker_telemetry", payload)
+	sm.emit("breaker_update", payload)
+
+	if sm.database != nil {
+		_ = sm.database.SetNodeOnline("30487D", b.Reading.Online)
+	}
+
+	stStr := "Offline"
+	if b.Reading.Online {
+		stStr = "Online"
+	}
+	sm.emit("node_status", map[string]interface{}{
+		"nodeId":    breakerNodeID,
+		"node_id":   breakerNodeID,
+		"isOnline":  b.Reading.Online,
+		"is_online": b.Reading.Online,
+		"status":    stStr,
+		"name":      b.Config.DeviceName,
+	})
 }
 
 func (sm *StateManager) GetBreaker() BreakerData {
@@ -1319,13 +1976,37 @@ func (sm *StateManager) StartOfflineWatcher(timeoutSec int) {
 				if node.IsOnline && now-node.LastSeenEpoch > int64(timeoutSec) {
 					node.IsOnline = false
 					sm.emit("node_status", map[string]interface{}{
-						"nodeId":   nodeID,
-						"isOnline": false,
-						"name":     node.NodeName,
+						"nodeId":    nodeID,
+						"node_id":   nodeID,
+						"isOnline":  false,
+						"is_online": false,
+						"status":    "Offline",
+						"name":      node.NodeName,
 					})
 				}
 			}
 			sm.mu.Unlock()
+
+			if sm.database != nil {
+				expired, _ := sm.database.CheckAndExpireOfflineNodes(timeoutSec)
+				for _, id := range expired {
+					sm.mu.Lock()
+					name := id
+					if n, ok := sm.nodes[id]; ok {
+						n.IsOnline = false
+						name = n.NodeName
+					}
+					sm.mu.Unlock()
+					sm.emit("node_status", map[string]interface{}{
+						"nodeId":    id,
+						"node_id":   id,
+						"isOnline":  false,
+						"is_online": false,
+						"status":    "Offline",
+						"name":      name,
+					})
+				}
+			}
 		}
 	}()
 }
@@ -1422,6 +2103,10 @@ func (sm *StateManager) MergeCentralNodes(nodesData []map[string]interface{}) {
 			continue
 		}
 
+		if sm.database != nil && sm.database.IsNodeDeleted(nodeID) {
+			continue
+		}
+
 		nodeName, _ := raw["name"].(string)
 		if nodeName == "" {
 			nodeName, _ = raw["node_name"].(string)
@@ -1451,9 +2136,22 @@ func (sm *StateManager) MergeCentralNodes(nodesData []map[string]interface{}) {
 		if fw, ok := raw["firmware_version"].(string); ok && fw != "" {
 			existing.FirmwareVersion = fw
 		}
+		if u, ok := raw["auth_username"].(string); ok && u != "" {
+			existing.AuthUsername = u
+		}
+		if p, ok := raw["auth_password"].(string); ok && p != "" {
+			existing.AuthPassword = p
+		}
 
-		// Merge channels if provided
-		if chList, ok := raw["channels"].([]interface{}); ok && len(chList) > 0 {
+		// Merge relays / channels if provided
+		var chList []interface{}
+		if rList, ok := raw["relays"].([]interface{}); ok && len(rList) > 0 {
+			chList = rList
+		} else if cList, ok := raw["channels"].([]interface{}); ok && len(cList) > 0 {
+			chList = cList
+		}
+
+		if len(chList) > 0 {
 			channels := make([]Channel, len(chList))
 			for i, chRaw := range chList {
 				if chMap, ok := chRaw.(map[string]interface{}); ok {
@@ -1502,6 +2200,82 @@ func (sm *StateManager) MergeCentralNodes(nodesData []map[string]interface{}) {
 				}
 				existing.Channels = channels
 			}
+
+			// Persist synchronized channels to SQLite & purge deleted stale pins
+			if sm.database != nil && len(channels) > 0 {
+				relayRecords := make([]db.RelayRecord, len(channels))
+				for i, ch := range channels {
+					st := 0
+					if ch.State {
+						st = 1
+					}
+					relayRecords[i] = db.RelayRecord{
+						NodeID:         nodeID,
+						ChannelID:      ch.ID,
+						Pin:            ch.Pin,
+						Name:           ch.Name,
+						Room:           ch.Room,
+						Function:       ch.Function,
+						CurrentState:   st,
+						RequestedState: st,
+						Enabled:        1,
+					}
+				}
+				_ = sm.database.SyncNodeRelays(nodeID, relayRecords)
+			}
+		}
+
+		if sm.database != nil {
+			if strings.Contains(strings.ToUpper(nodeID), "30487D") || strings.Contains(strings.ToLower(nodeID), "breaker") {
+				hwType := "Tuya Smart Breaker (Single Phase + Earth Leakage)"
+				isOnlineVal := sm.breaker.Reading.Online
+				stStr := "Offline"
+				if isOnlineVal {
+					stStr = "Online"
+				}
+				nr := &db.NodeRecord{
+					NodeID:          nodeID,
+					Name:            existing.NodeName,
+					HardwareType:    hwType,
+					FirmwareVersion: "v3.5",
+					IPAddress:       existing.IP,
+					MacAddress:      existing.MAC,
+					IsOnline:        isOnlineVal,
+					Status:          stStr,
+					Category:        "Controller",
+					Location:        "Home",
+				}
+				_ = sm.database.UpsertNode(nr)
+				continue
+			}
+
+			isOnlineVal := false
+			if v, ok := raw["is_online"].(bool); ok {
+				isOnlineVal = v
+			} else if v, ok := raw["isOnline"].(bool); ok {
+				isOnlineVal = v
+			}
+			stStr := "Offline"
+			if isOnlineVal {
+				stStr = "Online"
+			}
+			if existing.IsOnline {
+				isOnlineVal = true
+				stStr = "Online"
+			}
+			nr := &db.NodeRecord{
+				NodeID:          nodeID,
+				Name:            existing.NodeName,
+				HardwareType:    "ESP8266",
+				FirmwareVersion: existing.FirmwareVersion,
+				IPAddress:       existing.IP,
+				MacAddress:      existing.MAC,
+				IsOnline:        isOnlineVal,
+				Status:          stStr,
+				Category:        "Controller",
+				Location:        "Home",
+			}
+			_ = sm.database.UpsertNode(nr)
 		}
 	}
 }

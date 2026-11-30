@@ -623,6 +623,7 @@ function updateRelayUiState(nodeId, channelId, state) {
   if (qbtn) {
     qbtn.className = `dash-relay-toggle-btn ${boolState ? 'btn-on' : 'btn-off'}`;
     qbtn.textContent = boolState ? 'ON' : 'OFF';
+    qbtn.setAttribute('onclick', `toggleRealQuickRelay('${nodeId}', ${channelId}, ${boolState})`);
   }
 
   // 3. Room subview elements
@@ -757,7 +758,7 @@ function handleLiveEvent(type, data) {
     if (sEvt && (sEvt.sensor_type === "IR_RECEIVER" || sEvt.ir_code)) {
       handleRealtimeIrEvent(data.nodeId || data.node_id, sEvt);
     }
-  } else if (type === "node_added" || type === "node_deleted") {
+  } else if (type === "node_added" || type === "node_deleted" || type === "node_restored") {
     if (currentView === "nodes") loadNodes();
     else if (currentView === "overview") loadOverview();
   } else if (type === "poll_settings_changed") {
@@ -1012,14 +1013,65 @@ function getApplianceIcon(iconKey) {
   return getIconForAppliance('', '', iconKey);
 }
 
+function getOnlineQuickRelaysCount(homeId) {
+  let list = (dashFleetRelays || []).slice();
+
+  // 1. Exclude sensors so relay control strictly displays switchable actuators & breakers
+  list = list.filter(r => {
+    if (typeof isSensorChannel === 'function' && isSensorChannel(r)) return false;
+    return true;
+  });
+
+  // 2. Strictly filter to ONLY relays belonging to ONLINE nodes or active breaker
+  list = list.filter(r => {
+    const parentNode = (dashFleetNodes || []).find(n => n.node_id === r.node_id);
+    if (!parentNode) {
+      const isBreaker = (r.function && r.function.toLowerCase().includes('breaker')) ||
+                        (r.name && r.name.toLowerCase().includes('circuit breaker')) ||
+                        (r.node_id && r.node_id.includes('30487D'));
+      return isBreaker;
+    }
+    return Boolean(parentNode.is_online ?? parentNode.isOnline ?? (parentNode.status && parentNode.status.toLowerCase() === 'online'));
+  });
+
+  // 3. Home scope filter
+  if (homeId && homeId !== 'all') {
+    const targetHomeId = Number(homeId);
+    const targetHome = (dashFleetHomes || []).find(h => h.id === targetHomeId);
+    const homeName = targetHome ? (targetHome.name || '').toLowerCase() : '';
+
+    list = list.filter(r => {
+      const parentNode = (dashFleetNodes || []).find(n => n.node_id === r.node_id);
+      if (parentNode && parentNode.home_id === targetHomeId) return true;
+      if (homeName && r.room && r.room.toLowerCase().includes(homeName)) return true;
+      if (targetHomeId === 1 && (!parentNode || !parentNode.home_id)) return true;
+      return false;
+    });
+  }
+
+  return list.length;
+}
+
 function onQuickRelayHomeChange(val) {
   quickRelaySelectedHome = val;
   quickRelayCurrentPage = 1;
   refreshQuickRelaysView();
-  const opt = document.querySelector('#quick-relay-home-select option[value="all"]');
-  if (opt) {
-    opt.textContent = `All Homes (${getFilteredQuickRelays().length})`;
+  updateQuickRelayHomeDropdownCounts();
+}
+
+function updateQuickRelayHomeDropdownCounts() {
+  const select = document.getElementById('quick-relay-home-select');
+  if (!select) return;
+  const allOpt = select.querySelector('option[value="all"]');
+  if (allOpt) {
+    allOpt.textContent = `All Homes (${getOnlineQuickRelaysCount('all')})`;
   }
+  (dashFleetHomes || []).forEach(h => {
+    const opt = select.querySelector(`option[value="${h.id}"]`);
+    if (opt) {
+      opt.textContent = `${h.name} (${getOnlineQuickRelaysCount(h.id)})`;
+    }
+  });
 }
 
 function onQuickRelayPageChange(newPage) {
@@ -1051,12 +1103,25 @@ function refreshQuickRelaysView() {
 function getFilteredQuickRelays() {
   let list = (dashFleetRelays || []).slice();
 
-  // Exclude sensors so relay control strictly displays actuators & breakers
+  // 1. Exclude sensors so relay control strictly displays switchable actuators & breakers
   list = list.filter(r => {
     if (typeof isSensorChannel === 'function' && isSensorChannel(r)) return false;
     return true;
   });
 
+  // 2. Strictly filter to ONLY relays belonging to ONLINE nodes or active breaker
+  list = list.filter(r => {
+    const parentNode = (dashFleetNodes || []).find(n => n.node_id === r.node_id);
+    if (!parentNode) {
+      const isBreaker = (r.function && r.function.toLowerCase().includes('breaker')) ||
+                        (r.name && r.name.toLowerCase().includes('circuit breaker')) ||
+                        (r.node_id && r.node_id.includes('30487D'));
+      return isBreaker;
+    }
+    return Boolean(parentNode.is_online ?? parentNode.isOnline ?? (parentNode.status && parentNode.status.toLowerCase() === 'online'));
+  });
+
+  // 3. Home scope filter
   if (quickRelaySelectedHome !== 'all') {
     const targetHomeId = Number(quickRelaySelectedHome);
     const targetHome = (dashFleetHomes || []).find(h => h.id === targetHomeId);
@@ -1103,7 +1168,8 @@ function renderQuickRelaysGridHtml() {
 
   if (meta.totalItems === 0) {
     return `<div style="grid-column: span 2; padding: 32px; text-align: center; color: #64748b; font-size: 12px;">
-      No relay channels registered for this home.
+      <span style="font-size: 20px; display: block; margin-bottom: 6px;">🔌</span>
+      No active relay channels available for currently online devices in this home.
     </div>`;
   }
 
@@ -1189,13 +1255,27 @@ function renderQuickRelaysPaginationHtml() {
 }
 
 async function toggleRealQuickRelay(nodeId, channelId, currentState) {
-  const nextState = !currentState;
+  // Determine effective current state dynamically from DOM / memory to protect against stale parameters
+  let effectiveCurrentState = currentState;
+  const qbtn = document.getElementById(`quick-relay-btn-${nodeId}-${channelId}`);
+  const rel = (dashFleetRelays || []).find(r => r.node_id === nodeId && r.channel_id == channelId);
+
+  if (qbtn) {
+    if (qbtn.classList.contains('btn-on') || qbtn.textContent.trim().toUpperCase() === 'ON') {
+      effectiveCurrentState = true;
+    } else if (qbtn.classList.contains('btn-off') || qbtn.textContent.trim().toUpperCase() === 'OFF') {
+      effectiveCurrentState = false;
+    }
+  } else if (rel && rel.current_state != null) {
+    effectiveCurrentState = Boolean(rel.current_state);
+  }
+
+  const nextState = !effectiveCurrentState;
 
   // 1. INSTANT OPTIMISTIC DOM UPDATE ACROSS ALL VIEWS (ZERO DELAY)
   updateRelayUiState(nodeId, channelId, nextState);
 
   // In-memory update
-  const rel = (dashFleetRelays || []).find(r => r.node_id === nodeId && r.channel_id == channelId);
   const name = rel ? rel.name : `Relay ${channelId}`;
 
   // Log entry in dashboard
@@ -1218,13 +1298,15 @@ async function toggleRealQuickRelay(nodeId, channelId, currentState) {
     });
     const result = await res.json();
     if (result.success) {
-      showToast(`Relay "${name}" switched ${nextState ? 'ON' : 'OFF'}`, "success");
+      const confirmedState = (result.state !== undefined) ? Boolean(result.state) : nextState;
+      updateRelayUiState(nodeId, channelId, confirmedState);
+      showToast(`Relay "${name}" switched ${confirmedState ? 'ON' : 'OFF'}`, "success");
     } else {
-      updateRelayUiState(nodeId, channelId, currentState);
+      updateRelayUiState(nodeId, channelId, effectiveCurrentState);
       showToast(`Error: ${result.error || 'Failed to switch relay'}`, "error");
     }
   } catch (err) {
-    updateRelayUiState(nodeId, channelId, currentState);
+    updateRelayUiState(nodeId, channelId, effectiveCurrentState);
     showToast(`Network error: ${err.message}`, "error");
   }
 }
@@ -1590,99 +1672,6 @@ async function loadOverview() {
           </button>
         </div>
 
-        <!-- 2. MIDDLE SPLIT: DEVICE STATUS & QUICK RELAY CONTROL -->
-        <div class="dash-middle-grid">
-          <!-- Left: Device Status (ESP Nodes) -->
-          <div class="dash-card">
-            <div class="dash-card-header">
-              <div class="dash-card-title">
-                <span>Device Status (ESP Nodes)</span>
-              </div>
-              <a class="dash-card-link" onclick="switchView('nodes')">
-                <span>View All</span>
-                <span>→</span>
-              </a>
-            </div>
-
-            <div class="dash-table-wrap">
-              <table class="dash-table">
-                <thead>
-                  <tr>
-                    <th style="width: 32px;">#</th>
-                    <th>Device Name</th>
-                    <th>Type</th>
-                    <th>Room / Home</th>
-                    <th>IP Address</th>
-                    <th>Signal</th>
-                    <th>Status</th>
-                    <th>Last Seen</th>
-                  </tr>
-                </thead>
-                <tbody id="dash-device-table-body">
-                  ${dashFleetNodes.map((n, idx) => {
-                    let typeName = n.hardware_type || 'ESP8266';
-                    if (n.node_id && n.node_id.includes('30487D')) typeName = 'Tuya Breaker';
-                    const ip = n.ip || n.ip_address || '192.168.1.25';
-                    return `
-                      <tr id="dash-node-row-${n.node_id}">
-                        <td style="color: #64748b; font-weight: 600;">${idx + 1}</td>
-                        <td style="font-weight: 600; color: #ffffff;">${escapeHtml(n.name || n.node_id)}</td>
-                        <td>
-                          <span class="type-pill ${typeName.toLowerCase().replace(/[^a-z0-9]/g, '')}">
-                            ${typeName}
-                          </span>
-                        </td>
-                        <td style="color: #94a3b8;">${escapeHtml(n.room || 'General')}</td>
-                        <td style="font-family: monospace;">
-                          <a href="http://${ip}" target="_blank" style="color: #38bdf8; text-decoration: none; display: inline-flex; align-items: center; gap: 3px;">
-                            <span>${escapeHtml(ip)}</span>
-                            <span style="font-size: 10px;">↗</span>
-                          </a>
-                        </td>
-                        <td>
-                          <div class="signal-cell">
-                            <span>📶</span>
-                            <span id="dash-node-rssi-${n.node_id}">${n.rssi || -55} dBm</span>
-                          </div>
-                        </td>
-                        <td>
-                          <span id="dash-node-status-${n.node_id}" class="${n.is_online ? 'status-pill-online' : 'status-pill-offline'}">
-                            ${n.is_online ? 'Online' : 'Offline'}
-                          </span>
-                        </td>
-                        <td id="dash-node-lastseen-${n.node_id}" style="color: #94a3b8;">${n.is_online ? 'Live' : 'Offline'}</td>
-                      </tr>
-                    `;
-                  }).join('')}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <!-- Right: Relay Control (Quick) WITH ALL HOME SELECTOR -->
-          <div class="dash-card">
-            <div class="dash-card-header" style="display: flex; justify-content: space-between; align-items: center;">
-              <div class="dash-card-title">
-                <span>Relay Control (Quick)</span>
-              </div>
-              <div style="display: flex; align-items: center; gap: 6px;">
-                <label style="font-size: 11px; color: #94a3b8; font-weight: 500;">Home:</label>
-                <select id="quick-relay-home-select" class="filter-select" onchange="onQuickRelayHomeChange(this.value)" style="padding: 4px 10px; font-size: 11.5px; background: #0f172a; color: #f1f5f9; border: 1px solid #334155; border-radius: 6px; cursor: pointer;">
-                  <option value="all" ${quickRelaySelectedHome === 'all' ? 'selected' : ''}>All Homes (${getFilteredQuickRelays().length})</option>
-                  ${dashFleetHomes.map(h => `<option value="${h.id}" ${quickRelaySelectedHome == h.id ? 'selected' : ''}>${escapeHtml(h.name)}</option>`).join('')}
-                </select>
-              </div>
-            </div>
-
-            <div id="dash-quick-relays-grid" class="dash-quick-relays-grid" style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 12px 0; min-height: 220px;">
-              ${renderQuickRelaysGridHtml()}
-            </div>
-            <div id="dash-quick-relays-pagination" class="dash-quick-relays-pagination">
-              ${renderQuickRelaysPaginationHtml()}
-            </div>
-          </div>
-        </div>
-
         <!-- 2.5 LIVE SMART CIRCUIT BREAKER SENSOR TELEMETRY PANEL -->
         <div class="dash-breaker-telemetry-panel">
           <div class="dash-card-header">
@@ -1804,6 +1793,99 @@ async function loadOverview() {
               <span>🔒</span>
               <span><strong>Live Feeder Line Protection Active:</strong> Remote actuation is locked. All circuit power switches are inhibited to protect connected equipment from unintended power cutoff.</span>
             </span>
+          </div>
+        </div>
+
+        <!-- 2. MIDDLE SPLIT: DEVICE STATUS & QUICK RELAY CONTROL -->
+        <div class="dash-middle-grid">
+          <!-- Left: Device Status (ESP Nodes) -->
+          <div class="dash-card">
+            <div class="dash-card-header">
+              <div class="dash-card-title">
+                <span>Device Status (ESP Nodes)</span>
+              </div>
+              <a class="dash-card-link" onclick="switchView('nodes')">
+                <span>View All</span>
+                <span>→</span>
+              </a>
+            </div>
+
+            <div class="dash-table-wrap">
+              <table class="dash-table">
+                <thead>
+                  <tr>
+                    <th style="width: 32px;">#</th>
+                    <th>Device Name</th>
+                    <th>Type</th>
+                    <th>Room / Home</th>
+                    <th>IP Address</th>
+                    <th>Signal</th>
+                    <th>Status</th>
+                    <th>Last Seen</th>
+                  </tr>
+                </thead>
+                <tbody id="dash-device-table-body">
+                  ${dashFleetNodes.map((n, idx) => {
+                    let typeName = n.hardware_type || 'ESP8266';
+                    if (n.node_id && n.node_id.includes('30487D')) typeName = 'Tuya Breaker';
+                    const ip = n.ip || n.ip_address || '192.168.1.25';
+                    return `
+                      <tr id="dash-node-row-${n.node_id}">
+                        <td style="color: #64748b; font-weight: 600;">${idx + 1}</td>
+                        <td style="font-weight: 600; color: #ffffff;">${escapeHtml(n.name || n.node_id)}</td>
+                        <td>
+                          <span class="type-pill ${typeName.toLowerCase().replace(/[^a-z0-9]/g, '')}">
+                            ${typeName}
+                          </span>
+                        </td>
+                        <td style="color: #94a3b8;">${escapeHtml(n.room || 'General')}</td>
+                        <td style="font-family: monospace;">
+                          <a href="http://${ip}" target="_blank" style="color: #38bdf8; text-decoration: none; display: inline-flex; align-items: center; gap: 3px;">
+                            <span>${escapeHtml(ip)}</span>
+                            <span style="font-size: 10px;">↗</span>
+                          </a>
+                        </td>
+                        <td>
+                          <div class="signal-cell">
+                            <span>📶</span>
+                            <span id="dash-node-rssi-${n.node_id}">${n.rssi || -55} dBm</span>
+                          </div>
+                        </td>
+                        <td>
+                          <span id="dash-node-status-${n.node_id}" class="${n.is_online ? 'status-pill-online' : 'status-pill-offline'}">
+                            ${n.is_online ? 'Online' : 'Offline'}
+                          </span>
+                        </td>
+                        <td id="dash-node-lastseen-${n.node_id}" style="color: #94a3b8;">${n.is_online ? 'Live' : 'Offline'}</td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Right: Relay Control (Quick) WITH ALL HOME SELECTOR -->
+          <div class="dash-card">
+            <div class="dash-card-header" style="display: flex; justify-content: space-between; align-items: center;">
+              <div class="dash-card-title">
+                <span>Relay Control (Quick)</span>
+              </div>
+              <div style="display: flex; align-items: center; gap: 6px;">
+                <label style="font-size: 11px; color: #94a3b8; font-weight: 500;">Home:</label>
+                <select id="quick-relay-home-select" class="filter-select" onchange="onQuickRelayHomeChange(this.value)" style="padding: 4px 10px; font-size: 11.5px; background: #0f172a; color: #f1f5f9; border: 1px solid #334155; border-radius: 6px; cursor: pointer;">
+                  <option value="all" ${quickRelaySelectedHome === 'all' ? 'selected' : ''}>All Homes (${getOnlineQuickRelaysCount('all')})</option>
+                  ${dashFleetHomes.map(h => `<option value="${h.id}" ${quickRelaySelectedHome == h.id ? 'selected' : ''}>${escapeHtml(h.name)} (${getOnlineQuickRelaysCount(h.id)})</option>`).join('')}
+                </select>
+              </div>
+            </div>
+
+            <div id="dash-quick-relays-grid" class="dash-quick-relays-grid" style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 12px 0; min-height: 220px;">
+              ${renderQuickRelaysGridHtml()}
+            </div>
+            <div id="dash-quick-relays-pagination" class="dash-quick-relays-pagination">
+              ${renderQuickRelaysPaginationHtml()}
+            </div>
           </div>
         </div>
 
@@ -2085,17 +2167,21 @@ async function loadNodes() {
     allFleetNodes = Array.isArray(data) ? data : (data.nodes || []);
     fleetData.nodes = allFleetNodes;
 
-    // Fetch homes and rooms for filters
-    const [homesRes, roomsRes] = await Promise.all([
+    // Fetch homes, rooms, and archived deleted nodes
+    const [homesRes, roomsRes, deletedRes] = await Promise.all([
       fetchWithAuth(`${API_BASE}/homes`).catch(() => ({ json: () => ({ homes: [] }) })),
-      fetchWithAuth(`${API_BASE}/rooms`).catch(() => ({ json: () => ({ rooms: [] }) }))
+      fetchWithAuth(`${API_BASE}/rooms`).catch(() => ({ json: () => ({ rooms: [] }) })),
+      fetchWithAuth(`${API_BASE}/nodes/deleted`).catch(() => ({ json: () => ({ deletedNodes: [] }) }))
     ]);
     const homesData = await homesRes.json();
     const roomsData = await roomsRes.json();
+    const deletedData = await deletedRes.json();
     const homesList = homesData.homes || [];
     const roomsList = roomsData.rooms || [];
+    const deletedNodesList = deletedData.deletedNodes || [];
     fleetData.homes = homesList;
     fleetData.rooms = roomsList;
+    fleetData.deletedNodes = deletedNodesList;
 
     const onlineCount = allFleetNodes.filter(n => n.is_online).length;
     const offlineCount = allFleetNodes.length - onlineCount;
@@ -2111,6 +2197,9 @@ async function loadNodes() {
           <div style="display: flex; gap: 8px; flex-wrap: wrap;">
             <button class="btn-action-neutral" onclick="handleBatchPingFleet()">📶 Ping Fleet</button>
             <button class="btn-action-neutral" onclick="handleBatchSyncFleetPins()">🔄 Sync Pins</button>
+            <button class="btn-action-neutral" onclick="showDeletedNodesModal()" title="View and restore removed devices">
+              🗑️ Deleted Devices ${deletedNodesList.length > 0 ? `<span style="background: #ef4444; color: #fff; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 10px; margin-left: 4px;">${deletedNodesList.length}</span>` : ''}
+            </button>
             <button class="btn-add-primary" onclick="showAddNodeModal()">
               <span>+ Add Device</span>
             </button>
@@ -2365,6 +2454,9 @@ function renderDevicesRows(nodes) {
               <button class="btn-action-icon" title="IR Remote & Code Learner" onclick="showNodeIrModal('${n.node_id}')">📡</button>
             ` : ''}
             <button class="btn-action-icon" title="Ping Device" onclick="pingNode('${n.node_id}')">⚡</button>
+            ${!isBreaker ? `
+              <button class="btn-action-icon" style="color: #ef4444;" title="Delete Device from Fleet" onclick="confirmDeleteNode('${n.node_id}', '${escapeHtml(n.name || n.node_id)}')">🗑️</button>
+            ` : ''}
           </div>
         </td>
       </tr>
@@ -2496,6 +2588,11 @@ function showAddNodeModal(prefillIp = '', prefillName = '', prefillUser = 'admin
       </div>
 
       <div id="add-node-status-box" style="display: none; font-size: 12.5px; padding: 10px; border-radius: 6px; margin-bottom: 14px;"></div>
+
+      <div style="margin-bottom: 14px; padding: 10px 12px; background: rgba(56, 189, 248, 0.08); border: 1px dashed rgba(56, 189, 248, 0.3); border-radius: 8px; font-size: 12px; color: #94a3b8; display: flex; justify-content: space-between; align-items: center;">
+        <span>💡 Need to restore a previously removed device?</span>
+        <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 10px; background: #1e293b; color: #38bdf8;" onclick="closeModal(); showDeletedNodesModal();">View Deleted Devices</button>
+      </div>
 
       <div style="display: flex; justify-content: flex-end; gap: 10px; padding-top: 14px; border-top: 1px solid #1e293b;">
         <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
@@ -2776,9 +2873,20 @@ async function showNodeSettingsModal(nodeId) {
         </div>
       </div>
 
-      <div style="display: flex; justify-content: flex-end; gap: 10px; padding-top: 14px; border-top: 1px solid #1e293b;">
-        <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
-        <button class="btn-save-settings" onclick="saveNodeSettings('${nodeId}')">Save Changes</button>
+      <div style="display: flex; justify-content: space-between; align-items: center; padding-top: 14px; border-top: 1px solid #1e293b;">
+        <div>
+          ${nodeId !== 'NODE-30487DE85D5C' ? `
+            <button class="btn btn-danger" style="background: rgba(239, 68, 68, 0.15); color: #ef4444; border: 1px solid rgba(239, 68, 68, 0.3); font-size: 12px; padding: 7px 12px; border-radius: 6px; cursor: pointer;" onclick="closeModal(); confirmDeleteNode('${nodeId}', '${escapeHtml(node.name || nodeId)}')">
+              🗑️ Delete Device
+            </button>
+          ` : `
+            <span style="font-size: 11px; color: #10b981;">🔒 Main Smart Breaker (Protected)</span>
+          `}
+        </div>
+        <div style="display: flex; gap: 10px;">
+          <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+          <button class="btn-save-settings" onclick="saveNodeSettings('${nodeId}')">Save Changes</button>
+        </div>
       </div>
     </div>
   `;
@@ -4933,7 +5041,23 @@ function renderRoomsAndHomesView(homes, rooms, nodes, relays = cachedRelaysList)
   };
 
   const getRelaysForRoom = (roomName) => {
-    return (relays || []).filter(r => (r.room || '').toLowerCase() === (roomName || '').toLowerCase());
+    const targetRoom = (roomName || '').trim().toLowerCase();
+    return (relays || []).filter(r => {
+      const relayRoom = (r.room || '').trim().toLowerCase();
+      if (relayRoom && relayRoom !== 'general') {
+        return relayRoom === targetRoom;
+      }
+      const parentNode = (nodes || []).find(n => n.node_id === r.node_id);
+      if (parentNode && (parentNode.room || '').trim().toLowerCase() === targetRoom) {
+        const func = (r.function || '').toLowerCase();
+        const name = (r.name || '').toLowerCase();
+        if (func.includes('voltage') || func.includes('breaker') || name.includes('voltage') || name.includes('breaker')) {
+          return false;
+        }
+        return true;
+      }
+      return false;
+    });
   };
 
   // Filter homes if user selected a single home
@@ -5235,11 +5359,28 @@ function switchRoomViewMode(mode) {
 function renderActiveRoomGui(room, home, relays, nodes) {
   const container = document.getElementById("content-area");
 
-  // Filter relays mapped to this room (either by relay.room or parent node.room)
+  // Filter relays strictly mapped to this room
   const roomRelays = (relays || []).filter(r => {
-    if ((r.room || '').toLowerCase() === (room.name || '').toLowerCase()) return true;
+    const relayRoom = (r.room || '').trim().toLowerCase();
+    const currentRoomName = (room.name || '').trim().toLowerCase();
+
+    // 1. If relay explicitly belongs to this room
+    if (relayRoom && relayRoom === currentRoomName) return true;
+
+    // 2. If relay explicitly belongs to another specific room or common area, DO NOT include here
+    if (relayRoom && relayRoom !== 'general' && relayRoom !== currentRoomName) {
+      return false;
+    }
+
+    // 3. Fallback to parent node room ONLY if relay has no specific room or is 'general'
     const parentNode = (nodes || []).find(n => n.node_id === r.node_id);
-    if (parentNode && (parentNode.room_id === room.id || (parentNode.room || '').toLowerCase() === (room.name || '').toLowerCase())) {
+    if (parentNode && (parentNode.room_id === room.id || (parentNode.room || '').trim().toLowerCase() === currentRoomName)) {
+      // Do not include pure home common/mains meters in individual room appliances
+      const func = (r.function || '').toLowerCase();
+      const name = (r.name || '').toLowerCase();
+      if (func.includes('voltage') || func.includes('breaker') || name.includes('voltage') || name.includes('breaker')) {
+        return false;
+      }
       return true;
     }
     return false;
@@ -7243,7 +7384,7 @@ async function saveAutomationRuleFromEditor() {
 async function syncPinsWithHardware(nodeId) {
   try {
     const url = nodeId ? `${API_BASE}/nodes/${nodeId}/sync-pins` : `${API_BASE}/relays/sync`;
-    const res = await fetch(url, { method: "POST" });
+    const res = await fetchWithAuth(url, { method: "POST" });
     const data = await res.json();
     if (data.success || data.status === "ok") {
       const msg = data.message || (data.count ? `Synchronized ${data.count} pins from hardware node` : 'Hardware pin synchronization complete');
@@ -7293,10 +7434,141 @@ async function restartNode(nodeId) {
 }
 
 async function deleteNode(nodeId) {
-  if (!confirm(`Permanently remove ${nodeId} from fleet?`)) return;
-  await fetch(`${API_BASE}/nodes/${nodeId}`, { method: "DELETE" });
-  loadNodes();
+  const node = (fleetData.nodes || []).find(n => n.node_id === nodeId);
+  await confirmDeleteNode(nodeId, node ? node.name : nodeId);
 }
+window.deleteNode = deleteNode;
+
+async function confirmDeleteNode(nodeId, nodeName) {
+  if (nodeId === 'NODE-30487DE85D5C') {
+    alert("The Main Smart Circuit Breaker is locked and protected from deletion.");
+    return;
+  }
+  const displayName = nodeName || nodeId;
+  const msg = `Are you sure you want to remove '${displayName}' from the active fleet?\n\n` +
+              `• The device will be unmapped from rooms and channels.\n` +
+              `• Its incoming telemetry will be suppressed so it will not auto-reconnect.\n` +
+              `• It will be safely archived in "Deleted Devices" and can be restored at any time.`;
+
+  if (!confirm(msg)) return;
+
+  try {
+    const res = await fetchWithAuth(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason: "User deleted from fleet dashboard" })
+    });
+    const result = await res.json();
+    if (result.success) {
+      alert(result.message || `Device '${displayName}' removed from active fleet.`);
+      loadNodes();
+      if (typeof loadRelays === 'function') loadRelays();
+    } else {
+      alert("Error removing device: " + (result.error || "Unknown error"));
+    }
+  } catch (err) {
+    alert("Request failed: " + err.message);
+  }
+}
+window.confirmDeleteNode = confirmDeleteNode;
+
+async function showDeletedNodesModal() {
+  let deletedList = [];
+  try {
+    const res = await fetchWithAuth(`${API_BASE}/nodes/deleted`);
+    const data = await res.json();
+    deletedList = data.deletedNodes || [];
+  } catch (err) {
+    console.error("Failed to load deleted nodes:", err);
+  }
+
+  const nowEpoch = Date.now() / 1000;
+
+  const html = `
+    <div class="modal-content" style="max-width: 680px; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; padding: 24px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+      <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #1e293b; padding-bottom: 12px; margin-bottom: 16px;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <h3 style="margin: 0; color: #fff; font-size: 17px;">🗑️ Deleted & Inactive Devices</h3>
+          <span style="background: rgba(239, 68, 68, 0.2); color: #ef4444; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 10px;">${deletedList.length} Archived</span>
+        </div>
+        <button class="btn btn-secondary" style="padding: 4px 8px;" onclick="closeModal()">&times;</button>
+      </div>
+
+      <p style="font-size: 12.5px; color: #94a3b8; margin: 0 0 16px 0; line-height: 1.5;">
+        These devices were previously removed from the fleet. Their telemetry is ignored so they do not auto-reconnect. 
+        You can re-add or restore any device below at any time to bring it back into the active fleet.
+      </p>
+
+      ${deletedList.length === 0 ? `
+        <div style="text-align: center; padding: 40px 20px; color: #64748b; background: rgba(30, 41, 59, 0.4); border-radius: 10px; border: 1px dashed #334155;">
+          <div style="font-size: 32px; margin-bottom: 10px;">✨</div>
+          <div style="font-weight: 600; color: #94a3b8; margin-bottom: 4px;">No Deleted Devices</div>
+          <div style="font-size: 12px;">All discovered fleet nodes are currently active.</div>
+        </div>
+      ` : `
+        <div style="max-height: 380px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px;">
+          ${deletedList.map(item => {
+            const isAliveOnLan = item.last_seen_epoch && (nowEpoch - item.last_seen_epoch < 90);
+            const deletedDateStr = item.deleted_at ? new Date(item.deleted_at * 1000).toLocaleString() : 'Recently';
+            return `
+              <div style="background: rgba(30, 41, 59, 0.6); border: 1px solid #1e293b; border-radius: 10px; padding: 14px; display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+                <div style="flex: 1;">
+                  <div style="display: flex; align-items: center; gap: 8px;">
+                    <span style="font-weight: 600; color: #ffffff; font-size: 14px;">${escapeHtml(item.name || item.node_id)}</span>
+                    <span style="font-size: 10px; font-weight: 600; background: #334155; color: #cbd5e1; padding: 2px 6px; border-radius: 4px;">${escapeHtml(item.hardware_type || 'ESP8266')}</span>
+                  </div>
+                  <div style="font-size: 11.5px; color: #64748b; font-family: monospace; margin-top: 3px;">
+                    ${escapeHtml(item.node_id)} ${item.ip_address ? `• IP: ${escapeHtml(item.ip_address)}` : ''}
+                  </div>
+                  <div style="display: flex; align-items: center; gap: 12px; margin-top: 6px; font-size: 11.5px;">
+                    <span style="color: #94a3b8;">Removed: ${deletedDateStr}</span>
+                    ${isAliveOnLan ? `
+                      <span style="color: #10b981; font-weight: 600;">● Active on LAN (Heard recently)</span>
+                    ` : `
+                      <span style="color: #64748b;">○ Offline</span>
+                    `}
+                  </div>
+                </div>
+                <div>
+                  <button class="btn btn-primary" style="background: #10b981; color: #ffffff; border: none; font-size: 12px; font-weight: 600; padding: 7px 14px; border-radius: 6px; cursor: pointer; display: flex; align-items: center; gap: 6px;" onclick="restoreDeletedNode('${item.node_id}', '${escapeHtml(item.name || item.node_id)}')">
+                    <span>➕ Re-Add Device</span>
+                  </button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `}
+
+      <div style="display: flex; justify-content: flex-end; padding-top: 16px; margin-top: 16px; border-top: 1px solid #1e293b;">
+        <button class="btn btn-secondary" onclick="closeModal()">Close</button>
+      </div>
+    </div>
+  `;
+  openModal(html);
+}
+window.showDeletedNodesModal = showDeletedNodesModal;
+
+async function restoreDeletedNode(nodeId, nodeName) {
+  const displayName = nodeName || nodeId;
+  try {
+    const res = await fetchWithAuth(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}/restore`, {
+      method: "POST"
+    });
+    const result = await res.json();
+    if (result.success) {
+      alert(result.message || `Device '${displayName}' restored to active fleet!`);
+      closeModal();
+      loadNodes();
+      if (typeof loadRelays === 'function') loadRelays();
+    } else {
+      alert("Error restoring device: " + (result.error || "Unknown error"));
+    }
+  } catch (err) {
+    alert("Request failed: " + err.message);
+  }
+}
+window.restoreDeletedNode = restoreDeletedNode;
 
 // --- 4. SENSORS & TELEMETRY MODULE ---
 let selectedSensorNodeId = '';

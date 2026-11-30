@@ -877,6 +877,11 @@ function createV1Router(nodeManager, db) {
       channels
     };
 
+    // If node was previously deleted/archived, un-ignore and restore it
+    if (db.isNodeDeleted(nodeId)) {
+      db.restoreNode(nodeId);
+    }
+
     await nodeManager.processTelemetry(nodePayload, ip, 'MANUAL_ADD');
 
     // Save per-node credentials and home/room assignment if provided
@@ -911,6 +916,35 @@ function createV1Router(nodeManager, db) {
   router.post('/nodes', requirePermission(db, 'devices:manage'), addNodeHandler);
   router.post('/nodes/add', requirePermission(db, 'devices:manage'), addNodeHandler);
 
+  // Get list of deleted & archived nodes available for re-addition
+  router.get('/nodes/deleted', authenticateUser(db), (req, res) => {
+    try {
+      const deletedNodes = db.getDeletedNodes();
+      res.json({ success: true, count: deletedNodes.length, deletedNodes });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // Restore / re-add a previously deleted node
+  router.post('/nodes/:nodeId/restore', requirePermission(db, 'devices:manage'), async (req, res) => {
+    const nodeId = req.params.nodeId;
+    try {
+      const record = await nodeManager.restoreNode(nodeId);
+      if (!record) {
+        return res.status(404).json({ success: false, error: `Node '${nodeId}' not found in deleted pool` });
+      }
+      res.json({
+        success: true,
+        message: `Device '${record.name || nodeId}' successfully restored to active fleet!`,
+        nodeId,
+        node: record
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
   router.get('/nodes/:nodeId', authenticateUser(db), (req, res) => {
     const node = db.getNode(req.params.nodeId);
     if (!node) {
@@ -925,21 +959,35 @@ function createV1Router(nodeManager, db) {
     res.json({ node: { ...node, pcf8574 }, capabilities, history });
   });
 
-  router.delete('/nodes/:nodeId', requirePermission(db, 'devices:delete'), (req, res) => {
-    const node = db.getNode(req.params.nodeId);
+  router.delete('/nodes/:nodeId', requirePermission(db, 'devices:delete'), async (req, res) => {
+    const nodeId = req.params.nodeId;
+    if (nodeId === 'NODE-30487DE85D5C') {
+      return res.status(400).json({ success: false, error: 'Main Smart Circuit Breaker is locked and protected from deletion.' });
+    }
+
+    const node = db.getNode(nodeId);
     if (!node) {
       return res.status(404).json({ success: false, error: 'Node not found' });
     }
     if (!verifyDeviceScope(req.user, node, db)) {
       return res.status(403).json({ success: false, error: 'Forbidden: Device outside assigned scope' });
     }
-    nodeManager.unpairNode(req.params.nodeId).catch(() => {});
-    const ok = db.deleteNode(req.params.nodeId);
-    if (ok) {
-      nodeManager.broadcast('node_deleted', { nodeId: req.params.nodeId });
-      res.json({ success: true, nodeId: req.params.nodeId });
-    } else {
-      res.status(404).json({ success: false, error: 'Node not found' });
+
+    try {
+      const deletedBy = req.user?.username || 'admin';
+      const reason = req.body?.reason || 'User initiated deletion';
+      const ok = await nodeManager.deleteNode(nodeId, { deletedBy, reason });
+      if (ok) {
+        res.json({
+          success: true,
+          message: `Device '${node.name || nodeId}' removed from active fleet. It will not auto-reconnect unless restored.`,
+          nodeId
+        });
+      } else {
+        res.status(500).json({ success: false, error: 'Failed to delete node' });
+      }
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
     }
   });
 

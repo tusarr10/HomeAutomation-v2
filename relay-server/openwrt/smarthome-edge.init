@@ -19,6 +19,7 @@ start_service() {
 
     procd_open_instance "smarthome-edge"
     procd_set_param command "$PROG" -config "$CONF"
+    procd_set_param env TZ="IST-5:30"
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1
     procd_set_param stderr 1

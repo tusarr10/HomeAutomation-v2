@@ -14,6 +14,7 @@
 | **Edge Relay Server** (`relay-server/`) | Go Native Edge Binary, Port 9200 UI, Mobile API Suite, Port 2000 TCP | 8 | **8** | **0** | 🟢 **100% Live-Verified** |
 | **Node Firmware** (`node-firmware/`) | ESP8266 / NodeMCU C++ Firmware Codebase (`esp8266_4m`) | 8 | **8** | **0** | 🟢 **100% Live-Verified** |
 | **GUI & PWA Platform** | 2D Blueprint, 3D Isometric, Appliance Customization, PWA & Mobile Drawer | 6 | **6** | **0** | 🟢 **100% Live-Verified** |
+| **Native Android App** (`android-app/`) | 100% Kotlin, Jetpack Compose, Material 3, Dynamic LAN/WAN IP, SSE Streaming | 6 | **6** | **0** | 🟢 **Ready for Android Studio** |
 
 ---
 
@@ -97,6 +98,27 @@ All firmware tasks (P0, P1, P2) are **fully implemented, compiled, and live-veri
   - Thread-safe sliding window rate limiter enforcing 10 attempts/min on `/api/v1/auth/login` and `/api/v1/mobile/login` with HTTP 429 flood protection.
 - [x] **RS-F6: Autonomous Edge Energy Analytics & Flash-Safe RAM Logging** *(Completed 2026-11-26)*
   - Background power integration engine, embedded SQLite `energy_history` and `energy_settings` tables, continuous 24h/7d/30d timeline endpoints, and full interactive UI parity in Smart Breaker. Verified live with browser subagent.
+- [x] **RS-F7: Real-Time OpenWrt Host Telemetry & Hardware Parity** *(Completed 2026-11-29)*
+  - Real hardware metric probe (`internal/sysmetrics`) reading directly from `/proc/loadavg`, `/proc/meminfo`, `/proc/uptime`, and `/mnt/web_apps` storage.
+  - Eliminated legacy fallback referencing Central Server (`192.168.1.10`, 20 Cores, 31.8 GB RAM); Relay Server now natively displays router specs: `192.168.1.2`, MediaTek MT7986A (4 Cores), 0.47 GB RAM, and 11.4 GB external USB storage.
+  - Aligned timezone handling and local formatting for `Asia/Kolkata` (IST +5:30).
+  - Quick Relays on Dashboard filtered strictly to online nodes with instant DOM toggle.
+- [x] **RS-F8: Energy Analytics Timezone Alignment & 24h Hourly Profile Synchronization** *(Completed 2026-11-29)*
+  - Embedded IANA timezone database (`time/tzdata`) into Go binary so `Asia/Kolkata` / IST (+5:30) functions natively on OpenWrt without host zoneinfo.
+  - Set `time.Local` and `TZ` environment in Go daemon and OpenWrt `procd` init script (`TZ="IST-5:30"`).
+  - Switched `RecordEnergySnapshot`, `GetEnergyHistory`, and `GetEnergySummary` to compute cutoff strings and timestamps in local time (`time.Local`), eliminating UTC drift in SQLite queries.
+  - Executed idempotent database migration shifting 12,000+ historical energy records from UTC to true Indian Standard Time (`+5:30`).
+  - Verified 24-hour hourly profile X-axis and breakdown table align accurately with current local evening hours (21:00+ IST).
+- [x] **RS-F9: Device/Node Deletion & Dynamic Re-Addition Pipeline** *(Completed 2026-11-29)*
+  - Added full node cascade deletion endpoint (`DELETE /api/v1/nodes/:id` and `/api/nodes/:id`) purging node from memory state, DB (`nodes`, `relays`, `sensors`, `commands`, `telemetry_logs`, `system_events`, `relay_events`, `tuya_devices`), and persistent configuration cache.
+  - Integrated red `🗑️` Delete Action buttons directly on Devices table rows, Edit Device Settings modal, and Device Diagnostics modal with confirmation safeguards.
+  - Enhanced `POST /api/v1/nodes/add` to probe hardware live (`/api/status`), extract channels, and seamlessly register deleted or newly onboarded nodes into the fleet.
+- [x] **RS-F10: Architecture Parity: Room Modification & Quarantined Device Lifecycle (Delete & Restore)** *(Completed 2026-11-29)*
+  - **Quarantined Node Protection**: Replicated Central Server's `deleted_nodes` table in Relay Server SQLite schema (`db.go`). Heartbeats and incoming UDP/TCP telemetry from deleted devices update `last_seen` in `deleted_nodes` without resurrecting them into active fleet.
+  - **Restore API & UI**: Added `GET /api/v1/nodes/deleted` and `POST /api/v1/nodes/:id/restore`. Added `🗑️ Deleted Devices` action button with live counter badge, `showDeletedNodesModal()`, and restore banner in `+ Add Device` modal.
+  - **Room Operations Parity**: Implemented `PUT /api/v1/rooms/:id`, `DELETE /api/v1/rooms/:id` (with assigned nodes validation protection), `POST /api/v1/rooms/:id/assign-devices` (both whole controller and individual channel mapping), and `POST /api/v1/rooms/:id/layout`.
+  - **Dark Theme Modal Fix**: Aligned all room, home, and appliance configuration modals (`.modal-box`) with dark theme styling (`#0f172a`, borders, inputs, buttons), live verified on OpenWrt router (`192.168.1.2:9200`).
+  - **Complete Feature Audit**: Compiled exhaustive 76-feature comparison and roadmap in [RELAY_VS_CENTRAL_FEATURE_AUDIT.md](file:///d:/ai/HomeAutomation%20v2/RELAY_VS_CENTRAL_FEATURE_AUDIT.md).
 
 ### Node Firmware Roadmap (`node-firmware/TODO.md`)
 - [ ] **NF-F1: mDNS Automatic Service Discovery (`_smarthome-receiver._tcp`)**
