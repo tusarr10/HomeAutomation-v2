@@ -1,0 +1,6 @@
+# SmartHome Node Flasher Dependencies
+pyserial>=3.5
+esptool>=4.0
+fastapi>=0.100.0
+uvicorn>=0.20.0
+websockets>=11.0
