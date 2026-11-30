@@ -371,6 +371,7 @@ func (db *DB) initSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_energy_history_time ON energy_history(timestamp);
 	CREATE INDEX IF NOT EXISTS idx_energy_history_node ON energy_history(node_id);
+	CREATE INDEX IF NOT EXISTS idx_energy_history_node_time ON energy_history(node_id, timestamp);
 
 	CREATE TABLE IF NOT EXISTS energy_settings (
 		key TEXT PRIMARY KEY,

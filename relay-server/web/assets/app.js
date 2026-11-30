@@ -504,19 +504,26 @@ document.addEventListener("DOMContentLoaded", async () => {
   setInterval(() => {
     if (currentUser) checkUnreadNotifications();
   }, 25000);
-  // Continuous 3s fallback poller for live breaker & overview telemetry
+  // Adaptive poller for live breaker & overview telemetry
+  let pollerTicks = 0;
   setInterval(() => {
-    if (currentUser) {
-      if (currentView === "overview") {
-        updateOverviewTelemetrySilently();
-      } else if (currentView === "breaker") {
-        fetchWithAuth(`${API_BASE}/breaker/status`)
-          .then(r => r.json())
-          .then(d => { if (d && d.success) updateBreakerDom(d); })
-          .catch(() => {});
-      }
+    if (!currentUser) return;
+    pollerTicks++;
+    const isWsOpen = ws && ws.readyState === WebSocket.OPEN;
+    // When WebSocket is active, poll every 10s (every 5 ticks of 2s timer).
+    // When WS is disconnected, poll every 2s (every tick) as fallback.
+    if (isWsOpen && (pollerTicks % 5 !== 0)) {
+      return;
     }
-  }, 3000);
+    if (currentView === "overview") {
+      updateOverviewTelemetrySilently();
+    } else if (currentView === "breaker") {
+      fetchWithAuth(`${API_BASE}/breaker/status`)
+        .then(r => r.json())
+        .then(d => { if (d && d.success) updateBreakerDom(d); })
+        .catch(() => {});
+    }
+  }, 2000);
 });
 
 // --- NAVIGATION ---
@@ -545,7 +552,9 @@ function loadCurrentView() {
     return;
   }
   const container = document.getElementById("content-area");
-  container.innerHTML = `<div style="text-align:center; padding: 40px; color: var(--text-secondary);">Loading ${currentView}...</div>`;
+  if (!container.firstElementChild) {
+    container.innerHTML = `<div style="text-align:center; padding: 40px; color: var(--text-secondary);"><span class="pulse-dot"></span> Loading ${currentView}...</div>`;
+  }
 
   switch (currentView) {
     case "overview": loadOverview(); break;
@@ -1336,6 +1345,13 @@ async function toggleRealQuickRelay(nodeId, channelId, currentState) {
   }
 }
 
+function setTextIfDiff(el, val) {
+  if (el && val != null) {
+    const s = String(val);
+    if (el.textContent !== s) el.textContent = s;
+  }
+}
+
 async function updateOverviewTelemetrySilently() {
   try {
     const [overviewRes, breakerRes] = await Promise.all([
@@ -1344,50 +1360,45 @@ async function updateOverviewTelemetrySilently() {
     ]);
     const sys = overviewRes.system || {};
 
-    // Silently update topbar values
-    const netEl = document.getElementById('topbar-net-ip');
-    if (netEl && sys.host_ip) netEl.textContent = sys.host_ip;
-    const upEl = document.getElementById('topbar-uptime');
-    if (upEl && sys.uptime_str) upEl.textContent = sys.uptime_str;
-    const sideUpEl = document.getElementById('sidebar-uptime');
-    if (sideUpEl && sys.uptime_str) sideUpEl.textContent = `Uptime: ${sys.uptime_str}`;
-    const cpuEl = document.getElementById('topbar-cpu');
-    if (cpuEl && sys.cpu_percent != null) cpuEl.textContent = `${sys.cpu_percent}%`;
-    const ramEl = document.getElementById('topbar-ram');
-    if (ramEl && sys.ram_percent != null) ramEl.textContent = `${sys.ram_percent}%`;
-    const stEl = document.getElementById('topbar-storage');
-    if (stEl) stEl.textContent = `${sys.storage_percent || 28}% (${sys.storage_used_gb || 36} / ${sys.storage_total_gb || 128} GB)`;
+    // Silently update topbar values (memoized, zero-reflow)
+    if (sys.host_ip) setTextIfDiff(document.getElementById('topbar-net-ip'), sys.host_ip);
+    if (sys.uptime_str) {
+      setTextIfDiff(document.getElementById('topbar-uptime'), sys.uptime_str);
+      setTextIfDiff(document.getElementById('sidebar-uptime'), `Uptime: ${sys.uptime_str}`);
+    }
+    if (sys.cpu_percent != null) setTextIfDiff(document.getElementById('topbar-cpu'), `${sys.cpu_percent}%`);
+    if (sys.ram_percent != null) setTextIfDiff(document.getElementById('topbar-ram'), `${sys.ram_percent}%`);
+    if (sys.storage_percent != null) {
+      setTextIfDiff(document.getElementById('topbar-storage'), `${sys.storage_percent}% (${sys.storage_used_gb || 0} / ${sys.storage_total_gb || 0} GB)`);
+    }
 
-    // Silently update gauges
+    // Silently update gauges only when changed
     const radius = 25;
     const circumference = 2 * Math.PI * radius;
-    const cpuPct = sys.cpu_percent || 14;
-    const ramPct = sys.ram_percent || 38;
-    const stPct = sys.storage_percent || 28;
+    const cpuPct = sys.cpu_percent ?? 14;
+    const ramPct = sys.ram_percent ?? 38;
+    const stPct = sys.storage_percent ?? 28;
 
     const cpuBar = document.getElementById('gauge-bar-cpu');
-    if (cpuBar) cpuBar.style.strokeDashoffset = circumference - (cpuPct / 100) * circumference;
-    const cpuTxt = document.getElementById('gauge-pct-cpu');
-    if (cpuTxt) cpuTxt.textContent = `${cpuPct}%`;
+    if (cpuBar) {
+      const targetOffset = `${circumference - (cpuPct / 100) * circumference}px`;
+      if (cpuBar.style.strokeDashoffset !== targetOffset) cpuBar.style.strokeDashoffset = targetOffset;
+    }
+    setTextIfDiff(document.getElementById('gauge-pct-cpu'), `${cpuPct}%`);
 
     const ramBar = document.getElementById('gauge-bar-ram');
-    if (ramBar) ramBar.style.strokeDashoffset = circumference - (ramPct / 100) * circumference;
-    const ramTxt = document.getElementById('gauge-pct-ram');
-    if (ramTxt) ramTxt.textContent = `${ramPct}%`;
+    if (ramBar) {
+      const targetOffset = `${circumference - (ramPct / 100) * circumference}px`;
+      if (ramBar.style.strokeDashoffset !== targetOffset) ramBar.style.strokeDashoffset = targetOffset;
+    }
+    setTextIfDiff(document.getElementById('gauge-pct-ram'), `${ramPct}%`);
 
     const stBar = document.getElementById('gauge-bar-storage');
-    if (stBar) stBar.style.strokeDashoffset = circumference - (stPct / 100) * circumference;
-    const stTxt = document.getElementById('gauge-pct-storage');
-    if (stTxt) stTxt.textContent = `${stPct}%`;
-
-    const rFooter = document.getElementById('dash-resources-footer');
-    if (rFooter) {
-      rFooter.innerHTML = `
-        <span>CPU: ${sys.cpu_used_cores || '1.4'} / ${sys.cpu_cores || '4'} Cores</span>
-        <span>RAM: ${sys.ram_used_gb || '1.5'} / ${sys.ram_total_gb || '4'} GB</span>
-        <span>Disk: ${sys.storage_used_gb || '36'} / ${sys.storage_total_gb || '128'} GB</span>
-      `;
+    if (stBar) {
+      const targetOffset = `${circumference - (stPct / 100) * circumference}px`;
+      if (stBar.style.strokeDashoffset !== targetOffset) stBar.style.strokeDashoffset = targetOffset;
     }
+    setTextIfDiff(document.getElementById('gauge-pct-storage'), `${stPct}%`);
 
     if (breakerRes) updateBreakerTilesSilently(breakerRes);
   } catch (e) {}
@@ -1398,20 +1409,13 @@ function updateBreakerTilesSilently(breakerRes) {
   const reading = breakerRes.reading || breakerRes;
   const dec = breakerRes.decoded || reading.decoded || (reading.voltage_v != null ? reading : {});
 
-  const vEl = document.getElementById('breaker-val-voltage');
-  if (vEl && dec.voltage_v != null) vEl.textContent = dec.voltage_v;
-  const cEl = document.getElementById('breaker-val-current');
-  if (cEl && dec.current_a != null) cEl.textContent = Number(dec.current_a).toFixed(2);
-  const pEl = document.getElementById('breaker-val-power');
-  if (pEl && dec.power_w != null) pEl.textContent = `${dec.power_w}`;
-  const eEl = document.getElementById('breaker-val-energy');
-  if (eEl && dec.total_energy_kwh != null) eEl.textContent = dec.total_energy_kwh;
-  const tEl = document.getElementById('breaker-val-temp');
-  if (tEl && dec.temperature_c != null) tEl.textContent = dec.temperature_c;
-  const fEl = document.getElementById('breaker-val-freq');
-  if (fEl && dec.frequency_hz != null) fEl.textContent = dec.frequency_hz;
-  const lEl = document.getElementById('breaker-val-leak');
-  if (lEl && dec.leakage_current_ma != null) lEl.textContent = dec.leakage_current_ma;
+  if (dec.voltage_v != null) setTextIfDiff(document.getElementById('breaker-val-voltage'), dec.voltage_v);
+  if (dec.current_a != null) setTextIfDiff(document.getElementById('breaker-val-current'), Number(dec.current_a).toFixed(2));
+  if (dec.power_w != null) setTextIfDiff(document.getElementById('breaker-val-power'), dec.power_w);
+  if (dec.total_energy_kwh != null) setTextIfDiff(document.getElementById('breaker-val-energy'), dec.total_energy_kwh);
+  if (dec.temperature_c != null) setTextIfDiff(document.getElementById('breaker-val-temp'), dec.temperature_c);
+  if (dec.frequency_hz != null) setTextIfDiff(document.getElementById('breaker-val-freq'), dec.frequency_hz);
+  if (dec.leakage_current_ma != null) setTextIfDiff(document.getElementById('breaker-val-leak'), dec.leakage_current_ma);
 }
 
 function updateOverviewInPlace(overviewRes, breakerRes, totalNodes, onlineNodes, totalRelays, activeRelays, totalHomes, totalRooms, automationsTotal, automationsEnabled) {
@@ -2148,18 +2152,23 @@ let nodeSortBy = 'name';
 
 async function loadNodes() {
   const container = document.getElementById("content-area");
-  try {
-    const res = await fetchWithAuth(`${API_BASE}/nodes`);
-    const data = await res.json();
-    allFleetNodes = Array.isArray(data) ? data : (data.nodes || []);
-    fleetData.nodes = allFleetNodes;
 
-    // Fetch homes, rooms, and deleted nodes for filters & management
-    const [homesRes, roomsRes, deletedRes] = await Promise.all([
+  // Instant render from cache if available (0ms zero-lag tab switch)
+  if (allFleetNodes && allFleetNodes.length > 0) {
+    renderDevicesView(container, allFleetNodes, fleetData.homes || [], fleetData.rooms || [], fleetData.deletedNodes || []);
+  }
+
+  try {
+    const [nodesRes, homesRes, roomsRes, deletedRes] = await Promise.all([
+      fetchWithAuth(`${API_BASE}/nodes`),
       fetchWithAuth(`${API_BASE}/homes`).catch(() => ({ json: () => ({ homes: [] }) })),
       fetchWithAuth(`${API_BASE}/rooms`).catch(() => ({ json: () => ({ rooms: [] }) })),
       fetchWithAuth(`${API_BASE}/nodes/deleted`).catch(() => ({ json: () => ({ deletedNodes: [] }) }))
     ]);
+    const data = await nodesRes.json();
+    allFleetNodes = Array.isArray(data) ? data : (data.nodes || []);
+    fleetData.nodes = allFleetNodes;
+
     const homesData = await homesRes.json();
     const roomsData = await roomsRes.json();
     const deletedData = await deletedRes.json().catch(() => ({ deletedNodes: [] }));
@@ -2170,106 +2179,112 @@ async function loadNodes() {
     fleetData.rooms = roomsList;
     fleetData.deletedNodes = deletedNodesList;
 
-    const onlineCount = allFleetNodes.filter(n => n.is_online).length;
-    const offlineCount = allFleetNodes.length - onlineCount;
+    renderDevicesView(container, allFleetNodes, homesList, roomsList, deletedNodesList);
+  } catch (err) {
+    if (!allFleetNodes || allFleetNodes.length === 0) {
+      container.innerHTML = `<div style="color: var(--accent-red); padding: 20px;">Error loading devices: ${err.message}</div>`;
+    }
+  }
+}
 
-    container.innerHTML = `
-      <div class="devices-view-wrap">
-        <!-- Topbar actions -->
-        <div class="devices-topbar-actions">
-          <div>
-            <h2 style="font-size: 19px; font-weight: 700; color: #ffffff; margin: 0;">Devices</h2>
-            <p style="font-size: 12px; color: #94a3b8; margin: 3px 0 0 0;">Manage all ESP devices (ESP01 / ESP8266 / ESP32 / Tuya)</p>
-          </div>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-            <button class="btn-action-neutral" onclick="handleBatchPingFleet()">📶 Ping Fleet</button>
-            <button class="btn-action-neutral" onclick="handleBatchSyncFleetPins()">🔄 Sync Pins</button>
-            <button class="btn-action-neutral" onclick="showDeletedNodesModal()" title="View and restore removed devices">
-              🗑️ Deleted Devices ${deletedNodesList.length > 0 ? `<span style="background: #ef4444; color: #fff; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 10px; margin-left: 4px;">${deletedNodesList.length}</span>` : ''}
-            </button>
-            <button class="btn-add-primary" onclick="showAddNodeModal()">
-              <span>+ Add Device</span>
-            </button>
-          </div>
+function renderDevicesView(container, nodesList, homesList, roomsList, deletedNodesList) {
+  const onlineCount = nodesList.filter(n => n.is_online).length;
+  const offlineCount = nodesList.length - onlineCount;
+
+  container.innerHTML = `
+    <div class="devices-view-wrap">
+      <!-- Topbar actions -->
+      <div class="devices-topbar-actions">
+        <div>
+          <h2 style="font-size: 19px; font-weight: 700; color: #ffffff; margin: 0;">Devices</h2>
+          <p style="font-size: 12px; color: #94a3b8; margin: 3px 0 0 0;">Manage all ESP devices (ESP01 / ESP8266 / ESP32 / Tuya)</p>
         </div>
-
-        <!-- Enhanced Multi-Filter Bar -->
-        <div class="nodes-multifilter-container">
-          <div class="nodes-filter-row">
-            <div class="devices-search-box" style="flex: 1; min-width: 240px;">
-              <span style="font-size: 13px; color: #64748b;">🔍</span>
-              <input type="text" id="device-search-input" class="devices-search-input" 
-                placeholder="Search device (name, IP, MAC, room, hardware)..." 
-                value="${escapeHtml(nodeFilterKeyword)}"
-                oninput="handleEnhancedNodeSearch(this.value)">
-            </div>
-
-            <select class="filter-select-enhanced" onchange="handleNodeStatusFilter(this.value)">
-              <option value="all" ${nodeFilterStatus === 'all' ? 'selected' : ''}>Status: All (${allFleetNodes.length})</option>
-              <option value="online" ${nodeFilterStatus === 'online' ? 'selected' : ''}>● Online (${onlineCount})</option>
-              <option value="offline" ${nodeFilterStatus === 'offline' ? 'selected' : ''}>○ Offline (${offlineCount})</option>
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeHwFilter(this.value)">
-              <option value="all" ${nodeFilterHw === 'all' ? 'selected' : ''}>Hardware: All</option>
-              <option value="esp8266" ${nodeFilterHw === 'esp8266' ? 'selected' : ''}>ESP8266</option>
-              <option value="esp-01" ${nodeFilterHw === 'esp-01' ? 'selected' : ''}>ESP-01</option>
-              <option value="esp32" ${nodeFilterHw === 'esp32' ? 'selected' : ''}>ESP32</option>
-              <option value="tuya" ${nodeFilterHw === 'tuya' ? 'selected' : ''}>Smart Breaker</option>
-              <option value="sensor" ${nodeFilterHw === 'sensor' ? 'selected' : ''}>Sensors</option>
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeHomeFilter(this.value)">
-              <option value="all" ${nodeFilterHome === 'all' ? 'selected' : ''}>Home: All Homes</option>
-              ${homesList.map(h => `<option value="${h.id}" ${nodeFilterHome == h.id ? 'selected' : ''}>${escapeHtml(h.name)}</option>`).join('')}
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeRoomFilter(this.value)">
-              <option value="all" ${nodeFilterRoom === 'all' ? 'selected' : ''}>Room: All Rooms</option>
-              ${roomsList.map(r => `<option value="${escapeHtml(r.name)}" ${nodeFilterRoom === r.name ? 'selected' : ''}>${escapeHtml(r.name)}</option>`).join('')}
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeSignalFilter(this.value)">
-              <option value="all" ${nodeFilterSignal === 'all' ? 'selected' : ''}>Signal: All</option>
-              <option value="strong" ${nodeFilterSignal === 'strong' ? 'selected' : ''}>📶 Strong (&ge; -60 dBm)</option>
-              <option value="medium" ${nodeFilterSignal === 'medium' ? 'selected' : ''}>📶 Medium (-61 to -75 dBm)</option>
-              <option value="weak" ${nodeFilterSignal === 'weak' ? 'selected' : ''}>📶 Weak (&lt; -75 dBm)</option>
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeSort(this.value)">
-              <option value="name" ${nodeSortBy === 'name' ? 'selected' : ''}>Sort: Name</option>
-              <option value="ip" ${nodeSortBy === 'ip' ? 'selected' : ''}>Sort: IP Address</option>
-              <option value="signal" ${nodeSortBy === 'signal' ? 'selected' : ''}>Sort: Signal Strength</option>
-              <option value="status" ${nodeSortBy === 'status' ? 'selected' : ''}>Sort: Status</option>
-            </select>
-          </div>
-        </div>
-
-        <!-- Table View -->
-        <div class="devices-table-wrap">
-          <table class="devices-table">
-            <thead>
-              <tr>
-                <th style="width: 40px;">#</th>
-                <th>Device Name</th>
-                <th>Type</th>
-                <th>IP Address (Click to Visit)</th>
-                <th>Room / Home</th>
-                <th>Signal</th>
-                <th>Status</th>
-                <th style="text-align: right; width: 170px;">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="devices-table-body">
-              ${renderDevicesRows(getFilteredNodesList())}
-            </tbody>
-          </table>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button class="btn-action-neutral" onclick="handleBatchPingFleet()">📶 Ping Fleet</button>
+          <button class="btn-action-neutral" onclick="handleBatchSyncFleetPins()">🔄 Sync Pins</button>
+          <button class="btn-action-neutral" onclick="showDeletedNodesModal()" title="View and restore removed devices">
+            🗑️ Deleted Devices ${deletedNodesList && deletedNodesList.length > 0 ? `<span style="background: #ef4444; color: #fff; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 10px; margin-left: 4px;">${deletedNodesList.length}</span>` : ''}
+          </button>
+          <button class="btn-add-primary" onclick="showAddNodeModal()">
+            <span>+ Add Device</span>
+          </button>
         </div>
       </div>
-    `;
-  } catch (err) {
-    container.innerHTML = `<div style="color: var(--accent-red); padding: 20px;">Error loading devices: ${err.message}</div>`;
-  }
+
+      <!-- Enhanced Multi-Filter Bar -->
+      <div class="nodes-multifilter-container">
+        <div class="nodes-filter-row">
+          <div class="devices-search-box" style="flex: 1; min-width: 240px;">
+            <span style="font-size: 13px; color: #64748b;">🔍</span>
+            <input type="text" id="device-search-input" class="devices-search-input" 
+              placeholder="Search device (name, IP, MAC, room, hardware)..." 
+              value="${escapeHtml(nodeFilterKeyword)}"
+              oninput="handleEnhancedNodeSearch(this.value)">
+          </div>
+
+          <select class="filter-select-enhanced" onchange="handleNodeStatusFilter(this.value)">
+            <option value="all" ${nodeFilterStatus === 'all' ? 'selected' : ''}>Status: All (${nodesList.length})</option>
+            <option value="online" ${nodeFilterStatus === 'online' ? 'selected' : ''}>● Online (${onlineCount})</option>
+            <option value="offline" ${nodeFilterStatus === 'offline' ? 'selected' : ''}>○ Offline (${offlineCount})</option>
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeHwFilter(this.value)">
+            <option value="all" ${nodeFilterHw === 'all' ? 'selected' : ''}>Hardware: All</option>
+            <option value="esp8266" ${nodeFilterHw === 'esp8266' ? 'selected' : ''}>ESP8266</option>
+            <option value="esp-01" ${nodeFilterHw === 'esp-01' ? 'selected' : ''}>ESP-01</option>
+            <option value="esp32" ${nodeFilterHw === 'esp32' ? 'selected' : ''}>ESP32</option>
+            <option value="tuya" ${nodeFilterHw === 'tuya' ? 'selected' : ''}>Smart Breaker</option>
+            <option value="sensor" ${nodeFilterHw === 'sensor' ? 'selected' : ''}>Sensors</option>
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeHomeFilter(this.value)">
+            <option value="all" ${nodeFilterHome === 'all' ? 'selected' : ''}>Home: All Homes</option>
+            ${(homesList || []).map(h => `<option value="${h.id}" ${nodeFilterHome == h.id ? 'selected' : ''}>${escapeHtml(h.name)}</option>`).join('')}
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeRoomFilter(this.value)">
+            <option value="all" ${nodeFilterRoom === 'all' ? 'selected' : ''}>Room: All Rooms</option>
+            ${(roomsList || []).map(r => `<option value="${escapeHtml(r.name)}" ${nodeFilterRoom === r.name ? 'selected' : ''}>${escapeHtml(r.name)}</option>`).join('')}
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeSignalFilter(this.value)">
+            <option value="all" ${nodeFilterSignal === 'all' ? 'selected' : ''}>Signal: All</option>
+            <option value="strong" ${nodeFilterSignal === 'strong' ? 'selected' : ''}>📶 Strong (&ge; -60 dBm)</option>
+            <option value="medium" ${nodeFilterSignal === 'medium' ? 'selected' : ''}>📶 Medium (-61 to -75 dBm)</option>
+            <option value="weak" ${nodeFilterSignal === 'weak' ? 'selected' : ''}>📶 Weak (&lt; -75 dBm)</option>
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeSort(this.value)">
+            <option value="name" ${nodeSortBy === 'name' ? 'selected' : ''}>Sort: Name</option>
+            <option value="ip" ${nodeSortBy === 'ip' ? 'selected' : ''}>Sort: IP Address</option>
+            <option value="signal" ${nodeSortBy === 'signal' ? 'selected' : ''}>Sort: Signal Strength</option>
+            <option value="status" ${nodeSortBy === 'status' ? 'selected' : ''}>Sort: Status</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Table View -->
+      <div class="devices-table-wrap">
+        <table class="devices-table">
+          <thead>
+            <tr>
+              <th style="width: 40px;">#</th>
+              <th>Device Name</th>
+              <th>Type</th>
+              <th>IP Address (Click to Visit)</th>
+              <th>Room / Home</th>
+              <th>Signal</th>
+              <th>Status</th>
+              <th style="text-align: right; width: 170px;">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="devices-table-body">
+            ${renderDevicesRows(getFilteredNodesList())}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
 }
 
 function getFilteredNodesList() {
@@ -11744,7 +11759,7 @@ function handleLogSearch(kw) {
 }
 
 function refreshActiveMetrics() {
-  if (currentView === "overview") loadOverview();
+  if (currentView === "overview") updateOverviewTelemetrySilently();
 }
 
 // === DEVICE-TYPE HARDWARE ISOLATION & SEPARATION HELPERS ===
