@@ -104,20 +104,27 @@ type BreakerDecoded struct {
 	FrequencyHz          float64         `json:"frequency_hz"`
 	TemperatureC         float64         `json:"temperature_c"`
 	TotalEnergyKWh       float64         `json:"total_energy_kwh"`
-	LeakageCurrentMA     float64         `json:"leakage_current_ma"`
-	LeakageThresholdMA   float64         `json:"leakage_threshold_ma"`
-	LeakageMasterEnabled bool            `json:"leakage_master_enabled"`
-	LeakageDelayS        float64         `json:"leakage_delay_s"`
-	HighTempThresholdC   float64         `json:"high_temp_threshold_c"`
-	OvercurrentLimitA    float64         `json:"overcurrent_limit_a"`
-	OvercurrentDelayS    float64         `json:"overcurrent_delay_s"`
-	ProtectionDelayS     float64         `json:"protection_delay_s"`
-	AutoRecloseDelayS    float64         `json:"auto_reclose_delay_s"`
-	AutoRecloseEnabled   bool            `json:"auto_reclose_enabled"`
-	AutoRecloseAttempts  float64         `json:"auto_reclose_attempts"`
-	OvervoltageThreshold float64         `json:"overvoltage_threshold"`
-	OvervoltageDelayS    float64         `json:"overvoltage_delay_s"`
-	BalanceThreshold     float64         `json:"balance_threshold"`
+	LeakageCurrentMA      float64         `json:"leakage_current_ma"`
+	LeakageThresholdMA    float64         `json:"leakage_threshold_ma"`
+	LeakageRecoveryDelayS float64         `json:"leakage_recovery_delay_s"`
+	LeakageCount          float64         `json:"leakage_count"`
+	LeakageMasterEnabled  bool            `json:"leakage_master_enabled"`
+	LeakageDelayS         float64         `json:"leakage_delay_s"`
+	OcProtectionDelayS    float64         `json:"oc_protection_delay_s"`
+	OcRecoveryDelayS      float64         `json:"oc_recovery_delay_s"`
+	OcCount               float64         `json:"oc_count"`
+	HighTempThresholdC    float64         `json:"high_temp_threshold_c"`
+	OvercurrentLimitA     float64         `json:"overcurrent_limit_a"`
+	OvercurrentDelayS     float64         `json:"overcurrent_delay_s"`
+	ProtectionDelayS      float64         `json:"protection_delay_s"`
+	AutoRecloseDelayS     float64         `json:"auto_reclose_delay_s"`
+	AutoRecloseEnabled    bool            `json:"auto_reclose_enabled"`
+	AutoRecloseAttempts   float64         `json:"auto_reclose_attempts"`
+	OvervoltageThreshold  float64         `json:"overvoltage_threshold"`
+	OvervoltageDelayS     float64         `json:"overvoltage_delay_s"`
+	BalanceThreshold      float64         `json:"balance_threshold"`
+	NoticeDisplayRaw      int64           `json:"notice_display_raw"`
+	OutagePowerNotice     bool            `json:"outage_power_notice"`
 	ChildLock            bool            `json:"child_lock"`
 	PowerOnBehavior      string          `json:"power_on_behavior"`
 	ModelStr             string          `json:"model_str"`
