@@ -1925,10 +1925,29 @@ func (sm *StateManager) UpdateNodeSettings(nodeID, name, ip, room string, homeID
 	return n, nil
 }
 
+func cloneBreakerData(b BreakerData) BreakerData {
+	if b.Reading.DPS != nil {
+		dpsCopy := make(map[string]interface{}, len(b.Reading.DPS))
+		for k, v := range b.Reading.DPS {
+			dpsCopy[k] = v
+		}
+		b.Reading.DPS = dpsCopy
+	}
+	if b.Reading.Decoded.Faults != nil {
+		faultsCopy := make(map[string]bool, len(b.Reading.Decoded.Faults))
+		for k, v := range b.Reading.Decoded.Faults {
+			faultsCopy[k] = v
+		}
+		b.Reading.Decoded.Faults = faultsCopy
+	}
+	return b
+}
+
 func (sm *StateManager) UpdateBreaker(b BreakerData) {
+	b = cloneBreakerData(b)
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 	sm.breaker = b
+	sm.mu.Unlock()
 
 	breakerNodeID := b.Config.DeviceID
 	if breakerNodeID == "" {
@@ -1936,14 +1955,14 @@ func (sm *StateManager) UpdateBreaker(b BreakerData) {
 	}
 
 	payload := map[string]interface{}{
-		"nodeId":        breakerNodeID,
-		"isOnline":      b.Reading.Online,
-		"timestamp":     b.Reading.Timestamp,
-		"config":        b.Config,
-		"reading":       b.Reading,
-		"decoded":       b.Reading.Decoded,
-		"dps":           b.Reading.DPS,
-		"source":        b.Reading.Source,
+		"nodeId":    breakerNodeID,
+		"isOnline":  b.Reading.Online,
+		"timestamp": b.Reading.Timestamp,
+		"config":    b.Config,
+		"reading":   b.Reading,
+		"decoded":   b.Reading.Decoded,
+		"dps":       b.Reading.DPS,
+		"source":    b.Reading.Source,
 	}
 
 	sm.emit("breaker_telemetry", payload)
@@ -1970,7 +1989,7 @@ func (sm *StateManager) UpdateBreaker(b BreakerData) {
 func (sm *StateManager) GetBreaker() BreakerData {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
-	return sm.breaker
+	return cloneBreakerData(sm.breaker)
 }
 
 func (sm *StateManager) StartOfflineWatcher(timeoutSec int) {

@@ -1746,16 +1746,33 @@ var (
 	overviewCacheExpiry time.Time
 )
 
+func cloneAnyMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		if sub, ok := v.(map[string]any); ok {
+			dst[k] = cloneAnyMap(sub)
+		} else {
+			dst[k] = v
+		}
+	}
+	return dst
+}
+
+func cloneOverviewWithCentral(src map[string]any, isCentralOnline bool) map[string]any {
+	res := cloneAnyMap(src)
+	if srv, ok := res["server"].(map[string]any); ok {
+		srv["central_online"] = isCentralOnline
+	}
+	return res
+}
+
 func (db *DB) GetOverviewStats(isCentralOnline bool) map[string]any {
 	overviewCacheMu.RLock()
 	if overviewCacheStats != nil && time.Now().Before(overviewCacheExpiry) {
-		res := make(map[string]any, len(overviewCacheStats))
-		for k, v := range overviewCacheStats {
-			res[k] = v
-		}
-		if srv, ok := res["server"].(map[string]any); ok {
-			srv["central_online"] = isCentralOnline
-		}
+		res := cloneOverviewWithCentral(overviewCacheStats, isCentralOnline)
 		overviewCacheMu.RUnlock()
 		return res
 	}
@@ -1854,7 +1871,7 @@ func (db *DB) GetOverviewStats(isCentralOnline bool) map[string]any {
 	overviewCacheExpiry = time.Now().Add(3 * time.Second)
 	overviewCacheMu.Unlock()
 
-	return res
+	return cloneOverviewWithCentral(res, isCentralOnline)
 }
 
 // ------------------- Offline Sync Spool -------------------
@@ -2156,11 +2173,23 @@ var (
 	energyCache   = make(map[string]energyCacheEntry)
 )
 
+func cloneEnergySummary(s EnergySummary) EnergySummary {
+	return EnergySummary{
+		Current:   cloneAnyMap(s.Current),
+		Today:     cloneAnyMap(s.Today),
+		Last24h:   cloneAnyMap(s.Last24h),
+		Yesterday: cloneAnyMap(s.Yesterday),
+		ThisMonth: cloneAnyMap(s.ThisMonth),
+		Settings:  s.Settings,
+	}
+}
+
 func (db *DB) GetEnergySummary(nodeID string) EnergySummary {
 	energyCacheMu.RLock()
 	if entry, ok := energyCache[nodeID]; ok && time.Now().Before(entry.expiresAt) {
+		cloned := cloneEnergySummary(entry.summary)
 		energyCacheMu.RUnlock()
-		return entry.summary
+		return cloned
 	}
 	energyCacheMu.RUnlock()
 
@@ -2364,7 +2393,7 @@ func (db *DB) GetEnergySummary(nodeID string) EnergySummary {
 	}
 	energyCacheMu.Unlock()
 
-	return summary
+	return cloneEnergySummary(summary)
 }
 
 func (db *DB) GetEnergyHistory(rangeStr string, nodeID string) []EnergyHistorySlot {
