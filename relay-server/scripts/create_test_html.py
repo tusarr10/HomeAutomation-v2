@@ -4,10 +4,10 @@ import re
 with open('relay-server/web/index.html', 'r', encoding='utf-8') as f:
     content = f.read()
 
-# Replace asset script tag regardless of query version string
-pattern = r'<script\s+src="/assets/app\.js(?:\?[^"]*)?"></script>'
+# Replace main app script tag regardless of path or query version string
+pattern = r'<script\s+src="/(?:assets/app|js/dist/app\.bundle)\.js(?:\?[^"]*)?"></script>'
 if not re.search(pattern, content):
-    raise RuntimeError('Could not find /assets/app.js script tag in index.html')
+    raise RuntimeError('Could not find main app script tag in index.html')
 
 # 1. test.html (Pure ES Modules)
 es_script = '<script type="module" src="/js/app.js"></script>'
