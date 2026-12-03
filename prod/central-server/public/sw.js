@@ -1,9 +1,9 @@
 // SmartHome Progressive Web App Service Worker
-const CACHE_NAME = 'smarthome-pwa-v1';
+const CACHE_NAME = 'smarthome-pwa-v2';
 const STATIC_ASSETS = [
   '/',
   '/assets/style.css',
-  '/assets/app.js',
+  '/js/dist/app.bundle.js',
   '/assets/logo.svg',
   '/manifest.json'
 ];
