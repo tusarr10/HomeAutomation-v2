@@ -173,6 +173,24 @@ uint8_t Pcf8574Driver::readInputs() {
     return _outputByte;
 }
 
+bool Pcf8574Driver::readInputsRaw(uint8_t& outByte, uint8_t& outTxErr) {
+    Wire.beginTransmission(_i2cAddress);
+    outTxErr = Wire.endTransmission();
+    if (outTxErr != 0) {
+        _detected = false;
+        return false;
+    }
+    uint8_t n = Wire.requestFrom(_i2cAddress, (uint8_t)1);
+    if (n == 1 && Wire.available()) {
+        outByte = Wire.read();
+        _detected = true;
+        return true;
+    }
+    outTxErr = 5; // Read timeout / short read
+    _detected = false;
+    return false;
+}
+
 std::vector<uint8_t> Pcf8574Driver::scanBus(uint8_t sdaPin, uint8_t sclPin) {
     std::vector<uint8_t> found;
     resetBus(sdaPin, sclPin);

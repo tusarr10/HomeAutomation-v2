@@ -182,7 +182,7 @@ def poll_device_locally() -> Dict[str, Any]:
 
             if is_live:
                 try:
-                    ref = dev.updatedps([17, 26, 38, 40, 101, 102, 103, 112, 114, 115, 126, 132])
+                    ref = dev.updatedps([17, 26, 38, 40, 101, 102, 103, 107, 109, 110, 112, 114, 115, 126, 132])
                     if isinstance(ref, dict):
                         if "dps" in ref and isinstance(ref["dps"], dict):
                             dps.update(ref["dps"])
@@ -219,7 +219,11 @@ def poll_device_locally() -> Dict[str, Any]:
         energy_kwh = 42.42
 
     apparent_va = voltage * current if voltage and current else 427.0
-    pf = round(power_w / apparent_va, 3) if apparent_va and apparent_va > 0 else 0.98
+    if dps.get("115") is not None:
+        # Official Thing Model DP 115: power_factor (scale 2, e.g. 92 -> 0.92)
+        pf = round(int(dps.get("115")) / 100.0, 2)
+    else:
+        pf = round(power_w / apparent_va, 3) if apparent_va and apparent_va > 0 else 0.98
 
     fault_int = dps.get("26", 0)
     fault_map = decode_fault_bitmap(fault_int)
@@ -232,7 +236,32 @@ def poll_device_locally() -> Dict[str, Any]:
     if breaker_state is None:
         breaker_state = dps.get("103", True)
     breaker_state = bool(breaker_state)
-    leakage_ma = int(dps.get("126", 0))
+
+    # Official Thing Model (z5humpatqlqefnfe): DP 107 is leakage_current (mA, scale 0);
+    # DP 126 is notice_display bitmap (bit 0 = outagepwoer_notice, bit 1 = arrearage_notice, bit 2 = Insufficient_notice).
+    leakage_ma = int(dps.get("107", 0))
+    notice_raw = int(dps.get("126", 0))
+
+    # Optional DP 109 (alarm_set_1) & DP 110 (alarm_set_2) packed 4-byte hex/base64 decoding
+    leakage_thresh_ma = 30
+    high_temp_thresh_c = 100
+    overcurrent_limit_a = int(dps.get("120", 63)) if dps.get("120") is not None else 63
+    for raw_val in (dps.get("109"), dps.get("110")):
+        if isinstance(raw_val, str) and raw_val:
+            try:
+                raw_bytes = base64.b64decode(raw_val)
+                for i in range(0, len(raw_bytes) - 3, 4):
+                    t_id, _st = raw_bytes[i], raw_bytes[i + 1]
+                    val_u16 = int.from_bytes(raw_bytes[i + 2:i + 4], "big")
+                    if raw_val == dps.get("109"):
+                        if t_id == 4:
+                            leakage_thresh_ma = val_u16
+                        elif t_id == 5:
+                            high_temp_thresh_c = int.from_bytes(raw_bytes[i + 2:i + 4], "big", signed=True)
+                    elif raw_val == dps.get("110") and t_id == 1:
+                        overcurrent_limit_a = val_u16
+            except Exception:
+                pass
 
     decoded = {
         "switch_state": breaker_state,
@@ -245,11 +274,16 @@ def poll_device_locally() -> Dict[str, Any]:
         "temperature_c": temperature,
         "total_energy_kwh": energy_kwh,
         "leakage_current_ma": leakage_ma,
-        "leakage_threshold_ma": int(dps.get("132", 200)),
+        "leakage_threshold_ma": leakage_thresh_ma,
+        "leakage_recovery_delay_s": int(dps.get("132", 200)),
+        "leakage_count": int(dps.get("133", 10)),
         "leakage_master_enabled": bool(dps.get("127", True)),
+        "oc_protection_delay_s": int(dps.get("129", 1)),
+        "oc_recovery_delay_s": int(dps.get("130", 30)),
+        "oc_count": int(dps.get("131", 0)),
         "leakage_delay_s": int(dps.get("129", 1)),
-        "high_temp_threshold_c": int(dps.get("115", 94)),
-        "overcurrent_limit_a": int(dps.get("130", 30)),
+        "high_temp_threshold_c": high_temp_thresh_c,
+        "overcurrent_limit_a": overcurrent_limit_a,
         "overcurrent_delay_s": int(dps.get("116", 5)),
         "protection_delay_s": int(dps.get("117", 1)),
         "auto_reclose_delay_s": int(dps.get("118", 30)),
@@ -258,6 +292,8 @@ def poll_device_locally() -> Dict[str, Any]:
         "overvoltage_threshold": dps.get("121", 14144),
         "overvoltage_delay_s": int(dps.get("105", 0)),
         "balance_threshold": int(dps.get("123", 1000)),
+        "notice_display_raw": notice_raw,
+        "outage_power_notice": bool(notice_raw & 1),
         "child_lock": bool(dps.get("40", False)),
         "power_on_behavior": dps.get("38", "memory"),
         "model_str": str(dps.get("111", "KB-A1H-A")).strip(),
@@ -296,8 +332,8 @@ LAST_READING = {
         "frequency_hz": 50.0,
         "temperature_c": 36,
         "total_energy_kwh": 42.42,
-        "leakage_current_ma": int(ref_dps.get("126", 0)),
-        "leakage_threshold_ma": int(ref_dps.get("132", 30)),
+        "leakage_current_ma": int(ref_dps.get("107", 0)),
+        "leakage_threshold_ma": 30,
         "child_lock": False,
         "power_on_behavior": "memory",
         "model_str": "KB-A1H-A",

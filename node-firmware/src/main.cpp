@@ -383,6 +383,9 @@ void loop() {
 #if FEATURE_PCF8574
 #include "drivers/pcf8574_driver.h"
 #endif
+#if FEATURE_HW_DIAGNOSTICS
+#include "diagnostics/hw_diag.h"
+#endif
 
 // Hardware Reset Button State
 unsigned long resetBtnPressStart = 0;
@@ -472,6 +475,11 @@ void setup() {
     // 10. Initialize Infrared Remote Engine
     IrManager::getInstance().begin();
 
+#if FEATURE_HW_DIAGNOSTICS
+    // 11. DEV Hardware Diagnostics Engine
+    HwDiagEngine::getInstance().begin();
+#endif
+
     Serial.println(F("[INIT] SmartHome Controller is fully ready!"));
     Serial.printf ("[INIT] Setup Access Point IP: %s (SSID: %s)\n",
                    WiFi.softAPIP().toString().c_str(),
@@ -491,6 +499,9 @@ void loop() {
     AutomationEngine::getInstance().loop();
     ReceiverClient::getInstance().loop();
     OtaManager::getInstance().loop();
+#if FEATURE_HW_DIAGNOSTICS
+    HwDiagEngine::getInstance().loop();
+#endif
 
     // Physical recovery reset button monitor
     checkResetButton();

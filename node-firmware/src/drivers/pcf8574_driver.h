@@ -32,6 +32,7 @@ public:
     bool setPin(uint8_t pinIndex, bool physicalLevel);
     bool getPin(uint8_t pinIndex) const;
     uint8_t readInputs();
+    bool readInputsRaw(uint8_t& outByte, uint8_t& outTxErr);
 
     bool writeByte(uint8_t byteVal);
     bool probe(uint8_t addr = 0);

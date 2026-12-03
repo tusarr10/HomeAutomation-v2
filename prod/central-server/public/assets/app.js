@@ -12081,29 +12081,36 @@ const BREAKER_DP_NAMES = {
   "40": "Maintenance Lock",
   "101": "Forward Cumulative Energy (0.01 kWh)",
   "102": "V / I / P Stream (Base64)",
-  "103": "Prepayment Switch / Auxiliary Contact",
-  "104": "Over-Voltage Protect Delay (s)",
-  "105": "Over-Voltage Recovery Delay (s)",
-  "107": "Under-Voltage Recovery Delay (s)",
+  "103": "Prepayment Switch",
+  "104": "Clear Prepaid Energy",
+  "105": "Balance Energy (0.01 kWh)",
+  "106": "Charge Energy (0.01 kWh)",
+  "107": "Residual Leakage Current (mA)",
   "108": "Main Breaker Contact Switch",
-  "111": "Hardware Model Revision",
+  "109": "Alarm Thresholds Set 1 (Raw)",
+  "110": "Alarm Thresholds Set 2 (Raw)",
+  "111": "Hardware Model / Breaker ID",
   "112": "AC Grid Frequency (0.1 Hz)",
-  "113": "Phase / Line Status",
+  "113": "Switch Countdown (s)",
   "114": "Internal Probe Temperature (°C)",
-  "115": "High Temp Cutoff Threshold (°C)",
-  "116": "Protection Trip Delay (s)",
-  "117": "Instant Safety Delay (s)",
-  "118": "Auto-Reclose Delay (s)",
-  "119": "Auto-Reclose Master Enable",
+  "115": "Power Factor (0.01)",
+  "116": "Power-On Delay / Timer On (s)",
+  "117": "Over/Under-Voltage Protect Delay (s)",
+  "118": "Over/Under-Voltage Recovery Delay (s)",
+  "119": "Energy Saving Backlight Mode",
+  "120": "Overcurrent Value (A)",
   "121": "Over-Voltage Threshold Register",
-  "123": "Power Calibration Register",
-  "126": "Residual Leakage Current (mA)",
-  "127": "Leakage Protection Master",
-  "129": "Leakage Recovery Delay (s)",
-  "130": "Overcurrent Threshold (A)",
-  "131": "Overcurrent Delay (s)",
-  "132": "Leakage Trip Threshold (mA)",
-  "133": "Auto-Reclose Max Attempts"
+  "122": "Loop Countdown (min)",
+  "123": "Insufficient Balance Threshold (0.01 kWh)",
+  "124": "Custom Device Limits (Raw)",
+  "125": "Product Classification (Raw)",
+  "126": "Notice Display Bitmap (1=Power Outage)",
+  "127": "Sync DP Info",
+  "129": "Overcurrent Protection Delay (s)",
+  "130": "Overcurrent Recovery Delay (s)",
+  "131": "Continuous Overcurrent Count",
+  "132": "Leakage Recovery Delay (s)",
+  "133": "Continuous Leakage Count"
 };
 
 async function loadBreakerView() {
@@ -12359,13 +12366,13 @@ function renderBreakerSubTab(data) {
             <span>⚠️</span>
           </div>
           <div class="breaker-metric-val-row">
-            <span class="breaker-metric-val" id="bm-leakage" style="color: ${(dec.leakage_current_ma || 0) > (dec.leakage_threshold_ma || 200) ? 'var(--accent-red)' : 'var(--text-primary)'};">
+            <span class="breaker-metric-val" id="bm-leakage" style="color: ${(dec.leakage_current_ma || 0) > (dec.leakage_threshold_ma || 30) ? 'var(--accent-red)' : 'var(--text-primary)'};">
               ${dec.leakage_current_ma !== undefined ? dec.leakage_current_ma : '0'}
             </span>
             <span class="breaker-metric-unit">mA</span>
           </div>
           <div class="breaker-metric-footer">
-            <span>Limit: <strong id="bm-leakage-thresh">${dec.leakage_threshold_ma || 200} mA</strong></span>
+            <span>Limit: <strong id="bm-leakage-thresh">${dec.leakage_threshold_ma || 30} mA</strong></span>
             <span style="color: ${(dec.leakage_current_ma || 0) > 0 ? 'var(--accent-amber)' : 'var(--accent-green)'};">
               ${(dec.leakage_current_ma || 0) === 0 ? 'Safe (0 mA)' : 'Residual Draw'}
             </span>
@@ -12831,12 +12838,12 @@ function renderBreakerSubTab(data) {
             <span class="serial-quick-chip" onclick="runQuickCommand('refresh')">refresh</span>
             <span class="serial-quick-chip" onclick="runQuickCommand('get 102')">get 102 (V/I/P)</span>
             <span class="serial-quick-chip" onclick="runQuickCommand('get 108')">get 108 (Switch)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('get 126')">get 126 (Leakage)</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 107')">get 107 (Leakage mA)</span>
             <span class="serial-quick-chip" onclick="runQuickCommand('get 114')">get 114 (Temp)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('get 115')">get 115 (Temp Limit)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('get 132')">get 132 (Leakage Limit)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('get 130')">get 130 (Current Limit)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('set 132 200')">set 132 200</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 115')">get 115 (Power Factor)</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 126')">get 126 (Notice)</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 132')">get 132 (Leakage Delay)</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 130')">get 130 (OC Delay)</span>
             <span class="serial-quick-chip" onclick="runQuickCommand('help')">help</span>
           </div>
         </div>
@@ -12958,11 +12965,12 @@ function renderBreakerSubTab(data) {
           <div style="font-size: 12.5px; line-height: 1.8; color: var(--text-secondary);">
             <div>&bull; <strong>DP 108:</strong> Main Contactor Switch (True = Closed / ON, False = Tripped / OFF)</div>
             <div>&bull; <strong>DP 102:</strong> 8-Byte Base64 stream for Voltage, Current, and Active Power</div>
-            <div>&bull; <strong>DP 114 / 115:</strong> Internal Thermal Sensor & Trip Cutoff (93°C)</div>
-            <div>&bull; <strong>DP 121:</strong> Over-Voltage Trip Threshold Register (14144 / ~275V)</div>
-            <div>&bull; <strong>DP 126 / 132:</strong> Residual Earth Leakage Monitor & Protection (200mA)</div>
-            <div>&bull; <strong>DP 130 / 131:</strong> Overcurrent Trip Limit & Safety Delays (30A)</div>
-            <div>&bull; <strong>DP 26:</strong> 16-Bit Hardware Fault and Trip Register</div>
+            <div>&bull; <strong>DP 114 / 115:</strong> Internal Thermal Sensor (°C) &amp; Power Factor (0.01)</div>
+            <div>&bull; <strong>DP 121:</strong> Over-Voltage Trip Threshold Register</div>
+            <div>&bull; <strong>DP 107 / 132:</strong> Residual Earth Leakage Current (mA) &amp; Recovery Delay (s)</div>
+            <div>&bull; <strong>DP 109 / 110:</strong> Alarm &amp; Trip Threshold Sets (30 mA, 100°C, 63A, 270V/170V)</div>
+            <div>&bull; <strong>DP 126:</strong> Notice Display Bitmap (Bit 0 = Power Outage Notice)</div>
+            <div>&bull; <strong>DP 26:</strong> 12-Bit Hardware Fault and Trip Register</div>
             <div>&bull; <strong>DP 40:</strong> Maintenance Lockout prohibits remote energizing</div>
           </div>
         </div>

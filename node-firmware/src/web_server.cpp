@@ -2699,6 +2699,10 @@ void WebServerManager::serveEmbeddedDashboard() {
 #if FEATURE_PCF8574
 #include "drivers/pcf8574_driver.h"
 #endif
+#if FEATURE_HW_DIAGNOSTICS
+#include "diagnostics/hw_diag.h"
+#include "diagnostics/diag_html.h"
+#endif
 
 // Initialize static circular Logger ring buffer
 LogEntry Logger::_logs[LOG_RING_CAPACITY];
@@ -3403,6 +3407,70 @@ void WebServerManager::registerApiRoutes() {
         sendJsonResponse(501, false, F("I2C feature not compiled"));
 #endif
     });
+
+#if FEATURE_HW_DIAGNOSTICS
+    // === DEV HARDWARE DIAGNOSTICS MONITOR ===
+    _server.on("/diag", HTTP_GET, [this]() {
+        _server.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
+        _server.send_P(200, "text/html; charset=UTF-8", HW_DIAG_HTML);
+    });
+
+    _server.on("/api/diag", HTTP_GET, [this]() {
+        DynamicJsonDocument doc(4096);
+        HwDiagEngine::getInstance().toJson(doc);
+        sendJsonDoc(200, doc);
+    });
+
+    _server.on("/api/diag/mode", HTTP_POST, [this]() {
+        if (!checkAuthOrReject()) return;
+        String rail = _server.hasArg("rail") ? _server.arg("rail") : "3v3";
+        DiagRailMode mode = (rail.equalsIgnoreCase("5v")) ? DIAG_RAIL_5V : DIAG_RAIL_3V3;
+        HwDiagEngine::getInstance().setRailMode(mode);
+        sendJsonResponse(200, true, (mode == DIAG_RAIL_5V) ? F("Active rail tag set to 5V") : F("Active rail tag set to 3.3V"));
+    });
+
+    _server.on("/api/diag/reset", HTTP_POST, [this]() {
+        if (!checkAuthOrReject()) return;
+        HwDiagEngine::getInstance().resetStats();
+        sendJsonResponse(200, true, F("Diagnostic counters and logs cleared"));
+    });
+
+    _server.on("/api/diag/resync", HTTP_POST, [this]() {
+        if (!checkAuthOrReject()) return;
+        bool ok = HwDiagEngine::getInstance().resyncPcfOutputs();
+        sendJsonResponse(ok ? 200 : 500, ok, ok ? F("PCF8574 outputs re-synced") : F("Failed to re-sync PCF8574"));
+    });
+
+    _server.on("/api/diag/config", HTTP_POST, [this]() {
+        if (!checkAuthOrReject()) return;
+        float scale = _server.hasArg("scale") ? _server.arg("scale").toFloat() : 1.0f;
+        float thresh = _server.hasArg("thresh") ? _server.arg("thresh").toFloat() : 0.0f;
+        bool autoResync = _server.hasArg("autoResync") && (_server.arg("autoResync") == "1" || _server.arg("autoResync") == "true");
+        HwDiagEngine::getInstance().setConfig(scale, thresh, autoResync);
+        sendJsonResponse(200, true, F("Diagnostic config updated"));
+    });
+
+    _server.on("/api/diag/toggle", HTTP_POST, [this]() {
+        if (!checkAuthOrReject()) return;
+        if (!_server.hasArg("bit")) {
+            sendJsonResponse(400, false, F("Missing bit parameter"));
+            return;
+        }
+        int bit = _server.arg("bit").toInt();
+        if (bit < 0 || bit > 7) {
+            sendJsonResponse(400, false, F("Invalid bit (0..7)"));
+            return;
+        }
+        bool toggled = false;
+        for (const auto& ch : GpioManager::getInstance().getChannels()) {
+            if (ch.pin == (PCF_PIN_BASE + (uint8_t)bit)) {
+                toggled = GpioManager::getInstance().toggle(ch.id);
+                break;
+            }
+        }
+        sendJsonResponse(toggled ? 200 : 404, toggled, toggled ? F("Toggled PCF channel") : F("No channel assigned to PCF pin"));
+    });
+#endif
 
     // === AUTOMATION RULES ===
     _server.on("/api/automation", HTTP_GET, [this]() {
