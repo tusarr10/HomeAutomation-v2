@@ -1,8 +1,8 @@
 (() => {
-  // relay-server/web/js/core/config.js
+  // web/js/core/config.js
   var API_BASE = "/api/v1";
 
-  // relay-server/web/js/core/event-bus.js
+  // web/js/core/event-bus.js
   var EventBus = class {
     constructor() {
       this.listeners = /* @__PURE__ */ new Map();
@@ -40,7 +40,7 @@
   };
   var eventBus = new EventBus();
 
-  // relay-server/web/js/core/state.js
+  // web/js/core/state.js
   var state = {
     authToken: (typeof localStorage !== "undefined" ? localStorage.getItem("smarthome_token") : "") || "",
     currentUser: null,
@@ -69,6 +69,14 @@
       { time: "00:15:15", tag: "INFO", msg: "Tuya Smart Breaker online at 192.168.1.25" },
       { time: "00:15:02", tag: "OTA", msg: "Firmware status checked: nodes up-to-date" }
     ],
+    cachedHomes: [],
+    cachedRooms: [],
+    cachedHomesList: [],
+    cachedRoomsList: [],
+    cachedRelaysList: [],
+    activeViewingRoomId: null,
+    capturedIrData: null,
+    selectedFsNodeId: null,
     unreadNotifCount: 0
   };
   function setAuthToken(token) {
@@ -87,7 +95,7 @@
     eventBus.emit("auth:user-changed", state.currentUser);
   }
 
-  // relay-server/web/js/shared/formatters.js
+  // web/js/shared/formatters.js
   function formatUptime(seconds) {
     if (!seconds || seconds <= 0 || isNaN(seconds)) return "3d 12h";
     const d = Math.floor(seconds / 86400);
@@ -97,12 +105,32 @@
     if (h > 0) return `${h}h ${m}m`;
     return `${m}m ${Math.floor(seconds % 60)}s`;
   }
+  function formatPinBadge(pin) {
+    return pin != null ? "GPIO " + pin : "GPIO";
+  }
   function escapeHtml(str) {
     if (!str) return "";
     return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
   }
+  function formatBytes(bytes, decimals = 2) {
+    if (!bytes || bytes === 0) return "0 B";
+    const k = 1024;
+    const dm = decimals < 0 ? 0 : decimals;
+    const sizes = ["B", "KB", "MB", "GB", "TB"];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + " " + sizes[i];
+  }
+  function timeAgo(timestamp) {
+    if (!timestamp) return "Never";
+    const elapsed = Math.floor((Date.now() - new Date(timestamp).getTime()) / 1e3);
+    if (elapsed < 5) return "Just now";
+    if (elapsed < 60) return `${elapsed}s ago`;
+    if (elapsed < 3600) return `${Math.floor(elapsed / 60)}m ago`;
+    if (elapsed < 86400) return `${Math.floor(elapsed / 3600)}h ago`;
+    return `${Math.floor(elapsed / 86400)}d ago`;
+  }
 
-  // relay-server/web/js/shared/toast.js
+  // web/js/shared/toast.js
   function showToast(notif, optSeverity = "INFO", optCategory = "SYSTEM", optTitle = null) {
     const container = document.getElementById("toast-container");
     if (!container) return;
@@ -194,7 +222,7 @@
     setNotificationBadges2(state.unreadNotifCount + delta);
   }
 
-  // relay-server/web/js/shared/modal.js
+  // web/js/shared/modal.js
   function openModal(htmlContent) {
     let overlay = document.getElementById("global-modal-overlay");
     if (!overlay) {
@@ -210,8 +238,13 @@
     const overlay = document.getElementById("global-modal-overlay");
     if (overlay) overlay.style.display = "none";
   }
+  function closeAppModal() {
+    closeModal();
+    const appModal = document.getElementById("app-modal-container");
+    if (appModal) appModal.innerHTML = "";
+  }
 
-  // relay-server/web/js/api/http-client.js
+  // web/js/api/http-client.js
   var isInterceptorInstalled = false;
   function setupFetchInterceptor() {
     if (isInterceptorInstalled || typeof window === "undefined") return;
@@ -262,7 +295,7 @@
     return window.fetch(url, options);
   }
 
-  // relay-server/web/js/services/auth.service.js
+  // web/js/services/auth.service.js
   async function checkCurrentUser() {
     if (!authToken) {
       currentUser = null;
@@ -511,7 +544,7 @@
     });
   }
 
-  // relay-server/web/js/services/websocket.service.js
+  // web/js/services/websocket.service.js
   function initWebSocket2() {
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${protocol}//${window.location.host}${API_BASE}/ws`;
@@ -665,8 +698,16 @@
       updateNotificationBadges(1);
       if (currentView === "notifications") loadNotifications();
       if (currentView === "logs") loadLogs();
-    } else if (type === "relay_state_confirmed") {
-      updateRelayUiState2(data.node_id, data.channel_id, data.new_state);
+    } else if (type === "relay_state_confirmed" || type === "pin_update") {
+      const nid = data.node_id || data.nodeId;
+      const cid = data.channel_id !== void 0 ? data.channel_id : data.channelId;
+      const st = data.new_state !== void 0 ? Boolean(data.new_state) : Boolean(data.state);
+      if (nid && cid !== void 0) {
+        updateRelayUiState2(nid, cid, st);
+      }
+    } else if (type === "relay_sync") {
+      if (currentView === "relays") updateRelaysViewTelemetrySilently(data);
+      else if (currentView === "overview") updateOverviewTelemetrySilently();
     } else if (type === "node_status") {
       const nid = data.node_id || data.nodeId || data.id;
       const isOnline = data.is_online !== void 0 ? Boolean(data.is_online) : data.isOnline !== void 0 ? Boolean(data.isOnline) : false;
@@ -683,7 +724,7 @@
       if (currentView === "nodes") loadNodes();
       else if (currentView === "overview") loadOverview();
     } else if (type === "poll_settings_changed") {
-      updateTopbarSyncIndicator(data);
+      if (typeof updateTopbarSyncIndicator === "function") updateTopbarSyncIndicator(data);
     } else if (type === "command_executed" || type === "command_acknowledged") {
       if (currentView === "commands") loadCommands();
     } else if (type === "config_updated" || type === "config_synced") {
@@ -711,13 +752,10 @@
     });
   }
 
-  // relay-server/web/js/features/dashboard/dashboard.js
+  // web/js/features/dashboard/dashboard.js
   var quickRelaySelectedHome = "all";
   var quickRelayCurrentPage = 1;
   var quickRelayPageSize = 6;
-  var dashFleetRelays2 = [];
-  var dashFleetNodes = [];
-  var dashFleetHomes = [];
   var dashLogFilter = "all";
   var isDashLogPaused = false;
   var dashLogs = [
@@ -806,7 +844,7 @@
     return getIconForAppliance2("", "", iconKey);
   }
   function getOnlineQuickRelaysCount(homeId) {
-    let list = (dashFleetRelays2 || []).slice();
+    let list = (dashFleetRelays || []).slice();
     list = list.filter((r) => {
       if (typeof isSensorChannel === "function" && isSensorChannel(r)) return false;
       return true;
@@ -877,7 +915,7 @@
     }
   }
   function getFilteredQuickRelays() {
-    let list = (dashFleetRelays2 || []).slice();
+    let list = (dashFleetRelays || []).slice();
     list = list.filter((r) => {
       if (typeof isSensorChannel === "function" && isSensorChannel(r)) return false;
       return true;
@@ -1009,7 +1047,7 @@
   async function toggleRealQuickRelay2(nodeId, channelId, currentState) {
     let effectiveCurrentState = currentState;
     const qbtn = document.getElementById(`quick-relay-btn-${nodeId}-${channelId}`);
-    const rel = (dashFleetRelays2 || []).find((r) => r.node_id === nodeId && r.channel_id == channelId);
+    const rel = (dashFleetRelays || []).find((r) => r.node_id === nodeId && r.channel_id == channelId);
     if (qbtn) {
       if (qbtn.classList.contains("btn-on") || qbtn.textContent.trim().toUpperCase() === "ON") {
         effectiveCurrentState = true;
@@ -1051,6 +1089,12 @@
       showToast(`Network error: ${err.message}`, "error");
     }
   }
+  function setTextIfDiff(el, val) {
+    if (el && val != null) {
+      const s = String(val);
+      if (el.textContent !== s) el.textContent = s;
+    }
+  }
   async function updateOverviewTelemetrySilently2() {
     try {
       const [overviewRes, breakerRes] = await Promise.all([
@@ -1058,43 +1102,39 @@
         fetchWithAuth(`${API_BASE}/breaker/status`).then((r) => r.json()).catch(() => ({}))
       ]);
       const sys = overviewRes.system || {};
-      const netEl = document.getElementById("topbar-net-ip");
-      if (netEl && sys.host_ip) netEl.textContent = sys.host_ip;
-      const upEl = document.getElementById("topbar-uptime");
-      if (upEl && sys.uptime_str) upEl.textContent = sys.uptime_str;
-      const sideUpEl = document.getElementById("sidebar-uptime");
-      if (sideUpEl && sys.uptime_str) sideUpEl.textContent = `Uptime: ${sys.uptime_str}`;
-      const cpuEl = document.getElementById("topbar-cpu");
-      if (cpuEl && sys.cpu_percent != null) cpuEl.textContent = `${sys.cpu_percent}%`;
-      const ramEl = document.getElementById("topbar-ram");
-      if (ramEl && sys.ram_percent != null) ramEl.textContent = `${sys.ram_percent}%`;
-      const stEl = document.getElementById("topbar-storage");
-      if (stEl) stEl.textContent = `${sys.storage_percent || 28}% (${sys.storage_used_gb || 36} / ${sys.storage_total_gb || 128} GB)`;
+      if (sys.host_ip) setTextIfDiff(document.getElementById("topbar-net-ip"), sys.host_ip);
+      if (sys.uptime_str) {
+        setTextIfDiff(document.getElementById("topbar-uptime"), sys.uptime_str);
+        setTextIfDiff(document.getElementById("sidebar-uptime"), `Uptime: ${sys.uptime_str}`);
+      }
+      if (sys.cpu_percent != null) setTextIfDiff(document.getElementById("topbar-cpu"), `${sys.cpu_percent}%`);
+      if (sys.ram_percent != null) setTextIfDiff(document.getElementById("topbar-ram"), `${sys.ram_percent}%`);
+      if (sys.storage_percent != null) {
+        setTextIfDiff(document.getElementById("topbar-storage"), `${sys.storage_percent}% (${sys.storage_used_gb || 0} / ${sys.storage_total_gb || 0} GB)`);
+      }
       const radius = 25;
       const circumference = 2 * Math.PI * radius;
-      const cpuPct = sys.cpu_percent || 14;
-      const ramPct = sys.ram_percent || 38;
-      const stPct = sys.storage_percent || 28;
+      const cpuPct = sys.cpu_percent ?? 14;
+      const ramPct = sys.ram_percent ?? 38;
+      const stPct = sys.storage_percent ?? 28;
       const cpuBar = document.getElementById("gauge-bar-cpu");
-      if (cpuBar) cpuBar.style.strokeDashoffset = circumference - cpuPct / 100 * circumference;
-      const cpuTxt = document.getElementById("gauge-pct-cpu");
-      if (cpuTxt) cpuTxt.textContent = `${cpuPct}%`;
-      const ramBar = document.getElementById("gauge-bar-ram");
-      if (ramBar) ramBar.style.strokeDashoffset = circumference - ramPct / 100 * circumference;
-      const ramTxt = document.getElementById("gauge-pct-ram");
-      if (ramTxt) ramTxt.textContent = `${ramPct}%`;
-      const stBar = document.getElementById("gauge-bar-storage");
-      if (stBar) stBar.style.strokeDashoffset = circumference - stPct / 100 * circumference;
-      const stTxt = document.getElementById("gauge-pct-storage");
-      if (stTxt) stTxt.textContent = `${stPct}%`;
-      const rFooter = document.getElementById("dash-resources-footer");
-      if (rFooter) {
-        rFooter.innerHTML = `
-        <span>CPU: ${sys.cpu_used_cores || "1.4"} / ${sys.cpu_cores || "4"} Cores</span>
-        <span>RAM: ${sys.ram_used_gb || "1.5"} / ${sys.ram_total_gb || "4"} GB</span>
-        <span>Disk: ${sys.storage_used_gb || "36"} / ${sys.storage_total_gb || "128"} GB</span>
-      `;
+      if (cpuBar) {
+        const targetOffset = `${circumference - cpuPct / 100 * circumference}px`;
+        if (cpuBar.style.strokeDashoffset !== targetOffset) cpuBar.style.strokeDashoffset = targetOffset;
       }
+      setTextIfDiff(document.getElementById("gauge-pct-cpu"), `${cpuPct}%`);
+      const ramBar = document.getElementById("gauge-bar-ram");
+      if (ramBar) {
+        const targetOffset = `${circumference - ramPct / 100 * circumference}px`;
+        if (ramBar.style.strokeDashoffset !== targetOffset) ramBar.style.strokeDashoffset = targetOffset;
+      }
+      setTextIfDiff(document.getElementById("gauge-pct-ram"), `${ramPct}%`);
+      const stBar = document.getElementById("gauge-bar-storage");
+      if (stBar) {
+        const targetOffset = `${circumference - stPct / 100 * circumference}px`;
+        if (stBar.style.strokeDashoffset !== targetOffset) stBar.style.strokeDashoffset = targetOffset;
+      }
+      setTextIfDiff(document.getElementById("gauge-pct-storage"), `${stPct}%`);
       if (breakerRes) updateBreakerTilesSilently2(breakerRes);
     } catch (e) {
     }
@@ -1103,20 +1143,13 @@
     if (!breakerRes) return;
     const reading = breakerRes.reading || breakerRes;
     const dec = breakerRes.decoded || reading.decoded || (reading.voltage_v != null ? reading : {});
-    const vEl = document.getElementById("breaker-val-voltage");
-    if (vEl && dec.voltage_v != null) vEl.textContent = dec.voltage_v;
-    const cEl = document.getElementById("breaker-val-current");
-    if (cEl && dec.current_a != null) cEl.textContent = Number(dec.current_a).toFixed(2);
-    const pEl = document.getElementById("breaker-val-power");
-    if (pEl && dec.power_w != null) pEl.textContent = `${dec.power_w}`;
-    const eEl = document.getElementById("breaker-val-energy");
-    if (eEl && dec.total_energy_kwh != null) eEl.textContent = dec.total_energy_kwh;
-    const tEl = document.getElementById("breaker-val-temp");
-    if (tEl && dec.temperature_c != null) tEl.textContent = dec.temperature_c;
-    const fEl = document.getElementById("breaker-val-freq");
-    if (fEl && dec.frequency_hz != null) fEl.textContent = dec.frequency_hz;
-    const lEl = document.getElementById("breaker-val-leak");
-    if (lEl && dec.leakage_current_ma != null) lEl.textContent = dec.leakage_current_ma;
+    if (dec.voltage_v != null) setTextIfDiff(document.getElementById("breaker-val-voltage"), dec.voltage_v);
+    if (dec.current_a != null) setTextIfDiff(document.getElementById("breaker-val-current"), Number(dec.current_a).toFixed(2));
+    if (dec.power_w != null) setTextIfDiff(document.getElementById("breaker-val-power"), dec.power_w);
+    if (dec.total_energy_kwh != null) setTextIfDiff(document.getElementById("breaker-val-energy"), dec.total_energy_kwh);
+    if (dec.temperature_c != null) setTextIfDiff(document.getElementById("breaker-val-temp"), dec.temperature_c);
+    if (dec.frequency_hz != null) setTextIfDiff(document.getElementById("breaker-val-freq"), dec.frequency_hz);
+    if (dec.leakage_current_ma != null) setTextIfDiff(document.getElementById("breaker-val-leak"), dec.leakage_current_ma);
   }
   function updateOverviewInPlace(overviewRes, breakerRes, totalNodes, onlineNodes, totalRelays, activeRelays, totalHomes, totalRooms, automationsTotal, automationsEnabled) {
     const kpiDevices = document.getElementById("kpi-val-devices");
@@ -1138,7 +1171,7 @@
     (dashFleetNodes || []).forEach((n) => {
       updateNodeUiStatus(n.node_id, n.is_online, n.rssi);
     });
-    (dashFleetRelays2 || []).forEach((r) => {
+    (dashFleetRelays || []).forEach((r) => {
       updateRelayUiState(r.node_id, r.channel_id, Boolean(r.current_state));
     });
     const paginationEl = document.getElementById("dash-quick-relays-pagination");
@@ -1159,16 +1192,16 @@
         fetchWithAuth(`${API_BASE}/homes`).then((r) => r.json()).catch(() => ({ homes: [] }))
       ]);
       dashFleetNodes = Array.isArray(nodesRes) ? nodesRes : nodesRes.nodes || [];
-      dashFleetRelays2 = Array.isArray(relaysRes) ? relaysRes : relaysRes.relays || [];
+      dashFleetRelays = Array.isArray(relaysRes) ? relaysRes : relaysRes.relays || [];
       dashFleetHomes = homesRes.homes || [];
       fleetData.nodes = dashFleetNodes;
-      fleetData.relays = dashFleetRelays2;
+      fleetData.relays = dashFleetRelays;
       fleetData.homes = dashFleetHomes;
       const sys = overviewRes.system || {};
       const totalNodesCount = dashFleetNodes.length;
       const onlineNodesCount = dashFleetNodes.filter((n) => n.is_online).length;
-      const totalRelaysCount = dashFleetRelays2.length;
-      const activeRelaysCount = dashFleetRelays2.filter((r) => r.current_state).length;
+      const totalRelaysCount = dashFleetRelays.length;
+      const activeRelaysCount = dashFleetRelays.filter((r) => r.current_state).length;
       const totalHomesCount = dashFleetHomes.length;
       const totalRoomsCount = overviewRes.homes && overviewRes.homes.rooms || 8;
       const automationsTotal = overviewRes.automations && overviewRes.automations.total || 4;
@@ -1199,7 +1232,8 @@
         temperature_c: 34,
         frequency_hz: 50,
         leakage_current_ma: 0,
-        power_factor: 0.84,
+        leakage_threshold_ma: 30,
+        power_factor: 0.92,
         device_name: "Wi-Fi Smart Circuit Breaker (Mains Feeder)"
       };
       if (breakerRes && breakerRes.reading) {
@@ -1214,6 +1248,7 @@
         if (dec.temperature_c != null) breakerTelemetry.temperature_c = dec.temperature_c;
         if (dec.frequency_hz != null) breakerTelemetry.frequency_hz = dec.frequency_hz;
         if (dec.leakage_current_ma != null) breakerTelemetry.leakage_current_ma = dec.leakage_current_ma;
+        if (dec.leakage_threshold_ma != null) breakerTelemetry.leakage_threshold_ma = dec.leakage_threshold_ma;
         if (dec.power_factor != null) breakerTelemetry.power_factor = dec.power_factor;
         if (breakerRes.config && breakerRes.config.device_name) breakerTelemetry.device_name = breakerRes.config.device_name;
       }
@@ -1449,10 +1484,10 @@
                 <span class="breaker-sensor-label">Earth Leakage</span>
               </div>
               <div class="breaker-sensor-value-wrap">
-                <span class="breaker-sensor-value" id="breaker-val-leak" style="color: #10b981;">${breakerTelemetry.leakage_current_ma}</span>
+                <span class="breaker-sensor-value" id="breaker-val-leak" style="color: ${(breakerTelemetry.leakage_current_ma || 0) > 0 ? "#f59e0b" : "#10b981"};">${breakerTelemetry.leakage_current_ma}</span>
                 <span class="breaker-sensor-unit">mA</span>
               </div>
-              <div class="breaker-sensor-sub">Trip Limit: 200 mA (Safe)</div>
+              <div class="breaker-sensor-sub">Trip Limit: ${breakerTelemetry.leakage_threshold_ma || 30} mA (${(breakerTelemetry.leakage_current_ma || 0) === 0 ? "Safe" : "Residual Draw"})</div>
             </div>
           </div>
 
@@ -1821,6 +1856,7 @@
       renderDashLogs,
       renderQuickRelaysGridHtml,
       renderQuickRelaysPaginationHtml,
+      setTextIfDiff,
       toggleDashLogPause,
       toggleRealQuickRelay: toggleRealQuickRelay2,
       updateBreakerTilesSilently: updateBreakerTilesSilently2,
@@ -1830,7 +1866,7 @@
     });
   }
 
-  // relay-server/web/js/features/devices/devices.js
+  // web/js/features/devices/devices.js
   var allFleetNodes = [];
   var nodeFilterKeyword = "";
   var nodeFilterStatus = "all";
@@ -1841,117 +1877,132 @@
   var nodeSortBy = "name";
   async function loadNodes2() {
     const container = document.getElementById("content-area");
+    if (allFleetNodes && allFleetNodes.length > 0) {
+      renderDevicesView(container, allFleetNodes, fleetData.homes || [], fleetData.rooms || [], fleetData.deletedNodes || []);
+    }
     try {
-      const res = await fetchWithAuth(`${API_BASE}/nodes`);
-      const data = await res.json();
+      const [nodesRes, homesRes, roomsRes, deletedRes] = await Promise.all([
+        fetchWithAuth(`${API_BASE}/nodes`),
+        fetchWithAuth(`${API_BASE}/homes`).catch(() => ({ json: () => ({ homes: [] }) })),
+        fetchWithAuth(`${API_BASE}/rooms`).catch(() => ({ json: () => ({ rooms: [] }) })),
+        fetchWithAuth(`${API_BASE}/nodes/deleted`).catch(() => ({ json: () => ({ deletedNodes: [] }) }))
+      ]);
+      const data = await nodesRes.json();
       allFleetNodes = Array.isArray(data) ? data : data.nodes || [];
       fleetData.nodes = allFleetNodes;
-      const [homesRes, roomsRes] = await Promise.all([
-        fetchWithAuth(`${API_BASE}/homes`).catch(() => ({ json: () => ({ homes: [] }) })),
-        fetchWithAuth(`${API_BASE}/rooms`).catch(() => ({ json: () => ({ rooms: [] }) }))
-      ]);
       const homesData = await homesRes.json();
       const roomsData = await roomsRes.json();
+      const deletedData = await deletedRes.json().catch(() => ({ deletedNodes: [] }));
       const homesList = homesData.homes || [];
       const roomsList = roomsData.rooms || [];
+      const deletedNodesList = deletedData.deletedNodes || [];
       fleetData.homes = homesList;
       fleetData.rooms = roomsList;
-      const onlineCount = allFleetNodes.filter((n) => n.is_online).length;
-      const offlineCount = allFleetNodes.length - onlineCount;
-      container.innerHTML = `
-      <div class="devices-view-wrap">
-        <!-- Topbar actions -->
-        <div class="devices-topbar-actions">
-          <div>
-            <h2 style="font-size: 19px; font-weight: 700; color: #ffffff; margin: 0;">Devices</h2>
-            <p style="font-size: 12px; color: #94a3b8; margin: 3px 0 0 0;">Manage all ESP devices (ESP01 / ESP8266 / ESP32 / Tuya)</p>
-          </div>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-            <button class="btn-action-neutral" onclick="handleBatchPingFleet()">\u{1F4F6} Ping Fleet</button>
-            <button class="btn-action-neutral" onclick="handleBatchSyncFleetPins()">\u{1F504} Sync Pins</button>
-            <button class="btn-add-primary" onclick="showAddNodeModal()">
-              <span>+ Add Device</span>
-            </button>
-          </div>
+      fleetData.deletedNodes = deletedNodesList;
+      renderDevicesView(container, allFleetNodes, homesList, roomsList, deletedNodesList);
+    } catch (err) {
+      if (!allFleetNodes || allFleetNodes.length === 0) {
+        container.innerHTML = `<div style="color: var(--accent-red); padding: 20px;">Error loading devices: ${err.message}</div>`;
+      }
+    }
+  }
+  function renderDevicesView(container, nodesList, homesList, roomsList, deletedNodesList) {
+    const onlineCount = nodesList.filter((n) => n.is_online).length;
+    const offlineCount = nodesList.length - onlineCount;
+    container.innerHTML = `
+    <div class="devices-view-wrap">
+      <!-- Topbar actions -->
+      <div class="devices-topbar-actions">
+        <div>
+          <h2 style="font-size: 19px; font-weight: 700; color: #ffffff; margin: 0;">Devices</h2>
+          <p style="font-size: 12px; color: #94a3b8; margin: 3px 0 0 0;">Manage all ESP devices (ESP01 / ESP8266 / ESP32 / Tuya)</p>
         </div>
-
-        <!-- Enhanced Multi-Filter Bar -->
-        <div class="nodes-multifilter-container">
-          <div class="nodes-filter-row">
-            <div class="devices-search-box" style="flex: 1; min-width: 240px;">
-              <span style="font-size: 13px; color: #64748b;">\u{1F50D}</span>
-              <input type="text" id="device-search-input" class="devices-search-input" 
-                placeholder="Search device (name, IP, MAC, room, hardware)..." 
-                value="${escapeHtml(nodeFilterKeyword)}"
-                oninput="handleEnhancedNodeSearch(this.value)">
-            </div>
-
-            <select class="filter-select-enhanced" onchange="handleNodeStatusFilter(this.value)">
-              <option value="all" ${nodeFilterStatus === "all" ? "selected" : ""}>Status: All (${allFleetNodes.length})</option>
-              <option value="online" ${nodeFilterStatus === "online" ? "selected" : ""}>\u25CF Online (${onlineCount})</option>
-              <option value="offline" ${nodeFilterStatus === "offline" ? "selected" : ""}>\u25CB Offline (${offlineCount})</option>
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeHwFilter(this.value)">
-              <option value="all" ${nodeFilterHw === "all" ? "selected" : ""}>Hardware: All</option>
-              <option value="esp8266" ${nodeFilterHw === "esp8266" ? "selected" : ""}>ESP8266</option>
-              <option value="esp-01" ${nodeFilterHw === "esp-01" ? "selected" : ""}>ESP-01</option>
-              <option value="esp32" ${nodeFilterHw === "esp32" ? "selected" : ""}>ESP32</option>
-              <option value="tuya" ${nodeFilterHw === "tuya" ? "selected" : ""}>Smart Breaker</option>
-              <option value="sensor" ${nodeFilterHw === "sensor" ? "selected" : ""}>Sensors</option>
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeHomeFilter(this.value)">
-              <option value="all" ${nodeFilterHome === "all" ? "selected" : ""}>Home: All Homes</option>
-              ${homesList.map((h) => `<option value="${h.id}" ${nodeFilterHome == h.id ? "selected" : ""}>${escapeHtml(h.name)}</option>`).join("")}
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeRoomFilter(this.value)">
-              <option value="all" ${nodeFilterRoom === "all" ? "selected" : ""}>Room: All Rooms</option>
-              ${roomsList.map((r) => `<option value="${escapeHtml(r.name)}" ${nodeFilterRoom === r.name ? "selected" : ""}>${escapeHtml(r.name)}</option>`).join("")}
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeSignalFilter(this.value)">
-              <option value="all" ${nodeFilterSignal === "all" ? "selected" : ""}>Signal: All</option>
-              <option value="strong" ${nodeFilterSignal === "strong" ? "selected" : ""}>\u{1F4F6} Strong (&ge; -60 dBm)</option>
-              <option value="medium" ${nodeFilterSignal === "medium" ? "selected" : ""}>\u{1F4F6} Medium (-61 to -75 dBm)</option>
-              <option value="weak" ${nodeFilterSignal === "weak" ? "selected" : ""}>\u{1F4F6} Weak (&lt; -75 dBm)</option>
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeSort(this.value)">
-              <option value="name" ${nodeSortBy === "name" ? "selected" : ""}>Sort: Name</option>
-              <option value="ip" ${nodeSortBy === "ip" ? "selected" : ""}>Sort: IP Address</option>
-              <option value="signal" ${nodeSortBy === "signal" ? "selected" : ""}>Sort: Signal Strength</option>
-              <option value="status" ${nodeSortBy === "status" ? "selected" : ""}>Sort: Status</option>
-            </select>
-          </div>
-        </div>
-
-        <!-- Table View -->
-        <div class="devices-table-wrap">
-          <table class="devices-table">
-            <thead>
-              <tr>
-                <th style="width: 40px;">#</th>
-                <th>Device Name</th>
-                <th>Type</th>
-                <th>IP Address (Click to Visit)</th>
-                <th>Room / Home</th>
-                <th>Signal</th>
-                <th>Status</th>
-                <th style="text-align: right; width: 170px;">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="devices-table-body">
-              ${renderDevicesRows(getFilteredNodesList())}
-            </tbody>
-          </table>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button class="btn-action-neutral" onclick="handleBatchPingFleet()">\u{1F4F6} Ping Fleet</button>
+          <button class="btn-action-neutral" onclick="handleBatchSyncFleetPins()">\u{1F504} Sync Pins</button>
+          <button class="btn-action-neutral" onclick="showDeletedNodesModal()" title="View and restore removed devices">
+            \u{1F5D1}\uFE0F Deleted Devices ${deletedNodesList && deletedNodesList.length > 0 ? `<span style="background: #ef4444; color: #fff; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 10px; margin-left: 4px;">${deletedNodesList.length}</span>` : ""}
+          </button>
+          <button class="btn-add-primary" onclick="showAddNodeModal()">
+            <span>+ Add Device</span>
+          </button>
         </div>
       </div>
-    `;
-    } catch (err) {
-      container.innerHTML = `<div style="color: var(--accent-red); padding: 20px;">Error loading devices: ${err.message}</div>`;
-    }
+
+      <!-- Enhanced Multi-Filter Bar -->
+      <div class="nodes-multifilter-container">
+        <div class="nodes-filter-row">
+          <div class="devices-search-box" style="flex: 1; min-width: 240px;">
+            <span style="font-size: 13px; color: #64748b;">\u{1F50D}</span>
+            <input type="text" id="device-search-input" class="devices-search-input" 
+              placeholder="Search device (name, IP, MAC, room, hardware)..." 
+              value="${escapeHtml(nodeFilterKeyword)}"
+              oninput="handleEnhancedNodeSearch(this.value)">
+          </div>
+
+          <select class="filter-select-enhanced" onchange="handleNodeStatusFilter(this.value)">
+            <option value="all" ${nodeFilterStatus === "all" ? "selected" : ""}>Status: All (${nodesList.length})</option>
+            <option value="online" ${nodeFilterStatus === "online" ? "selected" : ""}>\u25CF Online (${onlineCount})</option>
+            <option value="offline" ${nodeFilterStatus === "offline" ? "selected" : ""}>\u25CB Offline (${offlineCount})</option>
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeHwFilter(this.value)">
+            <option value="all" ${nodeFilterHw === "all" ? "selected" : ""}>Hardware: All</option>
+            <option value="esp8266" ${nodeFilterHw === "esp8266" ? "selected" : ""}>ESP8266</option>
+            <option value="esp-01" ${nodeFilterHw === "esp-01" ? "selected" : ""}>ESP-01</option>
+            <option value="esp32" ${nodeFilterHw === "esp32" ? "selected" : ""}>ESP32</option>
+            <option value="tuya" ${nodeFilterHw === "tuya" ? "selected" : ""}>Smart Breaker</option>
+            <option value="sensor" ${nodeFilterHw === "sensor" ? "selected" : ""}>Sensors</option>
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeHomeFilter(this.value)">
+            <option value="all" ${nodeFilterHome === "all" ? "selected" : ""}>Home: All Homes</option>
+            ${(homesList || []).map((h) => `<option value="${h.id}" ${nodeFilterHome == h.id ? "selected" : ""}>${escapeHtml(h.name)}</option>`).join("")}
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeRoomFilter(this.value)">
+            <option value="all" ${nodeFilterRoom === "all" ? "selected" : ""}>Room: All Rooms</option>
+            ${(roomsList || []).map((r) => `<option value="${escapeHtml(r.name)}" ${nodeFilterRoom === r.name ? "selected" : ""}>${escapeHtml(r.name)}</option>`).join("")}
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeSignalFilter(this.value)">
+            <option value="all" ${nodeFilterSignal === "all" ? "selected" : ""}>Signal: All</option>
+            <option value="strong" ${nodeFilterSignal === "strong" ? "selected" : ""}>\u{1F4F6} Strong (&ge; -60 dBm)</option>
+            <option value="medium" ${nodeFilterSignal === "medium" ? "selected" : ""}>\u{1F4F6} Medium (-61 to -75 dBm)</option>
+            <option value="weak" ${nodeFilterSignal === "weak" ? "selected" : ""}>\u{1F4F6} Weak (&lt; -75 dBm)</option>
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeSort(this.value)">
+            <option value="name" ${nodeSortBy === "name" ? "selected" : ""}>Sort: Name</option>
+            <option value="ip" ${nodeSortBy === "ip" ? "selected" : ""}>Sort: IP Address</option>
+            <option value="signal" ${nodeSortBy === "signal" ? "selected" : ""}>Sort: Signal Strength</option>
+            <option value="status" ${nodeSortBy === "status" ? "selected" : ""}>Sort: Status</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Table View -->
+      <div class="devices-table-wrap">
+        <table class="devices-table">
+          <thead>
+            <tr>
+              <th style="width: 40px;">#</th>
+              <th>Device Name</th>
+              <th>Type</th>
+              <th>IP Address (Click to Visit)</th>
+              <th>Room / Home</th>
+              <th>Signal</th>
+              <th>Status</th>
+              <th style="text-align: right; width: 170px;">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="devices-table-body">
+            ${renderDevicesRows(getFilteredNodesList())}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
   }
   function getFilteredNodesList() {
     let list = allFleetNodes.slice();
@@ -2090,6 +2141,7 @@
               <button class="btn-action-icon" title="IR Remote & Code Learner" onclick="showNodeIrModal('${n.node_id}')">\u{1F4E1}</button>
             ` : ""}
             <button class="btn-action-icon" title="Ping Device" onclick="pingNode('${n.node_id}')">\u26A1</button>
+            <button class="btn-action-icon" style="color: #ef4444; border-color: rgba(239, 68, 68, 0.4); background: rgba(239, 68, 68, 0.1);" title="Delete Device from Fleet" onclick="confirmDeleteNode('${n.node_id}', '${escapeHtml(n.name || n.node_id)}')">\u{1F5D1}\uFE0F</button>
           </div>
         </td>
       </tr>
@@ -2206,6 +2258,11 @@
 
       <div id="add-node-status-box" style="display: none; font-size: 12.5px; padding: 10px; border-radius: 6px; margin-bottom: 14px;"></div>
 
+      <div style="margin-bottom: 14px; padding: 10px 12px; background: rgba(56, 189, 248, 0.08); border: 1px dashed rgba(56, 189, 248, 0.3); border-radius: 8px; font-size: 12px; color: #94a3b8; display: flex; justify-content: space-between; align-items: center;">
+        <span>\u{1F4A1} Need to restore a previously removed device?</span>
+        <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 10px; background: #1e293b; color: #38bdf8;" onclick="closeModal(); showDeletedNodesModal();">View Deleted Devices</button>
+      </div>
+
       <div style="display: flex; justify-content: flex-end; gap: 10px; padding-top: 14px; border-top: 1px solid #1e293b;">
         <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
         <button class="btn-save-settings" id="btn-submit-add-node" onclick="submitAddNode()">Probe & Register Node</button>
@@ -2279,6 +2336,147 @@
     }
   }
   window.submitAddNode = submitAddNode;
+  async function confirmDeleteNode(nodeId, nodeName) {
+    const displayName = nodeName || nodeId;
+    const ok = confirm(`Are you sure you want to delete device "${displayName}" (${nodeId}) from the fleet?
+
+\u2022 This will remove the device, its associated relay channels, and telemetry from the Relay Server.
+\u2022 If required in the future, you can easily re-add it using "+ Add Device".
+
+Proceed with deletion?`);
+    if (!ok) return;
+    try {
+      const res = await fetchWithAuth(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}`, {
+        method: "DELETE"
+      });
+      const result = await res.json();
+      if (result.success !== false) {
+        if (typeof showToast === "function") {
+          showToast(`Device "${displayName}" successfully removed from fleet`, "success", "DEVICES", "Device Deleted");
+        } else {
+          alert(`Device "${displayName}" successfully removed from fleet.`);
+        }
+        if (typeof fleetData !== "undefined" && fleetData.nodes) {
+          fleetData.nodes = fleetData.nodes.filter((n) => n.node_id !== nodeId);
+        }
+        if (typeof allFleetNodes !== "undefined") {
+          allFleetNodes = allFleetNodes.filter((n) => n.node_id !== nodeId);
+        }
+        if (typeof dashFleetNodes !== "undefined") {
+          dashFleetNodes = dashFleetNodes.filter((n) => n.node_id !== nodeId);
+        }
+        if (typeof fleetData !== "undefined" && fleetData.relays) {
+          fleetData.relays = fleetData.relays.filter((r) => r.node_id !== nodeId);
+        }
+        if (typeof dashFleetRelays !== "undefined") {
+          dashFleetRelays = dashFleetRelays.filter((r) => r.node_id !== nodeId);
+        }
+        closeModal();
+        loadNodes2();
+        if (typeof loadRelays === "function") loadRelays();
+        if (typeof loadOverview === "function") loadOverview();
+      } else {
+        alert("Failed to delete device: " + (result.error || result.message || "Unknown error"));
+      }
+    } catch (err) {
+      alert("Error deleting device: " + err.message);
+    }
+  }
+  window.confirmDeleteNode = confirmDeleteNode;
+  async function showDeletedNodesModal() {
+    let deletedList = [];
+    try {
+      const res = await fetchWithAuth(`${API_BASE}/nodes/deleted`);
+      const data = await res.json();
+      deletedList = data.deletedNodes || [];
+    } catch (err) {
+      console.error("Failed to load deleted nodes:", err);
+    }
+    const nowEpoch = Date.now() / 1e3;
+    const html = `
+    <div class="modal-content" style="max-width: 680px; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; padding: 24px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+      <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #1e293b; padding-bottom: 12px; margin-bottom: 16px;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <h3 style="margin: 0; color: #fff; font-size: 17px;">\u{1F5D1}\uFE0F Deleted & Inactive Devices</h3>
+          <span style="background: rgba(239, 68, 68, 0.2); color: #ef4444; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 10px;">${deletedList.length} Archived</span>
+        </div>
+        <button class="btn btn-secondary" style="padding: 4px 8px;" onclick="closeModal()">&times;</button>
+      </div>
+
+      <p style="font-size: 12.5px; color: #94a3b8; margin: 0 0 16px 0; line-height: 1.5;">
+        These devices were previously removed from the fleet. Their telemetry is ignored so they do not auto-reconnect. 
+        You can re-add or restore any device below at any time to bring it back into the active fleet.
+      </p>
+
+      ${deletedList.length === 0 ? `
+        <div style="text-align: center; padding: 40px 20px; color: #64748b; background: rgba(30, 41, 59, 0.4); border-radius: 10px; border: 1px dashed #334155;">
+          <div style="font-size: 32px; margin-bottom: 10px;">\u2728</div>
+          <div style="font-weight: 600; color: #94a3b8; margin-bottom: 4px;">No Deleted Devices</div>
+          <div style="font-size: 12px;">All discovered fleet nodes are currently active.</div>
+        </div>
+      ` : `
+        <div style="max-height: 380px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px;">
+          ${deletedList.map((item) => {
+      const isAliveOnLan = item.last_seen_epoch && nowEpoch - item.last_seen_epoch < 90;
+      const deletedDateStr = item.deleted_at ? new Date(item.deleted_at * 1e3).toLocaleString() : "Recently";
+      return `
+              <div style="background: rgba(30, 41, 59, 0.6); border: 1px solid #1e293b; border-radius: 10px; padding: 14px; display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+                <div style="flex: 1;">
+                  <div style="display: flex; align-items: center; gap: 8px;">
+                    <span style="font-weight: 600; color: #ffffff; font-size: 14px;">${escapeHtml(item.name || item.node_id)}</span>
+                    <span style="font-size: 10px; font-weight: 600; background: #334155; color: #cbd5e1; padding: 2px 6px; border-radius: 4px;">${escapeHtml(item.hardware_type || "ESP8266")}</span>
+                  </div>
+                  <div style="font-size: 11.5px; color: #64748b; font-family: monospace; margin-top: 3px;">
+                    ${escapeHtml(item.node_id)} ${item.ip_address ? `\u2022 IP: ${escapeHtml(item.ip_address)}` : ""}
+                  </div>
+                  <div style="display: flex; align-items: center; gap: 12px; margin-top: 6px; font-size: 11.5px;">
+                    <span style="color: #94a3b8;">Removed: ${deletedDateStr}</span>
+                    ${isAliveOnLan ? `
+                      <span style="color: #10b981; font-weight: 600;">\u25CF Active on LAN (Heard recently)</span>
+                    ` : `
+                      <span style="color: #64748b;">\u25CB Offline</span>
+                    `}
+                  </div>
+                </div>
+                <div>
+                  <button class="btn btn-primary" style="background: #10b981; color: #ffffff; border: none; font-size: 12px; font-weight: 600; padding: 7px 14px; border-radius: 6px; cursor: pointer; display: flex; align-items: center; gap: 6px;" onclick="restoreDeletedNode('${item.node_id}', '${escapeHtml(item.name || item.node_id)}')">
+                    <span>\u2795 Re-Add Device</span>
+                  </button>
+                </div>
+              </div>
+            `;
+    }).join("")}
+        </div>
+      `}
+
+      <div style="display: flex; justify-content: flex-end; padding-top: 16px; margin-top: 16px; border-top: 1px solid #1e293b;">
+        <button class="btn btn-secondary" onclick="closeModal()">Close</button>
+      </div>
+    </div>
+  `;
+    openModal(html);
+  }
+  window.showDeletedNodesModal = showDeletedNodesModal;
+  async function restoreDeletedNode(nodeId, nodeName) {
+    const displayName = nodeName || nodeId;
+    try {
+      const res = await fetchWithAuth(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}/restore`, {
+        method: "POST"
+      });
+      const result = await res.json();
+      if (result.success) {
+        alert(result.message || `Device '${displayName}' restored to active fleet!`);
+        closeModal();
+        loadNodes2();
+        if (typeof loadRelays === "function") loadRelays();
+      } else {
+        alert("Error restoring device: " + (result.error || "Unknown error"));
+      }
+    } catch (err) {
+      alert("Request failed: " + err.message);
+    }
+  }
+  window.restoreDeletedNode = restoreDeletedNode;
   async function showAssignNodeModal(nodeId) {
     try {
       const [homesRes, roomsRes] = await Promise.all([
@@ -2458,9 +2656,12 @@
         </div>
       </div>
 
-      <div style="display: flex; justify-content: flex-end; gap: 10px; padding-top: 14px; border-top: 1px solid #1e293b;">
-        <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
-        <button class="btn-save-settings" onclick="saveNodeSettings('${nodeId}')">Save Changes</button>
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-top: 14px; border-top: 1px solid #1e293b;">
+        <button type="button" class="btn btn-danger" style="background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.4); color: #ef4444; padding: 6px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer;" onclick="confirmDeleteNode('${nodeId}', '${escapeHtml(node.name || nodeId)}')">\u{1F5D1}\uFE0F Delete Device</button>
+        <div style="display: flex; gap: 10px;">
+          <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+          <button class="btn-save-settings" onclick="saveNodeSettings('${nodeId}')">Save Changes</button>
+        </div>
       </div>
     </div>
   `;
@@ -2503,15 +2704,24 @@
   window.saveNodeSettings = saveNodeSettings;
   async function showNodeInfoModal(nodeId) {
     let node = (fleetData.nodes || []).find((n) => n.node_id === nodeId) || { node_id: nodeId };
+    let channels = (fleetData.relays || []).filter((r) => r.node_id === nodeId);
     try {
       const res = await fetchWithAuth(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}`);
       if (res.ok) {
         const data = await res.json();
         if (data.node) node = { ...node, ...data.node };
+        else node = { ...node, ...data };
+        if (Array.isArray(data.relays) && data.relays.length > 0) {
+          channels = data.relays;
+        } else if (Array.isArray(data.channels) && data.channels.length > 0) {
+          channels = data.channels;
+        }
       }
     } catch (e) {
     }
-    const channels = (fleetData.relays || []).filter((r) => r.node_id === nodeId);
+    if (channels.length === 0 && Array.isArray(node.channels) && node.channels.length > 0) {
+      channels = node.channels;
+    }
     const isOnline = Boolean(node.is_online);
     const nodeIp = node.ip_address || node.ip || "";
     const isBreaker = nodeId.includes("30487D") || (node.hardware_type || "").includes("Breaker");
@@ -2602,23 +2812,27 @@
             </tr>
           </thead>
           <tbody>
-            ${channels.length === 0 ? '<tr><td colspan="5" style="padding: 12px; text-align: center; color: #64748b;">No channels configured.</td></tr>' : channels.map((c) => `
+            ${channels.length === 0 ? '<tr><td colspan="5" style="padding: 12px; text-align: center; color: #64748b;">No channels configured.</td></tr>' : channels.map((c) => {
+      const chNum = c.channel_id != null ? c.channel_id : c.id;
+      const isChOn = c.current_state === 1 || c.state === true || c.state === 1;
+      return `
               <tr style="border-bottom: 1px solid rgba(255,255,255,0.03);">
-                <td style="padding: 8px 12px; color: #38bdf8; font-weight: 600;">CH${c.channel_id}</td>
+                <td style="padding: 8px 12px; color: #38bdf8; font-weight: 600;">CH${chNum}</td>
                 <td style="padding: 8px 12px; color: #fff;">${escapeHtml(c.name)}</td>
-                <td style="padding: 8px 12px;"><span class="gpio-badge">GPIO ${c.pin != null ? c.pin : c.channel_id}</span></td>
+                <td style="padding: 8px 12px;"><span class="gpio-badge">GPIO ${c.pin != null ? c.pin : chNum}</span></td>
                 <td style="padding: 8px 12px;">
-                  <span style="color: ${c.current_state ? "#10b981" : "#ef4444"}; font-weight: 600;">
-                    ${c.current_state ? "ON" : "OFF"}
+                  <span style="color: ${isChOn ? "#10b981" : "#ef4444"}; font-weight: 600;">
+                    ${isChOn ? "ON" : "OFF"}
                   </span>
                 </td>
                 <td style="padding: 8px 12px; text-align: right;">
-                  <button class="btn btn-secondary" style="font-size: 11px; padding: 2px 8px;" onclick="toggleRelay('${c.node_id}', ${c.channel_id}, ${!c.current_state}); setTimeout(() => showNodeInfoModal('${nodeId}'), 300);">
+                  <button class="btn btn-secondary" style="font-size: 11px; padding: 2px 8px;" onclick="toggleRelay('${c.node_id || nodeId}', ${chNum}, ${!isChOn}); setTimeout(() => showNodeInfoModal('${nodeId}'), 300);">
                     Toggle
                   </button>
                 </td>
               </tr>
-            `).join("")}
+            `;
+    }).join("")}
           </tbody>
         </table>
       </div>
@@ -2635,6 +2849,7 @@
             <button class="btn-neutral-action" style="color: #38bdf8; border-color: rgba(56,189,248,0.3);" onclick="showNodeLogsModal('${node.node_id}')">\u{1F4DC} Hardware Logs</button>
             <button class="btn-neutral-action" style="color: #a78bfa; border-color: rgba(167,139,250,0.3);" onclick="showNodeIrModal('${node.node_id}')">\u{1F4E1} IR Remote</button>
           ` : ""}
+          <button class="btn-neutral-action" style="color: #ef4444; border-color: rgba(239,68,68,0.4); background: rgba(239,68,68,0.1);" onclick="closeModal(); confirmDeleteNode('${node.node_id}', '${escapeHtml(node.name || node.node_id)}')">\u{1F5D1}\uFE0F Delete</button>
         </div>
         <button class="btn btn-primary" onclick="closeModal()">Close</button>
       </div>
@@ -2756,7 +2971,6 @@ PCF8574 Expander Detected: ${data.pcfDetected ? "YES (" + data.pcfAddress + ")" 
     }
   }
   var irTrainingTimer = null;
-  var capturedIrData2 = null;
   function stopIrTrainingTimer2() {
     if (irTrainingTimer) {
       clearInterval(irTrainingTimer);
@@ -2863,7 +3077,7 @@ Code: ${code} (${bits} bits)`);
   }
   async function handleStartIrTraining(nodeId) {
     stopIrTrainingTimer2();
-    capturedIrData2 = null;
+    capturedIrData = null;
     const statusBox = document.getElementById("ir-train-status-box");
     const saveContainer = document.getElementById("ir-save-container");
     const btnStart = document.getElementById("btn-start-ir-train");
@@ -2892,7 +3106,7 @@ Code: ${code} (${bits} bits)`);
           if (pollData.captured || pollData.code) {
             stopIrTrainingTimer2();
             if (btnStart) btnStart.disabled = false;
-            capturedIrData2 = {
+            capturedIrData = {
               protocol: pollData.protocol || "NEC",
               code: pollData.code || pollData.hexCode,
               bits: pollData.bits || 32
@@ -2900,7 +3114,7 @@ Code: ${code} (${bits} bits)`);
             if (statusBox) {
               statusBox.innerHTML = `
               <div style="color: #10b981; font-weight: 600; font-size: 13px;">\u2705 IR Code Captured!</div>
-              <div style="font-family: monospace; color: #fff; font-size: 14px; margin-top: 4px;">${escapeHtml(capturedIrData2.code)} <span style="font-size: 11px; color: #38bdf8;">(${capturedIrData2.protocol}, ${capturedIrData2.bits} bits)</span></div>
+              <div style="font-family: monospace; color: #fff; font-size: 14px; margin-top: 4px;">${escapeHtml(capturedIrData.code)} <span style="font-size: 11px; color: #38bdf8;">(${capturedIrData.protocol}, ${capturedIrData.bits} bits)</span></div>
             `;
             }
             if (saveContainer) saveContainer.style.display = "flex";
@@ -2925,7 +3139,7 @@ Code: ${code} (${bits} bits)`);
     }
   }
   async function handleSaveLearnedButton(nodeId) {
-    if (!capturedIrData2) {
+    if (!capturedIrData) {
       alert("No captured IR code to save.");
       return;
     }
@@ -2938,9 +3152,9 @@ Code: ${code} (${bits} bits)`);
       const payload = {
         remoteName: "Virtual Remote",
         buttonName: btnName,
-        protocol: capturedIrData2.protocol,
-        code: capturedIrData2.code,
-        bits: capturedIrData2.bits
+        protocol: capturedIrData.protocol,
+        code: capturedIrData.code,
+        bits: capturedIrData.bits
       };
       const res = await fetchWithAuth(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}/ir/remotes/save`, {
         method: "POST",
@@ -2951,7 +3165,7 @@ Code: ${code} (${bits} bits)`);
       if (!res.ok || !data.success) throw new Error(data.error || "Failed to save button");
       alert(`Button '${btnName}' saved successfully to microcontroller!`);
       document.getElementById("ir-save-container").style.display = "none";
-      capturedIrData2 = null;
+      capturedIrData = null;
       await loadSavedIrRemotes(nodeId);
     } catch (err) {
       alert("Save button error: " + err.message);
@@ -3025,6 +3239,36 @@ Code: ${code} (${bits} bits)`);
   function handleNodeDiagnostics(nodeId) {
     showNodeInfoModal(nodeId);
   }
+  async function pingNode(nodeId) {
+    if (!nodeId) return;
+    try {
+      const res = await fetchWithAuth(`${API_BASE}/nodes/${nodeId}/ping`, { method: "POST" });
+      const data = await res.json();
+      if (data.success) {
+        if (typeof showToast === "function") {
+          showToast({ title: "\u26A1 Node Ping Response", message: data.message || `Node ${nodeId} responded to ping`, severity: "SUCCESS" });
+        } else {
+          alert(data.message || `Node ${nodeId} responded to ping`);
+        }
+        if (currentView === "nodes") loadNodes2();
+        else if (currentView === "relays") loadRelays();
+        else if (currentView === "overview") updateOverviewTelemetrySilently();
+      } else {
+        const errMsg = data.message || data.error || "Node unreachable";
+        if (typeof showToast === "function") {
+          showToast({ title: "\u26A1 Node Unreachable", message: errMsg, severity: "WARNING" });
+        } else {
+          alert(`Node unreachable: ${errMsg}`);
+        }
+      }
+    } catch (err) {
+      if (typeof showToast === "function") {
+        showToast({ title: "\u26A1 Ping Error", message: err.message, severity: "ERROR" });
+      } else {
+        alert(`Ping error: ${err.message}`);
+      }
+    }
+  }
   async function handleBatchPingFleet() {
     try {
       const res = await fetchWithAuth(`${API_BASE}/nodes/batch-ping`, { method: "POST" });
@@ -3047,6 +3291,7 @@ Code: ${code} (${bits} bits)`);
   if (typeof window !== "undefined") {
     Object.assign(window, {
       blastSavedIrButton,
+      confirmDeleteNode,
       getFilteredNodesList,
       getRoomOptionsForHomeHtml,
       handleAutoProvisionPcf,
@@ -3072,11 +3317,15 @@ Code: ${code} (${bits} bits)`);
       onAddNodeHomeChange,
       onAssignNodeHomeChange,
       onNodeConfigHomeChange,
+      pingNode,
       refreshNodeLogs,
       renderDevicesRows,
+      renderDevicesView,
+      restoreDeletedNode,
       saveNodeSettings,
       showAddNodeModal,
       showAssignNodeModal,
+      showDeletedNodesModal,
       showNodeInfoModal,
       showNodeIrModal,
       showNodeLogsModal,
@@ -3088,7 +3337,7 @@ Code: ${code} (${bits} bits)`);
     });
   }
 
-  // relay-server/web/js/features/relays/relays.js
+  // web/js/features/relays/relays.js
   var currentRelaySubTab = "device";
   var relayCategoryFilter = "all";
   var relaySearchKeyword = "";
@@ -4487,17 +4736,13 @@ Code: ${code} (${bits} bits)`);
     });
   }
 
-  // relay-server/web/js/features/rooms-homes/rooms-homes.js
+  // web/js/features/rooms-homes/rooms-homes.js
   var currentRoomsHomesSubTab = "rooms";
   var selectedRoomHomeFilter = "all";
-  var activeViewingRoomId2 = null;
   var isRoomLayoutEditMode = false;
   var roomStageAngle = -42;
   var currentRoomViewMode = "2d";
-  var cachedRoomsList2 = [];
-  var cachedHomesList2 = [];
   var cachedNodesList = [];
-  var cachedRelaysList2 = [];
   async function loadRoomsAndHomes() {
     const container = document.getElementById("content-area");
     try {
@@ -4511,27 +4756,27 @@ Code: ${code} (${bits} bits)`);
       const roomsData = await roomsRes.json();
       const nodesData = await nodesRes.json();
       const relaysData = await relaysRes.json();
-      cachedHomesList2 = homesData.homes || [];
-      cachedRoomsList2 = roomsData.rooms || [];
+      cachedHomesList = homesData.homes || [];
+      cachedRoomsList = roomsData.rooms || [];
       cachedNodesList = Array.isArray(nodesData) ? nodesData : nodesData.nodes || [];
-      cachedRelaysList2 = Array.isArray(relaysData) ? relaysData : relaysData.relays || [];
-      cachedHomes = cachedHomesList2;
-      cachedRooms = cachedRoomsList2;
-      renderRoomsAndHomesView(cachedHomesList2, cachedRoomsList2, cachedNodesList, cachedRelaysList2);
+      cachedRelaysList = Array.isArray(relaysData) ? relaysData : relaysData.relays || [];
+      cachedHomes = cachedHomesList;
+      cachedRooms = cachedRoomsList;
+      renderRoomsAndHomesView(cachedHomesList, cachedRoomsList, cachedNodesList, cachedRelaysList);
     } catch (err) {
       container.innerHTML = `<div style="color: var(--accent-red); padding: 20px;">Error loading rooms and homes: ${err.message}</div>`;
     }
   }
-  function renderRoomsAndHomesView(homes, rooms, nodes, relays = cachedRelaysList2) {
+  function renderRoomsAndHomesView(homes, rooms, nodes, relays = cachedRelaysList) {
     const container = document.getElementById("content-area");
-    if (activeViewingRoomId2 != null && currentRoomsHomesSubTab === "rooms") {
-      const activeRoom = rooms.find((r) => r.id === activeViewingRoomId2);
+    if (activeViewingRoomId != null && currentRoomsHomesSubTab === "rooms") {
+      const activeRoom = rooms.find((r) => r.id === activeViewingRoomId);
       if (activeRoom) {
         const activeHome = homes.find((h) => h.id === activeRoom.home_id) || homes[0] || { name: "Home" };
         renderActiveRoomGui(activeRoom, activeHome, relays, nodes);
         return;
       }
-      activeViewingRoomId2 = null;
+      activeViewingRoomId = null;
     }
     const roomBackgrounds = {
       "Living Room": "https://images.unsplash.com/photo-1583847268964-b28dc8f51f92?w=500&q=80",
@@ -4816,7 +5061,7 @@ Code: ${code} (${bits} bits)`);
   }
   function switchRoomsHomesTab(tab) {
     currentRoomsHomesSubTab = tab;
-    activeViewingRoomId2 = null;
+    activeViewingRoomId = null;
     loadRoomsAndHomes();
   }
   function handleAddRoomOrHome() {
@@ -4827,26 +5072,26 @@ Code: ${code} (${bits} bits)`);
     }
   }
   function openRoomGuiCanvas(roomId) {
-    activeViewingRoomId2 = Number(roomId);
+    activeViewingRoomId = Number(roomId);
     isRoomLayoutEditMode = false;
     loadRoomsAndHomes();
   }
   function closeRoomGuiCanvas() {
-    activeViewingRoomId2 = null;
+    activeViewingRoomId = null;
     isRoomLayoutEditMode = false;
     loadRoomsAndHomes();
   }
   function filterRoomsByHome(homeId) {
     selectedRoomHomeFilter = homeId;
-    activeViewingRoomId2 = null;
+    activeViewingRoomId = null;
     loadRoomsAndHomes();
   }
   function switchRoomViewMode(mode) {
     currentRoomViewMode = mode;
-    const room = (cachedRoomsList2 || []).find((r) => r.id === activeViewingRoomId2);
-    const home = (cachedHomesList2 || []).find((h) => h.id === (room ? room.home_id : null)) || { name: "Home" };
+    const room = (cachedRoomsList || []).find((r) => r.id === activeViewingRoomId);
+    const home = (cachedHomesList || []).find((h) => h.id === (room ? room.home_id : null)) || { name: "Home" };
     if (room) {
-      renderActiveRoomGui(room, home, cachedRelaysList2, cachedNodesList);
+      renderActiveRoomGui(room, home, cachedRelaysList, cachedNodesList);
     }
   }
   function renderActiveRoomGui(room, home, relays, nodes) {
@@ -5399,9 +5644,9 @@ Code: ${code} (${bits} bits)`);
   }
   window.onApplianceIconInputChange = onApplianceIconInputChange;
   function openEditRoomApplianceModal(nodeId, channelId, roomId) {
-    const room = (cachedRoomsList2 || []).find((r) => r.id === roomId);
+    const room = (cachedRoomsList || []).find((r) => r.id === roomId);
     if (!room) return showToast("Room not found", "error");
-    const allRelays = cachedRelaysList2 || fleetData.relays || [];
+    const allRelays = cachedRelaysList || fleetData.relays || [];
     const relay = allRelays.find((r) => r.node_id === nodeId && r.channel_id === channelId) || {
       node_id: nodeId,
       channel_id: channelId,
@@ -5416,7 +5661,7 @@ Code: ${code} (${bits} bits)`);
     const activeType = matchingPreset ? matchingPreset.type : "light";
     const currentRelayKey = `${nodeId}:${channelId}`;
     const html = `
-    <div class="modal-box" style="max-width: 520px; width: 92%;">
+    <div class="modal-box" style="max-width: 520px; width: 92%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header" style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 12px;">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div id="edit-appliance-icon-preview" style="width: 40px; height: 40px; border-radius: 50%; background: #0f172a; border: 2px solid #38bdf8; display: flex; align-items: center; justify-content: center; font-size: 22px; box-shadow: 0 0 15px rgba(56, 189, 248, 0.4);">
@@ -5506,12 +5751,12 @@ Code: ${code} (${bits} bits)`);
   }
   window.openEditRoomApplianceModal = openEditRoomApplianceModal;
   function openAddRoomApplianceModal(roomId) {
-    const room = (cachedRoomsList2 || []).find((r) => r.id === roomId);
+    const room = (cachedRoomsList || []).find((r) => r.id === roomId);
     if (!room) return showToast("Room not found", "error");
-    const allRelays = cachedRelaysList2 || fleetData.relays || [];
+    const allRelays = cachedRelaysList || fleetData.relays || [];
     const availableRelays = allRelays.filter((r) => (r.room || "").toLowerCase() !== (room.name || "").toLowerCase());
     const html = `
-    <div class="modal-box" style="max-width: 520px; width: 92%;">
+    <div class="modal-box" style="max-width: 520px; width: 92%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header" style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 12px;">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div id="edit-appliance-icon-preview" style="width: 40px; height: 40px; border-radius: 50%; background: #0f172a; border: 2px solid #10b981; display: flex; align-items: center; justify-content: center; font-size: 22px; box-shadow: 0 0 15px rgba(16, 185, 129, 0.4);">
@@ -5588,7 +5833,7 @@ Code: ${code} (${bits} bits)`);
   }
   window.openAddRoomApplianceModal = openAddRoomApplianceModal;
   async function handleSaveRoomAppliance(oldNodeId, oldChannelId, roomId, isNew = false) {
-    const room = (cachedRoomsList2 || []).find((rm) => rm.id === roomId);
+    const room = (cachedRoomsList || []).find((rm) => rm.id === roomId);
     if (!room) return showToast("Room not found", "error");
     const name = document.getElementById("edit-appliance-name").value.trim();
     const applianceType = document.getElementById("edit-appliance-type").value;
@@ -5613,7 +5858,7 @@ Code: ${code} (${bits} bits)`);
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ room: "General" })
           });
-          const match = (cachedRelaysList2 || []).find((rel) => rel.node_id === oldNodeId && rel.channel_id === oldChannelId);
+          const match = (cachedRelaysList || []).find((rel) => rel.node_id === oldNodeId && rel.channel_id === oldChannelId);
           if (match) match.room = "General";
         }
         showToast(`Appliance unassigned from ${room.name}`, "success");
@@ -5626,7 +5871,7 @@ Code: ${code} (${bits} bits)`);
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ room: "General" })
           });
-          const oldMatch = (cachedRelaysList2 || []).find((rel) => rel.node_id === oldNodeId && rel.channel_id === oldChannelId);
+          const oldMatch = (cachedRelaysList || []).find((rel) => rel.node_id === oldNodeId && rel.channel_id === oldChannelId);
           if (oldMatch) oldMatch.room = "General";
         }
         const res = await fetchWithAuth(`${API_BASE}/relays/${targetNodeId}/${targetChannelId}/advanced-config`, {
@@ -5641,7 +5886,7 @@ Code: ${code} (${bits} bits)`);
         });
         const data = await res.json();
         if (!data.success) throw new Error(data.error || "Failed to update appliance");
-        const targetMatch = (cachedRelaysList2 || []).find((rel) => rel.node_id === targetNodeId && rel.channel_id === targetChannelId);
+        const targetMatch = (cachedRelaysList || []).find((rel) => rel.node_id === targetNodeId && rel.channel_id === targetChannelId);
         if (targetMatch) {
           targetMatch.name = name;
           targetMatch.icon = icon;
@@ -5676,7 +5921,7 @@ Code: ${code} (${bits} bits)`);
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ room: "General" })
       });
-      const match = (cachedRelaysList2 || []).find((rel) => rel.node_id === nodeId && rel.channel_id === channelId);
+      const match = (cachedRelaysList || []).find((rel) => rel.node_id === nodeId && rel.channel_id === channelId);
       if (match) match.room = "General";
       showToast("Appliance unassigned from room", "success");
       closeModal();
@@ -5698,11 +5943,11 @@ Code: ${code} (${bits} bits)`);
     }
   }
   function openAssignHardwareToRoomModal(roomId) {
-    const room = (cachedRoomsList2 || []).find((r) => r.id === roomId);
+    const room = (cachedRoomsList || []).find((r) => r.id === roomId);
     if (!room) return showToast("Room not found", "error");
-    const home = (cachedHomesList2 || []).find((h) => h.id === room.home_id) || { name: "Home" };
+    const home = (cachedHomesList || []).find((h) => h.id === room.home_id) || { name: "Home" };
     const allNodes = fleetData.nodes || [];
-    const allRelays = cachedRelaysList2 || fleetData.relays || [];
+    const allRelays = cachedRelaysList || fleetData.relays || [];
     const existingModal = document.getElementById("assign-hardware-modal");
     if (existingModal) existingModal.remove();
     const modal = document.createElement("div");
@@ -5906,9 +6151,9 @@ Code: ${code} (${bits} bits)`);
       btn.innerHTML = `<span>${isRoomLayoutEditMode ? "\u{1F4BE}" : "\u270F\uFE0F"}</span> <span>${isRoomLayoutEditMode ? "Save & Done" : "Edit Mode"}</span>`;
     }
     if (!isRoomLayoutEditMode) {
-      const room = cachedRoomsList2.find((r) => r.id === roomId);
+      const room = cachedRoomsList.find((r) => r.id === roomId);
       if (!room) return;
-      const roomRelays = (cachedRelaysList2 || []).filter((r) => (r.room || "").toLowerCase() === (room.name || "").toLowerCase());
+      const roomRelays = (cachedRelaysList || []).filter((r) => (r.room || "").toLowerCase() === (room.name || "").toLowerCase());
       const appliances = [];
       roomRelays.forEach((r) => {
         const el = document.getElementById(`room-node-${r.node_id}-${r.channel_id}`);
@@ -5988,15 +6233,15 @@ Code: ${code} (${bits} bits)`);
   function handleRoomApplianceClick(e, nodeId, channelId, currentState, roomId) {
     if (isRoomLayoutEditMode) {
       if (roomDragMoved) return;
-      openEditRoomApplianceModal(nodeId, channelId, roomId || activeViewingRoomId2);
+      openEditRoomApplianceModal(nodeId, channelId, roomId || activeViewingRoomId);
       return;
     }
     toggleRealQuickRelay(nodeId, channelId, currentState);
   }
   async function handleToggleRoomAllAppliances(roomId, state2) {
-    const room = cachedRoomsList2.find((r) => r.id === roomId);
+    const room = cachedRoomsList.find((r) => r.id === roomId);
     if (!room) return;
-    const roomRelays = (cachedRelaysList2 || []).filter((r) => (r.room || "").toLowerCase() === (room.name || "").toLowerCase());
+    const roomRelays = (cachedRelaysList || []).filter((r) => (r.room || "").toLowerCase() === (room.name || "").toLowerCase());
     for (const r of roomRelays) {
       toggleRealQuickRelay(r.node_id, r.channel_id, !state2);
     }
@@ -6046,11 +6291,11 @@ Code: ${code} (${bits} bits)`);
     }
   }
   function showAddRoomModal(preselectedHomeId = null) {
-    const homeOptions = (cachedHomesList2 || []).map(
+    const homeOptions = (cachedHomesList || []).map(
       (h) => `<option value="${h.id}" ${preselectedHomeId && Number(preselectedHomeId) === Number(h.id) ? "selected" : ""}>${escapeHtml(h.name)}</option>`
     ).join("");
     const modalHtml = `
-    <div class="modal-box" style="max-width: 480px; width: 90%;">
+    <div class="modal-box" style="max-width: 480px; width: 90%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div class="hardware-badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8;">\u{1F3E0}</div>
@@ -6171,11 +6416,11 @@ Code: ${code} (${bits} bits)`);
     }
   }
   function showEditRoomModal(roomId) {
-    const room = (cachedRoomsList2 || []).find((r) => r.id === roomId);
+    const room = (cachedRoomsList || []).find((r) => r.id === roomId);
     if (!room) return;
-    const homes = cachedHomesList2 && cachedHomesList2.length > 0 ? cachedHomesList2 : fleetData.homes || [];
+    const homes = cachedHomesList && cachedHomesList.length > 0 ? cachedHomesList : fleetData.homes || [];
     const modalHtml = `
-    <div class="modal-box" style="max-width: 480px; width: 90%;">
+    <div class="modal-box" style="max-width: 480px; width: 90%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div class="hardware-badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8;">\u270F\uFE0F</div>
@@ -6304,7 +6549,7 @@ Code: ${code} (${bits} bits)`);
   }
   function showCreateHomeModal() {
     const modalHtml = `
-    <div class="modal-box" style="max-width: 480px; width: 90%;">
+    <div class="modal-box" style="max-width: 480px; width: 90%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div class="hardware-badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8;">\u{1F3E1}</div>
@@ -6411,10 +6656,10 @@ Code: ${code} (${bits} bits)`);
     }
   }
   function showEditHomeModal(homeId) {
-    const home = (cachedHomesList2 || []).find((h) => h.id === homeId);
+    const home = (cachedHomesList || []).find((h) => h.id === homeId);
     if (!home) return;
     const modalHtml = `
-    <div class="modal-box" style="max-width: 480px; width: 90%;">
+    <div class="modal-box" style="max-width: 480px; width: 90%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div class="hardware-badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8;">\u270F\uFE0F</div>
@@ -6573,7 +6818,7 @@ Code: ${code} (${bits} bits)`);
     });
   }
 
-  // relay-server/web/js/features/sensors/sensors.js
+  // web/js/features/sensors/sensors.js
   var selectedSensorNodeId = "";
   var currentSensorSubTab = "device";
   var sensorCategoryFilter = "all";
@@ -7004,7 +7249,7 @@ Code: ${code} (${bits} bits)`);
     });
   }
 
-  // relay-server/web/js/features/breaker/breaker.js
+  // web/js/features/breaker/breaker.js
   var breakerSubTab = "telemetry";
   var latestBreakerData = null;
   var tuyaDevicesList = [];
@@ -7035,29 +7280,36 @@ Code: ${code} (${bits} bits)`);
     "40": "Maintenance Lock",
     "101": "Forward Cumulative Energy (0.01 kWh)",
     "102": "V / I / P Stream (Base64)",
-    "103": "Prepayment Switch / Auxiliary Contact",
-    "104": "Over-Voltage Protect Delay (s)",
-    "105": "Over-Voltage Recovery Delay (s)",
-    "107": "Under-Voltage Recovery Delay (s)",
+    "103": "Prepayment Switch",
+    "104": "Clear Prepaid Energy",
+    "105": "Balance Energy (0.01 kWh)",
+    "106": "Charge Energy (0.01 kWh)",
+    "107": "Residual Leakage Current (mA)",
     "108": "Main Breaker Contact Switch",
-    "111": "Hardware Model Revision",
+    "109": "Alarm Thresholds Set 1 (Raw)",
+    "110": "Alarm Thresholds Set 2 (Raw)",
+    "111": "Hardware Model / Breaker ID",
     "112": "AC Grid Frequency (0.1 Hz)",
-    "113": "Phase / Line Status",
+    "113": "Switch Countdown (s)",
     "114": "Internal Probe Temperature (\xB0C)",
-    "115": "High Temp Cutoff Threshold (\xB0C)",
-    "116": "Protection Trip Delay (s)",
-    "117": "Instant Safety Delay (s)",
-    "118": "Auto-Reclose Delay (s)",
-    "119": "Auto-Reclose Master Enable",
+    "115": "Power Factor (0.01)",
+    "116": "Power-On Delay / Timer On (s)",
+    "117": "Over/Under-Voltage Protect Delay (s)",
+    "118": "Over/Under-Voltage Recovery Delay (s)",
+    "119": "Energy Saving Backlight Mode",
+    "120": "Overcurrent Value (A)",
     "121": "Over-Voltage Threshold Register",
-    "123": "Power Calibration Register",
-    "126": "Residual Leakage Current (mA)",
-    "127": "Leakage Protection Master",
-    "129": "Leakage Recovery Delay (s)",
-    "130": "Overcurrent Threshold (A)",
-    "131": "Overcurrent Delay (s)",
-    "132": "Leakage Trip Threshold (mA)",
-    "133": "Auto-Reclose Max Attempts"
+    "122": "Loop Countdown (min)",
+    "123": "Insufficient Balance Threshold (0.01 kWh)",
+    "124": "Custom Device Limits (Raw)",
+    "125": "Product Classification (Raw)",
+    "126": "Notice Display Bitmap (1=Power Outage)",
+    "127": "Sync DP Info",
+    "129": "Overcurrent Protection Delay (s)",
+    "130": "Overcurrent Recovery Delay (s)",
+    "131": "Continuous Overcurrent Count",
+    "132": "Leakage Recovery Delay (s)",
+    "133": "Continuous Leakage Count"
   };
   async function loadBreakerView() {
     const container = document.getElementById("content-area");
@@ -7306,14 +7558,14 @@ Code: ${code} (${bits} bits)`);
             <span>\u26A0\uFE0F</span>
           </div>
           <div class="breaker-metric-val-row">
-            <span class="breaker-metric-val" id="bm-leakage" style="color: ${(dec.leakage_current_ma || 0) > (dec.leakage_threshold_ma || 200) ? "var(--accent-red)" : "var(--text-primary)"};">
+            <span class="breaker-metric-val" id="bm-leakage" style="color: ${(dec.leakage_current_ma || 0) > (dec.leakage_threshold_ma || 30) ? "var(--accent-red)" : "var(--text-primary)"};">
               ${dec.leakage_current_ma !== void 0 ? dec.leakage_current_ma : "0"}
             </span>
             <span class="breaker-metric-unit">mA</span>
           </div>
           <div class="breaker-metric-footer">
-            <span>Limit: <strong id="bm-leakage-thresh">${dec.leakage_threshold_ma || 200} mA</strong></span>
-            <span style="color: ${(dec.leakage_current_ma || 0) > 0 ? "var(--accent-amber)" : "var(--accent-green)"};">
+            <span>Limit: <strong id="bm-leakage-thresh">${dec.leakage_threshold_ma || 30} mA</strong></span>
+            <span id="bm-leakage-status" style="color: ${(dec.leakage_current_ma || 0) > 0 ? "var(--accent-amber)" : "var(--accent-green)"};">
               ${(dec.leakage_current_ma || 0) === 0 ? "Safe (0 mA)" : "Residual Draw"}
             </span>
           </div>
@@ -7378,7 +7630,7 @@ Code: ${code} (${bits} bits)`);
             <span class="breaker-metric-unit">\xB0C</span>
           </div>
           <div class="breaker-metric-footer">
-            <span>Cutoff: <strong id="bm-temp-thresh">${dps["115"] || dec.high_temp_threshold_c || 93}\xB0C</strong></span>
+            <span>Cutoff: <strong id="bm-temp-thresh">${dec.high_temp_threshold_c || 100}\xB0C</strong></span>
             <span style="color: ${(dec.temperature_c || 0) > 60 ? "var(--accent-amber)" : "var(--accent-green)"};">
               ${(dec.temperature_c || 0) > 60 ? "Warm" : "Normal"}
             </span>
@@ -7391,12 +7643,12 @@ Code: ${code} (${bits} bits)`);
       const isLeakageMasterOn = dps["127"] !== false;
       const isVoltageProtectMasterOn = dps["108"] !== false;
       const isAutoRecloseOn = dps["119"] !== false;
-      const leakageThresh = Number(dps["132"] || dec.leakage_threshold_ma || 200);
-      const overcurrentLimit = Number(dps["130"] || 30);
+      const leakageThresh = Number(dec.leakage_threshold_ma || 30);
+      const overcurrentLimit = Number(dec.overcurrent_limit_a || dps["120"] || 63);
       const autoRecloseMax = Number(dps["133"] || 10);
       const autoRecloseDelay = Number(dps["118"] || 30);
       const leakageDelay = Number(dps["129"] || 1);
-      const highTempThresh = Number(dps["115"] || dec.high_temp_threshold_c || 93);
+      const highTempThresh = Number(dec.high_temp_threshold_c || 100);
       const liveTemp = Number(dec.temperature_c !== void 0 ? dec.temperature_c : dps["114"] || 33);
       const overvoltageReg = Number(dps["121"] || 14144);
       const overvoltageDelay = Number(dps["105"] || 0);
@@ -7765,12 +8017,12 @@ Code: ${code} (${bits} bits)`);
             <span class="serial-quick-chip" onclick="runQuickCommand('refresh')">refresh</span>
             <span class="serial-quick-chip" onclick="runQuickCommand('get 102')">get 102 (V/I/P)</span>
             <span class="serial-quick-chip" onclick="runQuickCommand('get 108')">get 108 (Switch)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('get 126')">get 126 (Leakage)</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 107')">get 107 (Leakage mA)</span>
             <span class="serial-quick-chip" onclick="runQuickCommand('get 114')">get 114 (Temp)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('get 115')">get 115 (Temp Limit)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('get 132')">get 132 (Leakage Limit)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('get 130')">get 130 (Current Limit)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('set 132 200')">set 132 200</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 115')">get 115 (Power Factor)</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 126')">get 126 (Notice)</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 132')">get 132 (Leakage Delay)</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 130')">get 130 (OC Delay)</span>
             <span class="serial-quick-chip" onclick="runQuickCommand('help')">help</span>
           </div>
         </div>
@@ -7885,11 +8137,12 @@ Code: ${code} (${bits} bits)`);
           <div style="font-size: 12.5px; line-height: 1.8; color: var(--text-secondary);">
             <div>&bull; <strong>DP 108:</strong> Main Contactor Switch (True = Closed / ON, False = Tripped / OFF)</div>
             <div>&bull; <strong>DP 102:</strong> 8-Byte Base64 stream for Voltage, Current, and Active Power</div>
-            <div>&bull; <strong>DP 114 / 115:</strong> Internal Thermal Sensor & Trip Cutoff (93\xB0C)</div>
-            <div>&bull; <strong>DP 121:</strong> Over-Voltage Trip Threshold Register (14144 / ~275V)</div>
-            <div>&bull; <strong>DP 126 / 132:</strong> Residual Earth Leakage Monitor & Protection (200mA)</div>
-            <div>&bull; <strong>DP 130 / 131:</strong> Overcurrent Trip Limit & Safety Delays (30A)</div>
-            <div>&bull; <strong>DP 26:</strong> 16-Bit Hardware Fault and Trip Register</div>
+            <div>&bull; <strong>DP 114 / 115:</strong> Internal Thermal Sensor (\xB0C) &amp; Power Factor (0.01)</div>
+            <div>&bull; <strong>DP 121:</strong> Over-Voltage Trip Threshold Register</div>
+            <div>&bull; <strong>DP 107 / 132:</strong> Residual Earth Leakage Current (mA) &amp; Recovery Delay (s)</div>
+            <div>&bull; <strong>DP 109 / 110:</strong> Alarm &amp; Trip Threshold Sets (30 mA, 100\xB0C, 63A, 270V/170V)</div>
+            <div>&bull; <strong>DP 126:</strong> Notice Display Bitmap (Bit 0 = Power Outage Notice)</div>
+            <div>&bull; <strong>DP 26:</strong> 12-Bit Hardware Fault and Trip Register</div>
             <div>&bull; <strong>DP 40:</strong> Maintenance Lockout prohibits remote energizing</div>
           </div>
         </div>
@@ -8359,11 +8612,25 @@ Code: ${code} (${bits} bits)`);
       const eEl = document.getElementById("bm-energy");
       if (eEl && dec.total_energy_kwh !== void 0) eEl.textContent = dec.total_energy_kwh;
       const lEl = document.getElementById("bm-leakage");
-      if (lEl && dec.leakage_current_ma !== void 0) lEl.textContent = dec.leakage_current_ma;
+      if (lEl && dec.leakage_current_ma !== void 0) {
+        lEl.textContent = dec.leakage_current_ma;
+        const lThresh = Number(dec.leakage_threshold_ma || 30);
+        lEl.style.color = (dec.leakage_current_ma || 0) > lThresh ? "var(--accent-red)" : "var(--text-primary)";
+      }
+      const ltEl = document.getElementById("bm-leakage-thresh");
+      if (ltEl && dec.leakage_threshold_ma !== void 0) ltEl.textContent = `${dec.leakage_threshold_ma} mA`;
+      const lsEl = document.getElementById("bm-leakage-status");
+      if (lsEl && dec.leakage_current_ma !== void 0) {
+        const lVal = Number(dec.leakage_current_ma || 0);
+        lsEl.textContent = lVal === 0 ? "Safe (0 mA)" : "Residual Draw";
+        lsEl.style.color = lVal > 0 ? "var(--accent-amber)" : "var(--accent-green)";
+      }
       const fEl = document.getElementById("bm-freq");
       if (fEl && dec.frequency_hz !== void 0) fEl.textContent = dec.frequency_hz;
       const tEl = document.getElementById("bm-temp");
       if (tEl && dec.temperature_c !== void 0) tEl.textContent = dec.temperature_c;
+      const ttEl = document.getElementById("bm-temp-thresh");
+      if (ttEl && dec.high_temp_threshold_c !== void 0) ttEl.textContent = `${dec.high_temp_threshold_c}\xB0C`;
       const pfEl = document.getElementById("bm-pf");
       if (pfEl && dec.power_factor !== void 0) pfEl.textContent = dec.power_factor;
     }
@@ -9064,7 +9331,7 @@ Code: ${code} (${bits} bits)`);
     });
   }
 
-  // relay-server/web/js/features/automation/automation.js
+  // web/js/features/automation/automation.js
   var currentAutoSubTab = "automations";
   var editingAutomationId = null;
   async function loadAutomation() {
@@ -9356,7 +9623,7 @@ Code: ${code} (${bits} bits)`);
     });
   }
 
-  // relay-server/web/js/features/firmware/firmware.js
+  // web/js/features/firmware/firmware.js
   var otaActiveTab = "catalog";
   var otaWizardState = {
     nodeId: null,
@@ -10714,7 +10981,7 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/features/telemetry/telemetry.js
+  // web/js/features/telemetry/telemetry.js
   async function loadTelemetry() {
     const container = document.getElementById("content-area");
     try {
@@ -10799,7 +11066,7 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/features/events/events.js
+  // web/js/features/events/events.js
   async function loadEvents() {
     const container = document.getElementById("content-area");
     try {
@@ -10863,7 +11130,7 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/features/notifications/notifications.js
+  // web/js/features/notifications/notifications.js
   var currentNotifFilter = "all";
   async function loadNotifications2() {
     const container = document.getElementById("content-area");
@@ -10981,7 +11248,7 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/features/network/network.js
+  // web/js/features/network/network.js
   async function loadNetwork() {
     const container = document.getElementById("content-area");
     container.innerHTML = `
@@ -11017,8 +11284,7 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/features/littlefs/littlefs.js
-  var selectedFsNodeId = null;
+  // web/js/features/littlefs/littlefs.js
   var currentFsData = null;
   async function loadLittlefs() {
     const container = document.getElementById("content-area");
@@ -11302,9 +11568,19 @@ void handleStatus() {
           return;
         }
         detailsEl.innerHTML = `
-        <div class="metric-card" style="border-left: 4px solid var(--accent-red);">
-          <h3 style="color: var(--accent-red);">Filesystem Query Failed</h3>
-          <p style="margin-top: 6px; color: var(--text-secondary);">${escapeHtml(data.error || "Microcontroller was unresponsive")}</p>
+        <div class="metric-card" style="border-left: 4px solid var(--accent-red); padding: 24px;">
+          <div style="display: flex; align-items: flex-start; gap: 14px;">
+            <span style="font-size: 32px;">\u{1F534}</span>
+            <div style="flex: 1;">
+              <h3 style="color: var(--accent-red); margin: 0 0 8px 0; font-size: 16px;">Node Offline \u2014 Filesystem Explorer Unavailable</h3>
+              <p style="color: var(--text-secondary); margin: 0 0 12px 0; font-size: 13.5px; line-height: 1.5;">
+                ${escapeHtml(data.error || "The target microcontroller is currently offline or unreachable. LittleFS filesystem explorer cannot be loaded until the node reconnects.")}
+              </p>
+              <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: 6px; padding: 12px; font-size: 12.5px; color: var(--text-muted);">
+                <strong>Status:</strong> The device is disconnected from the local network. Power on the microcontroller to inspect, upload, or download LittleFS files.
+              </div>
+            </div>
+          </div>
         </div>
       `;
         return;
@@ -11599,7 +11875,7 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/features/config-sync/config-sync.js
+  // web/js/features/config-sync/config-sync.js
   var selectedConfigNodeId = null;
   var currentDeviceConfig = null;
   async function loadConfigSync2() {
@@ -11826,7 +12102,7 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/features/commands/commands.js
+  // web/js/features/commands/commands.js
   var cachedCommands = [];
   var commandFilterNode = "ALL";
   var commandFilterStatus = "ALL";
@@ -12136,7 +12412,7 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/features/users/users.js
+  // web/js/features/users/users.js
   var cachedUsers = [];
   var cachedRoles = [];
   var cachedScopes = [];
@@ -12647,7 +12923,7 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/features/database/database.js
+  // web/js/features/database/database.js
   async function loadDatabase() {
     const container = document.getElementById("content-area");
     container.innerHTML = `
@@ -12668,7 +12944,7 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/features/settings/settings.js
+  // web/js/features/settings/settings.js
   var currentSettingsTab = "server";
   var cachedServerSettings = null;
   async function loadSettings() {
@@ -13129,7 +13405,7 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/features/logs/logs.js
+  // web/js/features/logs/logs.js
   var currentLogCategory = "ALL";
   var logSearchKeyword = "";
   async function loadLogs2() {
@@ -13236,7 +13512,7 @@ void handleStatus() {
     loadLogs2();
   }
   function refreshActiveMetrics() {
-    if (currentView === "overview") loadOverview();
+    if (currentView === "overview") updateOverviewTelemetrySilently();
   }
   if (typeof window !== "undefined") {
     Object.assign(window, {
@@ -13247,7 +13523,7 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/features/system-api/system-api.js
+  // web/js/features/system-api/system-api.js
   var activeApiDocTab = "mobile";
   function loadSystemApiHub() {
     currentView = "system";
@@ -13915,7 +14191,7 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/core/lifecycle.js
+  // web/js/core/lifecycle.js
   function toggleMobileSidebar(force) {
     const sidebar = document.getElementById("sidebar");
     const backdrop = document.getElementById("sidebar-backdrop");
@@ -13972,7 +14248,9 @@ void handleStatus() {
       return;
     }
     const container = document.getElementById("content-area");
-    container.innerHTML = `<div style="text-align:center; padding: 40px; color: var(--text-secondary);">Loading ${currentView}...</div>`;
+    if (!container.firstElementChild) {
+      container.innerHTML = `<div style="text-align:center; padding: 40px; color: var(--text-secondary);"><span class="pulse-dot"></span> Loading ${currentView}...</div>`;
+    }
     switch (currentView) {
       case "overview":
         loadOverview2();
@@ -14065,22 +14343,27 @@ void handleStatus() {
         checkUnreadNotifications();
       }
     }, 25e3);
+    let pollerTicks = 0;
     setInterval(() => {
-      if (state.currentUser) {
-        if (state.currentView === "overview") {
-          if (typeof updateOverviewTelemetrySilently2 === "function") {
-            updateOverviewTelemetrySilently2();
-          }
-        } else if (state.currentView === "breaker") {
-          fetchWithAuth(`${API_BASE}/breaker/status`).then((r) => r.json()).then((d) => {
-            if (d && d.success && typeof updateBreakerDom2 === "function") {
-              updateBreakerDom2(d);
-            }
-          }).catch(() => {
-          });
-        }
+      if (!state.currentUser) return;
+      pollerTicks++;
+      const isWsOpen = state.ws && state.ws.readyState === WebSocket.OPEN;
+      if (isWsOpen && pollerTicks % 5 !== 0) {
+        return;
       }
-    }, 3e3);
+      if (state.currentView === "overview") {
+        if (typeof updateOverviewTelemetrySilently2 === "function") {
+          updateOverviewTelemetrySilently2();
+        }
+      } else if (state.currentView === "breaker") {
+        fetchWithAuth(`${API_BASE}/breaker/status`).then((r) => r.json()).then((d) => {
+          if (d && d.success && typeof updateBreakerDom2 === "function") {
+            updateBreakerDom2(d);
+          }
+        }).catch(() => {
+        });
+      }
+    }, 2e3);
   }
   if (typeof window !== "undefined") {
     Object.assign(window, {
@@ -14092,7 +14375,7 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/services/realtime.service.js
+  // web/js/services/realtime.service.js
   function handleRealtimeIrEvent2(nodeId, evt) {
     const code = evt.ir_code || evt.code;
     const protocol = evt.ir_protocol || evt.protocol || "NEC";
@@ -14189,64 +14472,61 @@ void handleStatus() {
     });
   }
 
-  // relay-server/web/js/compatibility/legacy-globals.js
+  // web/js/compatibility/legacy-globals.js
   function bindLegacyGlobals() {
     if (typeof window === "undefined") return;
     window.API_BASE = API_BASE;
     window.state = state;
-    if (!("authToken" in window)) {
-      Object.defineProperty(window, "authToken", {
-        get() {
-          return state.authToken;
-        },
-        set(val) {
-          state.authToken = val;
-        }
-      });
-    }
-    if (!("currentUser" in window)) {
-      Object.defineProperty(window, "currentUser", {
-        get() {
-          return state.currentUser;
-        },
-        set(val) {
-          state.currentUser = val;
-        }
-      });
-    }
-    if (!("currentView" in window)) {
-      Object.defineProperty(window, "currentView", {
-        get() {
-          return state.currentView;
-        },
-        set(val) {
-          state.currentView = val;
-        }
-      });
-    }
-    if (!("fleetData" in window)) {
-      Object.defineProperty(window, "fleetData", {
-        get() {
-          return state.fleetData;
-        },
-        set(val) {
-          state.fleetData = val;
-        }
-      });
-    }
-    if (!("ws" in window)) {
-      Object.defineProperty(window, "ws", {
-        get() {
-          return state.ws;
-        },
-        set(val) {
-          state.ws = val;
-        }
-      });
+    Object.assign(window, {
+      fetchWithAuth,
+      openModal,
+      closeModal,
+      closeAppModal,
+      showToast,
+      checkUnreadNotifications,
+      setNotificationBadges: setNotificationBadges2,
+      updateNotificationBadges,
+      escapeHtml,
+      formatBytes,
+      formatUptime,
+      formatPinBadge,
+      timeAgo
+    });
+    const stateKeys = [
+      "authToken",
+      "currentUser",
+      "currentView",
+      "fleetData",
+      "ws",
+      "dashFleetRelays",
+      "dashFleetNodes",
+      "dashFleetHomes",
+      "cachedHomes",
+      "cachedRooms",
+      "cachedHomesList",
+      "cachedRoomsList",
+      "cachedRelaysList",
+      "activeViewingRoomId",
+      "capturedIrData",
+      "selectedFsNodeId",
+      "unreadNotifCount"
+    ];
+    for (const key of stateKeys) {
+      if (!(key in window)) {
+        Object.defineProperty(window, key, {
+          configurable: true,
+          get() {
+            return state[key];
+          },
+          set(val) {
+            state[key] = val;
+          }
+        });
+      }
     }
   }
 
-  // relay-server/web/js/app.js
+  // web/js/app.js
   setupFetchInterceptor();
   bindLegacyGlobals();
   if (typeof document !== "undefined") {

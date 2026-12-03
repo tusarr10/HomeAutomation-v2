@@ -197,9 +197,17 @@ function handleLiveEvent(type, data) {
     updateNotificationBadges(1);
     if (currentView === "notifications") loadNotifications();
     if (currentView === "logs") loadLogs();
-  } else if (type === "relay_state_confirmed") {
+  } else if (type === "relay_state_confirmed" || type === "pin_update") {
     // Zero-flicker targeted DOM update
-    updateRelayUiState(data.node_id, data.channel_id, data.new_state);
+    const nid = data.node_id || data.nodeId;
+    const cid = data.channel_id !== undefined ? data.channel_id : data.channelId;
+    const st = data.new_state !== undefined ? Boolean(data.new_state) : Boolean(data.state);
+    if (nid && cid !== undefined) {
+      updateRelayUiState(nid, cid, st);
+    }
+  } else if (type === "relay_sync") {
+    if (currentView === "relays") updateRelaysViewTelemetrySilently(data);
+    else if (currentView === "overview") updateOverviewTelemetrySilently();
   } else if (type === "node_status") {
     // Zero-flicker targeted node status update (supports both snake_case and camelCase)
     const nid = data.node_id || data.nodeId || data.id;
@@ -219,7 +227,7 @@ function handleLiveEvent(type, data) {
     if (currentView === "nodes") loadNodes();
     else if (currentView === "overview") loadOverview();
   } else if (type === "poll_settings_changed") {
-    updateTopbarSyncIndicator(data);
+    if (typeof updateTopbarSyncIndicator === 'function') updateTopbarSyncIndicator(data);
   } else if (type === "command_executed" || type === "command_acknowledged") {
     if (currentView === "commands") loadCommands();
   } else if (type === "config_updated" || type === "config_synced") {

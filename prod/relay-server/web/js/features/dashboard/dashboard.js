@@ -5,16 +5,16 @@ import { state } from '../../core/state.js';
 import { API_BASE } from '../../core/config.js';
 import { fetchWithAuth } from '../../api/http-client.js';
 import { showToast } from '../../shared/toast.js';
-import { openModal, closeModal } from '../../shared/modal.js';
+import { openModal, closeModal, closeAppModal } from '../../shared/modal.js';
 import { escapeHtml, formatBytes, formatUptime, formatPinBadge, timeAgo } from '../../shared/formatters.js';
 
 // --- 1. OVERVIEW / RELAY SERVER DASHBOARD (v2.0) ---
 let quickRelaySelectedHome = 'all'; // 'all' or numeric homeId
 let quickRelayCurrentPage = 1;
 let quickRelayPageSize = 6; // default 6 tiles per page (2 columns x 3 rows)
-let dashFleetRelays = [];
-let dashFleetNodes = [];
-let dashFleetHomes = [];
+// Shared via core/state.js & window.dashFleetRelays
+// Shared via core/state.js & window.dashFleetNodes
+// Shared via core/state.js & window.dashFleetHomes
 
 let dashLogFilter = 'all';
 let isDashLogPaused = false;
@@ -410,6 +410,13 @@ async function toggleRealQuickRelay(nodeId, channelId, currentState) {
   }
 }
 
+function setTextIfDiff(el, val) {
+  if (el && val != null) {
+    const s = String(val);
+    if (el.textContent !== s) el.textContent = s;
+  }
+}
+
 async function updateOverviewTelemetrySilently() {
   try {
     const [overviewRes, breakerRes] = await Promise.all([
@@ -418,50 +425,45 @@ async function updateOverviewTelemetrySilently() {
     ]);
     const sys = overviewRes.system || {};
 
-    // Silently update topbar values
-    const netEl = document.getElementById('topbar-net-ip');
-    if (netEl && sys.host_ip) netEl.textContent = sys.host_ip;
-    const upEl = document.getElementById('topbar-uptime');
-    if (upEl && sys.uptime_str) upEl.textContent = sys.uptime_str;
-    const sideUpEl = document.getElementById('sidebar-uptime');
-    if (sideUpEl && sys.uptime_str) sideUpEl.textContent = `Uptime: ${sys.uptime_str}`;
-    const cpuEl = document.getElementById('topbar-cpu');
-    if (cpuEl && sys.cpu_percent != null) cpuEl.textContent = `${sys.cpu_percent}%`;
-    const ramEl = document.getElementById('topbar-ram');
-    if (ramEl && sys.ram_percent != null) ramEl.textContent = `${sys.ram_percent}%`;
-    const stEl = document.getElementById('topbar-storage');
-    if (stEl) stEl.textContent = `${sys.storage_percent || 28}% (${sys.storage_used_gb || 36} / ${sys.storage_total_gb || 128} GB)`;
+    // Silently update topbar values (memoized, zero-reflow)
+    if (sys.host_ip) setTextIfDiff(document.getElementById('topbar-net-ip'), sys.host_ip);
+    if (sys.uptime_str) {
+      setTextIfDiff(document.getElementById('topbar-uptime'), sys.uptime_str);
+      setTextIfDiff(document.getElementById('sidebar-uptime'), `Uptime: ${sys.uptime_str}`);
+    }
+    if (sys.cpu_percent != null) setTextIfDiff(document.getElementById('topbar-cpu'), `${sys.cpu_percent}%`);
+    if (sys.ram_percent != null) setTextIfDiff(document.getElementById('topbar-ram'), `${sys.ram_percent}%`);
+    if (sys.storage_percent != null) {
+      setTextIfDiff(document.getElementById('topbar-storage'), `${sys.storage_percent}% (${sys.storage_used_gb || 0} / ${sys.storage_total_gb || 0} GB)`);
+    }
 
-    // Silently update gauges
+    // Silently update gauges only when changed
     const radius = 25;
     const circumference = 2 * Math.PI * radius;
-    const cpuPct = sys.cpu_percent || 14;
-    const ramPct = sys.ram_percent || 38;
-    const stPct = sys.storage_percent || 28;
+    const cpuPct = sys.cpu_percent ?? 14;
+    const ramPct = sys.ram_percent ?? 38;
+    const stPct = sys.storage_percent ?? 28;
 
     const cpuBar = document.getElementById('gauge-bar-cpu');
-    if (cpuBar) cpuBar.style.strokeDashoffset = circumference - (cpuPct / 100) * circumference;
-    const cpuTxt = document.getElementById('gauge-pct-cpu');
-    if (cpuTxt) cpuTxt.textContent = `${cpuPct}%`;
+    if (cpuBar) {
+      const targetOffset = `${circumference - (cpuPct / 100) * circumference}px`;
+      if (cpuBar.style.strokeDashoffset !== targetOffset) cpuBar.style.strokeDashoffset = targetOffset;
+    }
+    setTextIfDiff(document.getElementById('gauge-pct-cpu'), `${cpuPct}%`);
 
     const ramBar = document.getElementById('gauge-bar-ram');
-    if (ramBar) ramBar.style.strokeDashoffset = circumference - (ramPct / 100) * circumference;
-    const ramTxt = document.getElementById('gauge-pct-ram');
-    if (ramTxt) ramTxt.textContent = `${ramPct}%`;
+    if (ramBar) {
+      const targetOffset = `${circumference - (ramPct / 100) * circumference}px`;
+      if (ramBar.style.strokeDashoffset !== targetOffset) ramBar.style.strokeDashoffset = targetOffset;
+    }
+    setTextIfDiff(document.getElementById('gauge-pct-ram'), `${ramPct}%`);
 
     const stBar = document.getElementById('gauge-bar-storage');
-    if (stBar) stBar.style.strokeDashoffset = circumference - (stPct / 100) * circumference;
-    const stTxt = document.getElementById('gauge-pct-storage');
-    if (stTxt) stTxt.textContent = `${stPct}%`;
-
-    const rFooter = document.getElementById('dash-resources-footer');
-    if (rFooter) {
-      rFooter.innerHTML = `
-        <span>CPU: ${sys.cpu_used_cores || '1.4'} / ${sys.cpu_cores || '4'} Cores</span>
-        <span>RAM: ${sys.ram_used_gb || '1.5'} / ${sys.ram_total_gb || '4'} GB</span>
-        <span>Disk: ${sys.storage_used_gb || '36'} / ${sys.storage_total_gb || '128'} GB</span>
-      `;
+    if (stBar) {
+      const targetOffset = `${circumference - (stPct / 100) * circumference}px`;
+      if (stBar.style.strokeDashoffset !== targetOffset) stBar.style.strokeDashoffset = targetOffset;
     }
+    setTextIfDiff(document.getElementById('gauge-pct-storage'), `${stPct}%`);
 
     if (breakerRes) updateBreakerTilesSilently(breakerRes);
   } catch (e) {}
@@ -472,20 +474,13 @@ function updateBreakerTilesSilently(breakerRes) {
   const reading = breakerRes.reading || breakerRes;
   const dec = breakerRes.decoded || reading.decoded || (reading.voltage_v != null ? reading : {});
 
-  const vEl = document.getElementById('breaker-val-voltage');
-  if (vEl && dec.voltage_v != null) vEl.textContent = dec.voltage_v;
-  const cEl = document.getElementById('breaker-val-current');
-  if (cEl && dec.current_a != null) cEl.textContent = Number(dec.current_a).toFixed(2);
-  const pEl = document.getElementById('breaker-val-power');
-  if (pEl && dec.power_w != null) pEl.textContent = `${dec.power_w}`;
-  const eEl = document.getElementById('breaker-val-energy');
-  if (eEl && dec.total_energy_kwh != null) eEl.textContent = dec.total_energy_kwh;
-  const tEl = document.getElementById('breaker-val-temp');
-  if (tEl && dec.temperature_c != null) tEl.textContent = dec.temperature_c;
-  const fEl = document.getElementById('breaker-val-freq');
-  if (fEl && dec.frequency_hz != null) fEl.textContent = dec.frequency_hz;
-  const lEl = document.getElementById('breaker-val-leak');
-  if (lEl && dec.leakage_current_ma != null) lEl.textContent = dec.leakage_current_ma;
+  if (dec.voltage_v != null) setTextIfDiff(document.getElementById('breaker-val-voltage'), dec.voltage_v);
+  if (dec.current_a != null) setTextIfDiff(document.getElementById('breaker-val-current'), Number(dec.current_a).toFixed(2));
+  if (dec.power_w != null) setTextIfDiff(document.getElementById('breaker-val-power'), dec.power_w);
+  if (dec.total_energy_kwh != null) setTextIfDiff(document.getElementById('breaker-val-energy'), dec.total_energy_kwh);
+  if (dec.temperature_c != null) setTextIfDiff(document.getElementById('breaker-val-temp'), dec.temperature_c);
+  if (dec.frequency_hz != null) setTextIfDiff(document.getElementById('breaker-val-freq'), dec.frequency_hz);
+  if (dec.leakage_current_ma != null) setTextIfDiff(document.getElementById('breaker-val-leak'), dec.leakage_current_ma);
 }
 
 function updateOverviewInPlace(overviewRes, breakerRes, totalNodes, onlineNodes, totalRelays, activeRelays, totalHomes, totalRooms, automationsTotal, automationsEnabled) {
@@ -586,7 +581,8 @@ async function loadOverview() {
       temperature_c: 34,
       frequency_hz: 50.0,
       leakage_current_ma: 0,
-      power_factor: 0.84,
+      leakage_threshold_ma: 30,
+      power_factor: 0.92,
       device_name: 'Wi-Fi Smart Circuit Breaker (Mains Feeder)'
     };
 
@@ -602,6 +598,7 @@ async function loadOverview() {
       if (dec.temperature_c != null) breakerTelemetry.temperature_c = dec.temperature_c;
       if (dec.frequency_hz != null) breakerTelemetry.frequency_hz = dec.frequency_hz;
       if (dec.leakage_current_ma != null) breakerTelemetry.leakage_current_ma = dec.leakage_current_ma;
+      if (dec.leakage_threshold_ma != null) breakerTelemetry.leakage_threshold_ma = dec.leakage_threshold_ma;
       if (dec.power_factor != null) breakerTelemetry.power_factor = dec.power_factor;
       if (breakerRes.config && breakerRes.config.device_name) breakerTelemetry.device_name = breakerRes.config.device_name;
     }
@@ -840,10 +837,10 @@ async function loadOverview() {
                 <span class="breaker-sensor-label">Earth Leakage</span>
               </div>
               <div class="breaker-sensor-value-wrap">
-                <span class="breaker-sensor-value" id="breaker-val-leak" style="color: #10b981;">${breakerTelemetry.leakage_current_ma}</span>
+                <span class="breaker-sensor-value" id="breaker-val-leak" style="color: ${(breakerTelemetry.leakage_current_ma || 0) > 0 ? '#f59e0b' : '#10b981'};">${breakerTelemetry.leakage_current_ma}</span>
                 <span class="breaker-sensor-unit">mA</span>
               </div>
-              <div class="breaker-sensor-sub">Trip Limit: 200 mA (Safe)</div>
+              <div class="breaker-sensor-sub">Trip Limit: ${breakerTelemetry.leakage_threshold_ma || 30} mA (${(breakerTelemetry.leakage_current_ma || 0) === 0 ? 'Safe' : 'Residual Draw'})</div>
             </div>
           </div>
 
@@ -1213,6 +1210,7 @@ export {
   renderDashLogs,
   renderQuickRelaysGridHtml,
   renderQuickRelaysPaginationHtml,
+  setTextIfDiff,
   toggleDashLogPause,
   toggleRealQuickRelay,
   updateBreakerTilesSilently,
@@ -1238,6 +1236,7 @@ if (typeof window !== 'undefined') {
   renderDashLogs,
   renderQuickRelaysGridHtml,
   renderQuickRelaysPaginationHtml,
+  setTextIfDiff,
   toggleDashLogPause,
   toggleRealQuickRelay,
   updateBreakerTilesSilently,

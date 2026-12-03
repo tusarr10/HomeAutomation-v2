@@ -13,7 +13,7 @@ import { initAppLifecycle, toggleMobileSidebar, switchView, setupNavigation, loa
 // Shared
 import { escapeHtml, formatBytes, formatUptime, formatPinBadge, timeAgo } from './shared/formatters.js';
 import { $, $$, setElementText, setElementHtml, setElementDisplay } from './shared/dom.js';
-import { openModal, closeModal } from './shared/modal.js';
+import { openModal, closeModal, closeAppModal } from './shared/modal.js';
 import { showToast, checkUnreadNotifications, setNotificationBadges, updateNotificationBadges } from './shared/toast.js';
 
 // Services

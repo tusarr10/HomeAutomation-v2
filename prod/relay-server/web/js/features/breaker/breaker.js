@@ -5,7 +5,7 @@ import { state } from '../../core/state.js';
 import { API_BASE } from '../../core/config.js';
 import { fetchWithAuth } from '../../api/http-client.js';
 import { showToast } from '../../shared/toast.js';
-import { openModal, closeModal } from '../../shared/modal.js';
+import { openModal, closeModal, closeAppModal } from '../../shared/modal.js';
 import { escapeHtml, formatBytes, formatUptime, formatPinBadge, timeAgo } from '../../shared/formatters.js';
 
 // === SMART CIRCUIT BREAKER (TUYA LAN INTEGRATION) ===
@@ -42,29 +42,36 @@ const BREAKER_DP_NAMES = {
   "40": "Maintenance Lock",
   "101": "Forward Cumulative Energy (0.01 kWh)",
   "102": "V / I / P Stream (Base64)",
-  "103": "Prepayment Switch / Auxiliary Contact",
-  "104": "Over-Voltage Protect Delay (s)",
-  "105": "Over-Voltage Recovery Delay (s)",
-  "107": "Under-Voltage Recovery Delay (s)",
+  "103": "Prepayment Switch",
+  "104": "Clear Prepaid Energy",
+  "105": "Balance Energy (0.01 kWh)",
+  "106": "Charge Energy (0.01 kWh)",
+  "107": "Residual Leakage Current (mA)",
   "108": "Main Breaker Contact Switch",
-  "111": "Hardware Model Revision",
+  "109": "Alarm Thresholds Set 1 (Raw)",
+  "110": "Alarm Thresholds Set 2 (Raw)",
+  "111": "Hardware Model / Breaker ID",
   "112": "AC Grid Frequency (0.1 Hz)",
-  "113": "Phase / Line Status",
+  "113": "Switch Countdown (s)",
   "114": "Internal Probe Temperature (°C)",
-  "115": "High Temp Cutoff Threshold (°C)",
-  "116": "Protection Trip Delay (s)",
-  "117": "Instant Safety Delay (s)",
-  "118": "Auto-Reclose Delay (s)",
-  "119": "Auto-Reclose Master Enable",
+  "115": "Power Factor (0.01)",
+  "116": "Power-On Delay / Timer On (s)",
+  "117": "Over/Under-Voltage Protect Delay (s)",
+  "118": "Over/Under-Voltage Recovery Delay (s)",
+  "119": "Energy Saving Backlight Mode",
+  "120": "Overcurrent Value (A)",
   "121": "Over-Voltage Threshold Register",
-  "123": "Power Calibration Register",
-  "126": "Residual Leakage Current (mA)",
-  "127": "Leakage Protection Master",
-  "129": "Leakage Recovery Delay (s)",
-  "130": "Overcurrent Threshold (A)",
-  "131": "Overcurrent Delay (s)",
-  "132": "Leakage Trip Threshold (mA)",
-  "133": "Auto-Reclose Max Attempts"
+  "122": "Loop Countdown (min)",
+  "123": "Insufficient Balance Threshold (0.01 kWh)",
+  "124": "Custom Device Limits (Raw)",
+  "125": "Product Classification (Raw)",
+  "126": "Notice Display Bitmap (1=Power Outage)",
+  "127": "Sync DP Info",
+  "129": "Overcurrent Protection Delay (s)",
+  "130": "Overcurrent Recovery Delay (s)",
+  "131": "Continuous Overcurrent Count",
+  "132": "Leakage Recovery Delay (s)",
+  "133": "Continuous Leakage Count"
 };
 
 async function loadBreakerView() {
@@ -327,14 +334,14 @@ function renderBreakerSubTab(data) {
             <span>⚠️</span>
           </div>
           <div class="breaker-metric-val-row">
-            <span class="breaker-metric-val" id="bm-leakage" style="color: ${(dec.leakage_current_ma || 0) > (dec.leakage_threshold_ma || 200) ? 'var(--accent-red)' : 'var(--text-primary)'};">
+            <span class="breaker-metric-val" id="bm-leakage" style="color: ${(dec.leakage_current_ma || 0) > (dec.leakage_threshold_ma || 30) ? 'var(--accent-red)' : 'var(--text-primary)'};">
               ${dec.leakage_current_ma !== undefined ? dec.leakage_current_ma : '0'}
             </span>
             <span class="breaker-metric-unit">mA</span>
           </div>
           <div class="breaker-metric-footer">
-            <span>Limit: <strong id="bm-leakage-thresh">${dec.leakage_threshold_ma || 200} mA</strong></span>
-            <span style="color: ${(dec.leakage_current_ma || 0) > 0 ? 'var(--accent-amber)' : 'var(--accent-green)'};">
+            <span>Limit: <strong id="bm-leakage-thresh">${dec.leakage_threshold_ma || 30} mA</strong></span>
+            <span id="bm-leakage-status" style="color: ${(dec.leakage_current_ma || 0) > 0 ? 'var(--accent-amber)' : 'var(--accent-green)'};">
               ${(dec.leakage_current_ma || 0) === 0 ? 'Safe (0 mA)' : 'Residual Draw'}
             </span>
           </div>
@@ -399,7 +406,7 @@ function renderBreakerSubTab(data) {
             <span class="breaker-metric-unit">°C</span>
           </div>
           <div class="breaker-metric-footer">
-            <span>Cutoff: <strong id="bm-temp-thresh">${dps['115'] || dec.high_temp_threshold_c || 93}°C</strong></span>
+            <span>Cutoff: <strong id="bm-temp-thresh">${dec.high_temp_threshold_c || 100}°C</strong></span>
             <span style="color: ${(dec.temperature_c || 0) > 60 ? 'var(--accent-amber)' : 'var(--accent-green)'};">
               ${(dec.temperature_c || 0) > 60 ? 'Warm' : 'Normal'}
             </span>
@@ -414,12 +421,12 @@ function renderBreakerSubTab(data) {
     const isLeakageMasterOn = dps['127'] !== false;
     const isVoltageProtectMasterOn = dps['108'] !== false;
     const isAutoRecloseOn = dps['119'] !== false;
-    const leakageThresh = Number(dps['132'] || dec.leakage_threshold_ma || 200);
-    const overcurrentLimit = Number(dps['130'] || 30);
+    const leakageThresh = Number(dec.leakage_threshold_ma || 30);
+    const overcurrentLimit = Number(dec.overcurrent_limit_a || dps['120'] || 63);
     const autoRecloseMax = Number(dps['133'] || 10);
     const autoRecloseDelay = Number(dps['118'] || 30);
     const leakageDelay = Number(dps['129'] || 1);
-    const highTempThresh = Number(dps['115'] || dec.high_temp_threshold_c || 93);
+    const highTempThresh = Number(dec.high_temp_threshold_c || 100);
     const liveTemp = Number(dec.temperature_c !== undefined ? dec.temperature_c : (dps['114'] || 33));
     const overvoltageReg = Number(dps['121'] || 14144);
     const overvoltageDelay = Number(dps['105'] || 0);
@@ -793,12 +800,12 @@ function renderBreakerSubTab(data) {
             <span class="serial-quick-chip" onclick="runQuickCommand('refresh')">refresh</span>
             <span class="serial-quick-chip" onclick="runQuickCommand('get 102')">get 102 (V/I/P)</span>
             <span class="serial-quick-chip" onclick="runQuickCommand('get 108')">get 108 (Switch)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('get 126')">get 126 (Leakage)</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 107')">get 107 (Leakage mA)</span>
             <span class="serial-quick-chip" onclick="runQuickCommand('get 114')">get 114 (Temp)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('get 115')">get 115 (Temp Limit)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('get 132')">get 132 (Leakage Limit)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('get 130')">get 130 (Current Limit)</span>
-            <span class="serial-quick-chip" onclick="runQuickCommand('set 132 200')">set 132 200</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 115')">get 115 (Power Factor)</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 126')">get 126 (Notice)</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 132')">get 132 (Leakage Delay)</span>
+            <span class="serial-quick-chip" onclick="runQuickCommand('get 130')">get 130 (OC Delay)</span>
             <span class="serial-quick-chip" onclick="runQuickCommand('help')">help</span>
           </div>
         </div>
@@ -920,11 +927,12 @@ function renderBreakerSubTab(data) {
           <div style="font-size: 12.5px; line-height: 1.8; color: var(--text-secondary);">
             <div>&bull; <strong>DP 108:</strong> Main Contactor Switch (True = Closed / ON, False = Tripped / OFF)</div>
             <div>&bull; <strong>DP 102:</strong> 8-Byte Base64 stream for Voltage, Current, and Active Power</div>
-            <div>&bull; <strong>DP 114 / 115:</strong> Internal Thermal Sensor & Trip Cutoff (93°C)</div>
-            <div>&bull; <strong>DP 121:</strong> Over-Voltage Trip Threshold Register (14144 / ~275V)</div>
-            <div>&bull; <strong>DP 126 / 132:</strong> Residual Earth Leakage Monitor & Protection (200mA)</div>
-            <div>&bull; <strong>DP 130 / 131:</strong> Overcurrent Trip Limit & Safety Delays (30A)</div>
-            <div>&bull; <strong>DP 26:</strong> 16-Bit Hardware Fault and Trip Register</div>
+            <div>&bull; <strong>DP 114 / 115:</strong> Internal Thermal Sensor (°C) &amp; Power Factor (0.01)</div>
+            <div>&bull; <strong>DP 121:</strong> Over-Voltage Trip Threshold Register</div>
+            <div>&bull; <strong>DP 107 / 132:</strong> Residual Earth Leakage Current (mA) &amp; Recovery Delay (s)</div>
+            <div>&bull; <strong>DP 109 / 110:</strong> Alarm &amp; Trip Threshold Sets (30 mA, 100°C, 63A, 270V/170V)</div>
+            <div>&bull; <strong>DP 126:</strong> Notice Display Bitmap (Bit 0 = Power Outage Notice)</div>
+            <div>&bull; <strong>DP 26:</strong> 12-Bit Hardware Fault and Trip Register</div>
             <div>&bull; <strong>DP 40:</strong> Maintenance Lockout prohibits remote energizing</div>
           </div>
         </div>
@@ -1451,13 +1459,30 @@ function updateBreakerDom(data) {
     if (eEl && dec.total_energy_kwh !== undefined) eEl.textContent = dec.total_energy_kwh;
 
     const lEl = document.getElementById("bm-leakage");
-    if (lEl && dec.leakage_current_ma !== undefined) lEl.textContent = dec.leakage_current_ma;
+    if (lEl && dec.leakage_current_ma !== undefined) {
+      lEl.textContent = dec.leakage_current_ma;
+      const lThresh = Number(dec.leakage_threshold_ma || 30);
+      lEl.style.color = (dec.leakage_current_ma || 0) > lThresh ? 'var(--accent-red)' : 'var(--text-primary)';
+    }
+
+    const ltEl = document.getElementById("bm-leakage-thresh");
+    if (ltEl && dec.leakage_threshold_ma !== undefined) ltEl.textContent = `${dec.leakage_threshold_ma} mA`;
+
+    const lsEl = document.getElementById("bm-leakage-status");
+    if (lsEl && dec.leakage_current_ma !== undefined) {
+      const lVal = Number(dec.leakage_current_ma || 0);
+      lsEl.textContent = lVal === 0 ? 'Safe (0 mA)' : 'Residual Draw';
+      lsEl.style.color = lVal > 0 ? 'var(--accent-amber)' : 'var(--accent-green)';
+    }
 
     const fEl = document.getElementById("bm-freq");
     if (fEl && dec.frequency_hz !== undefined) fEl.textContent = dec.frequency_hz;
 
     const tEl = document.getElementById("bm-temp");
     if (tEl && dec.temperature_c !== undefined) tEl.textContent = dec.temperature_c;
+
+    const ttEl = document.getElementById("bm-temp-thresh");
+    if (ttEl && dec.high_temp_threshold_c !== undefined) ttEl.textContent = `${dec.high_temp_threshold_c}°C`;
 
     const pfEl = document.getElementById("bm-pf");
     if (pfEl && dec.power_factor !== undefined) pfEl.textContent = dec.power_factor;

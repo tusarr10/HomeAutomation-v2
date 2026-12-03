@@ -5,14 +5,14 @@ import { state } from '../../core/state.js';
 import { API_BASE } from '../../core/config.js';
 import { fetchWithAuth } from '../../api/http-client.js';
 import { showToast } from '../../shared/toast.js';
-import { openModal, closeModal } from '../../shared/modal.js';
+import { openModal, closeModal, closeAppModal } from '../../shared/modal.js';
 import { escapeHtml, formatBytes, formatUptime, formatPinBadge, timeAgo } from '../../shared/formatters.js';
 
 // --- 2. HOME-CENTRIC NODE MANAGEMENT & DISCOVERY SCANNER ---
 let activeHomeId = null;
 let activeRoomTab = 'all'; // 'all', numeric roomId, or 'unassigned'
-let cachedHomes = [];
-let cachedRooms = [];
+// Shared via core/state.js & window.cachedHomes
+// Shared via core/state.js & window.cachedRooms
 
 
 // ==========================================================================
@@ -33,121 +33,139 @@ let nodeSortBy = 'name';
 
 async function loadNodes() {
   const container = document.getElementById("content-area");
+
+  // Instant render from cache if available (0ms zero-lag tab switch)
+  if (allFleetNodes && allFleetNodes.length > 0) {
+    renderDevicesView(container, allFleetNodes, fleetData.homes || [], fleetData.rooms || [], fleetData.deletedNodes || []);
+  }
+
   try {
-    const res = await fetchWithAuth(`${API_BASE}/nodes`);
-    const data = await res.json();
+    const [nodesRes, homesRes, roomsRes, deletedRes] = await Promise.all([
+      fetchWithAuth(`${API_BASE}/nodes`),
+      fetchWithAuth(`${API_BASE}/homes`).catch(() => ({ json: () => ({ homes: [] }) })),
+      fetchWithAuth(`${API_BASE}/rooms`).catch(() => ({ json: () => ({ rooms: [] }) })),
+      fetchWithAuth(`${API_BASE}/nodes/deleted`).catch(() => ({ json: () => ({ deletedNodes: [] }) }))
+    ]);
+    const data = await nodesRes.json();
     allFleetNodes = Array.isArray(data) ? data : (data.nodes || []);
     fleetData.nodes = allFleetNodes;
 
-    // Fetch homes and rooms for filters
-    const [homesRes, roomsRes] = await Promise.all([
-      fetchWithAuth(`${API_BASE}/homes`).catch(() => ({ json: () => ({ homes: [] }) })),
-      fetchWithAuth(`${API_BASE}/rooms`).catch(() => ({ json: () => ({ rooms: [] }) }))
-    ]);
     const homesData = await homesRes.json();
     const roomsData = await roomsRes.json();
+    const deletedData = await deletedRes.json().catch(() => ({ deletedNodes: [] }));
     const homesList = homesData.homes || [];
     const roomsList = roomsData.rooms || [];
+    const deletedNodesList = deletedData.deletedNodes || [];
     fleetData.homes = homesList;
     fleetData.rooms = roomsList;
+    fleetData.deletedNodes = deletedNodesList;
 
-    const onlineCount = allFleetNodes.filter(n => n.is_online).length;
-    const offlineCount = allFleetNodes.length - onlineCount;
+    renderDevicesView(container, allFleetNodes, homesList, roomsList, deletedNodesList);
+  } catch (err) {
+    if (!allFleetNodes || allFleetNodes.length === 0) {
+      container.innerHTML = `<div style="color: var(--accent-red); padding: 20px;">Error loading devices: ${err.message}</div>`;
+    }
+  }
+}
 
-    container.innerHTML = `
-      <div class="devices-view-wrap">
-        <!-- Topbar actions -->
-        <div class="devices-topbar-actions">
-          <div>
-            <h2 style="font-size: 19px; font-weight: 700; color: #ffffff; margin: 0;">Devices</h2>
-            <p style="font-size: 12px; color: #94a3b8; margin: 3px 0 0 0;">Manage all ESP devices (ESP01 / ESP8266 / ESP32 / Tuya)</p>
-          </div>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-            <button class="btn-action-neutral" onclick="handleBatchPingFleet()">📶 Ping Fleet</button>
-            <button class="btn-action-neutral" onclick="handleBatchSyncFleetPins()">🔄 Sync Pins</button>
-            <button class="btn-add-primary" onclick="showAddNodeModal()">
-              <span>+ Add Device</span>
-            </button>
-          </div>
+function renderDevicesView(container, nodesList, homesList, roomsList, deletedNodesList) {
+  const onlineCount = nodesList.filter(n => n.is_online).length;
+  const offlineCount = nodesList.length - onlineCount;
+
+  container.innerHTML = `
+    <div class="devices-view-wrap">
+      <!-- Topbar actions -->
+      <div class="devices-topbar-actions">
+        <div>
+          <h2 style="font-size: 19px; font-weight: 700; color: #ffffff; margin: 0;">Devices</h2>
+          <p style="font-size: 12px; color: #94a3b8; margin: 3px 0 0 0;">Manage all ESP devices (ESP01 / ESP8266 / ESP32 / Tuya)</p>
         </div>
-
-        <!-- Enhanced Multi-Filter Bar -->
-        <div class="nodes-multifilter-container">
-          <div class="nodes-filter-row">
-            <div class="devices-search-box" style="flex: 1; min-width: 240px;">
-              <span style="font-size: 13px; color: #64748b;">🔍</span>
-              <input type="text" id="device-search-input" class="devices-search-input" 
-                placeholder="Search device (name, IP, MAC, room, hardware)..." 
-                value="${escapeHtml(nodeFilterKeyword)}"
-                oninput="handleEnhancedNodeSearch(this.value)">
-            </div>
-
-            <select class="filter-select-enhanced" onchange="handleNodeStatusFilter(this.value)">
-              <option value="all" ${nodeFilterStatus === 'all' ? 'selected' : ''}>Status: All (${allFleetNodes.length})</option>
-              <option value="online" ${nodeFilterStatus === 'online' ? 'selected' : ''}>● Online (${onlineCount})</option>
-              <option value="offline" ${nodeFilterStatus === 'offline' ? 'selected' : ''}>○ Offline (${offlineCount})</option>
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeHwFilter(this.value)">
-              <option value="all" ${nodeFilterHw === 'all' ? 'selected' : ''}>Hardware: All</option>
-              <option value="esp8266" ${nodeFilterHw === 'esp8266' ? 'selected' : ''}>ESP8266</option>
-              <option value="esp-01" ${nodeFilterHw === 'esp-01' ? 'selected' : ''}>ESP-01</option>
-              <option value="esp32" ${nodeFilterHw === 'esp32' ? 'selected' : ''}>ESP32</option>
-              <option value="tuya" ${nodeFilterHw === 'tuya' ? 'selected' : ''}>Smart Breaker</option>
-              <option value="sensor" ${nodeFilterHw === 'sensor' ? 'selected' : ''}>Sensors</option>
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeHomeFilter(this.value)">
-              <option value="all" ${nodeFilterHome === 'all' ? 'selected' : ''}>Home: All Homes</option>
-              ${homesList.map(h => `<option value="${h.id}" ${nodeFilterHome == h.id ? 'selected' : ''}>${escapeHtml(h.name)}</option>`).join('')}
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeRoomFilter(this.value)">
-              <option value="all" ${nodeFilterRoom === 'all' ? 'selected' : ''}>Room: All Rooms</option>
-              ${roomsList.map(r => `<option value="${escapeHtml(r.name)}" ${nodeFilterRoom === r.name ? 'selected' : ''}>${escapeHtml(r.name)}</option>`).join('')}
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeSignalFilter(this.value)">
-              <option value="all" ${nodeFilterSignal === 'all' ? 'selected' : ''}>Signal: All</option>
-              <option value="strong" ${nodeFilterSignal === 'strong' ? 'selected' : ''}>📶 Strong (&ge; -60 dBm)</option>
-              <option value="medium" ${nodeFilterSignal === 'medium' ? 'selected' : ''}>📶 Medium (-61 to -75 dBm)</option>
-              <option value="weak" ${nodeFilterSignal === 'weak' ? 'selected' : ''}>📶 Weak (&lt; -75 dBm)</option>
-            </select>
-
-            <select class="filter-select-enhanced" onchange="handleNodeSort(this.value)">
-              <option value="name" ${nodeSortBy === 'name' ? 'selected' : ''}>Sort: Name</option>
-              <option value="ip" ${nodeSortBy === 'ip' ? 'selected' : ''}>Sort: IP Address</option>
-              <option value="signal" ${nodeSortBy === 'signal' ? 'selected' : ''}>Sort: Signal Strength</option>
-              <option value="status" ${nodeSortBy === 'status' ? 'selected' : ''}>Sort: Status</option>
-            </select>
-          </div>
-        </div>
-
-        <!-- Table View -->
-        <div class="devices-table-wrap">
-          <table class="devices-table">
-            <thead>
-              <tr>
-                <th style="width: 40px;">#</th>
-                <th>Device Name</th>
-                <th>Type</th>
-                <th>IP Address (Click to Visit)</th>
-                <th>Room / Home</th>
-                <th>Signal</th>
-                <th>Status</th>
-                <th style="text-align: right; width: 170px;">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="devices-table-body">
-              ${renderDevicesRows(getFilteredNodesList())}
-            </tbody>
-          </table>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button class="btn-action-neutral" onclick="handleBatchPingFleet()">📶 Ping Fleet</button>
+          <button class="btn-action-neutral" onclick="handleBatchSyncFleetPins()">🔄 Sync Pins</button>
+          <button class="btn-action-neutral" onclick="showDeletedNodesModal()" title="View and restore removed devices">
+            🗑️ Deleted Devices ${deletedNodesList && deletedNodesList.length > 0 ? `<span style="background: #ef4444; color: #fff; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 10px; margin-left: 4px;">${deletedNodesList.length}</span>` : ''}
+          </button>
+          <button class="btn-add-primary" onclick="showAddNodeModal()">
+            <span>+ Add Device</span>
+          </button>
         </div>
       </div>
-    `;
-  } catch (err) {
-    container.innerHTML = `<div style="color: var(--accent-red); padding: 20px;">Error loading devices: ${err.message}</div>`;
-  }
+
+      <!-- Enhanced Multi-Filter Bar -->
+      <div class="nodes-multifilter-container">
+        <div class="nodes-filter-row">
+          <div class="devices-search-box" style="flex: 1; min-width: 240px;">
+            <span style="font-size: 13px; color: #64748b;">🔍</span>
+            <input type="text" id="device-search-input" class="devices-search-input" 
+              placeholder="Search device (name, IP, MAC, room, hardware)..." 
+              value="${escapeHtml(nodeFilterKeyword)}"
+              oninput="handleEnhancedNodeSearch(this.value)">
+          </div>
+
+          <select class="filter-select-enhanced" onchange="handleNodeStatusFilter(this.value)">
+            <option value="all" ${nodeFilterStatus === 'all' ? 'selected' : ''}>Status: All (${nodesList.length})</option>
+            <option value="online" ${nodeFilterStatus === 'online' ? 'selected' : ''}>● Online (${onlineCount})</option>
+            <option value="offline" ${nodeFilterStatus === 'offline' ? 'selected' : ''}>○ Offline (${offlineCount})</option>
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeHwFilter(this.value)">
+            <option value="all" ${nodeFilterHw === 'all' ? 'selected' : ''}>Hardware: All</option>
+            <option value="esp8266" ${nodeFilterHw === 'esp8266' ? 'selected' : ''}>ESP8266</option>
+            <option value="esp-01" ${nodeFilterHw === 'esp-01' ? 'selected' : ''}>ESP-01</option>
+            <option value="esp32" ${nodeFilterHw === 'esp32' ? 'selected' : ''}>ESP32</option>
+            <option value="tuya" ${nodeFilterHw === 'tuya' ? 'selected' : ''}>Smart Breaker</option>
+            <option value="sensor" ${nodeFilterHw === 'sensor' ? 'selected' : ''}>Sensors</option>
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeHomeFilter(this.value)">
+            <option value="all" ${nodeFilterHome === 'all' ? 'selected' : ''}>Home: All Homes</option>
+            ${(homesList || []).map(h => `<option value="${h.id}" ${nodeFilterHome == h.id ? 'selected' : ''}>${escapeHtml(h.name)}</option>`).join('')}
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeRoomFilter(this.value)">
+            <option value="all" ${nodeFilterRoom === 'all' ? 'selected' : ''}>Room: All Rooms</option>
+            ${(roomsList || []).map(r => `<option value="${escapeHtml(r.name)}" ${nodeFilterRoom === r.name ? 'selected' : ''}>${escapeHtml(r.name)}</option>`).join('')}
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeSignalFilter(this.value)">
+            <option value="all" ${nodeFilterSignal === 'all' ? 'selected' : ''}>Signal: All</option>
+            <option value="strong" ${nodeFilterSignal === 'strong' ? 'selected' : ''}>📶 Strong (&ge; -60 dBm)</option>
+            <option value="medium" ${nodeFilterSignal === 'medium' ? 'selected' : ''}>📶 Medium (-61 to -75 dBm)</option>
+            <option value="weak" ${nodeFilterSignal === 'weak' ? 'selected' : ''}>📶 Weak (&lt; -75 dBm)</option>
+          </select>
+
+          <select class="filter-select-enhanced" onchange="handleNodeSort(this.value)">
+            <option value="name" ${nodeSortBy === 'name' ? 'selected' : ''}>Sort: Name</option>
+            <option value="ip" ${nodeSortBy === 'ip' ? 'selected' : ''}>Sort: IP Address</option>
+            <option value="signal" ${nodeSortBy === 'signal' ? 'selected' : ''}>Sort: Signal Strength</option>
+            <option value="status" ${nodeSortBy === 'status' ? 'selected' : ''}>Sort: Status</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Table View -->
+      <div class="devices-table-wrap">
+        <table class="devices-table">
+          <thead>
+            <tr>
+              <th style="width: 40px;">#</th>
+              <th>Device Name</th>
+              <th>Type</th>
+              <th>IP Address (Click to Visit)</th>
+              <th>Room / Home</th>
+              <th>Signal</th>
+              <th>Status</th>
+              <th style="text-align: right; width: 170px;">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="devices-table-body">
+            ${renderDevicesRows(getFilteredNodesList())}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
 }
 
 function getFilteredNodesList() {
@@ -319,6 +337,7 @@ function renderDevicesRows(nodes) {
               <button class="btn-action-icon" title="IR Remote & Code Learner" onclick="showNodeIrModal('${n.node_id}')">📡</button>
             ` : ''}
             <button class="btn-action-icon" title="Ping Device" onclick="pingNode('${n.node_id}')">⚡</button>
+            <button class="btn-action-icon" style="color: #ef4444; border-color: rgba(239, 68, 68, 0.4); background: rgba(239, 68, 68, 0.1);" title="Delete Device from Fleet" onclick="confirmDeleteNode('${n.node_id}', '${escapeHtml(n.name || n.node_id)}')">🗑️</button>
           </div>
         </td>
       </tr>
@@ -451,6 +470,11 @@ function showAddNodeModal(prefillIp = '', prefillName = '', prefillUser = 'admin
 
       <div id="add-node-status-box" style="display: none; font-size: 12.5px; padding: 10px; border-radius: 6px; margin-bottom: 14px;"></div>
 
+      <div style="margin-bottom: 14px; padding: 10px 12px; background: rgba(56, 189, 248, 0.08); border: 1px dashed rgba(56, 189, 248, 0.3); border-radius: 8px; font-size: 12px; color: #94a3b8; display: flex; justify-content: space-between; align-items: center;">
+        <span>💡 Need to restore a previously removed device?</span>
+        <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 10px; background: #1e293b; color: #38bdf8;" onclick="closeModal(); showDeletedNodesModal();">View Deleted Devices</button>
+      </div>
+
       <div style="display: flex; justify-content: flex-end; gap: 10px; padding-top: 14px; border-top: 1px solid #1e293b;">
         <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
         <button class="btn-save-settings" id="btn-submit-add-node" onclick="submitAddNode()">Probe & Register Node</button>
@@ -530,6 +554,158 @@ async function submitAddNode() {
   }
 }
 window.submitAddNode = submitAddNode;
+
+// --------------------------------------------------------------------------
+// 🗑️ DELETE DEVICE / NODE
+// --------------------------------------------------------------------------
+async function confirmDeleteNode(nodeId, nodeName) {
+  const displayName = nodeName || nodeId;
+  const ok = confirm(`Are you sure you want to delete device "${displayName}" (${nodeId}) from the fleet?\n\n• This will remove the device, its associated relay channels, and telemetry from the Relay Server.\n• If required in the future, you can easily re-add it using "+ Add Device".\n\nProceed with deletion?`);
+  if (!ok) return;
+
+  try {
+    const res = await fetchWithAuth(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}`, {
+      method: "DELETE"
+    });
+    const result = await res.json();
+    if (result.success !== false) {
+      if (typeof showToast === 'function') {
+        showToast(`Device "${displayName}" successfully removed from fleet`, 'success', 'DEVICES', 'Device Deleted');
+      } else {
+        alert(`Device "${displayName}" successfully removed from fleet.`);
+      }
+
+      // Optimistically remove from in-memory fleet caches
+      if (typeof fleetData !== 'undefined' && fleetData.nodes) {
+        fleetData.nodes = fleetData.nodes.filter(n => n.node_id !== nodeId);
+      }
+      if (typeof allFleetNodes !== 'undefined') {
+        allFleetNodes = allFleetNodes.filter(n => n.node_id !== nodeId);
+      }
+      if (typeof dashFleetNodes !== 'undefined') {
+        dashFleetNodes = dashFleetNodes.filter(n => n.node_id !== nodeId);
+      }
+      if (typeof fleetData !== 'undefined' && fleetData.relays) {
+        fleetData.relays = fleetData.relays.filter(r => r.node_id !== nodeId);
+      }
+      if (typeof dashFleetRelays !== 'undefined') {
+        dashFleetRelays = dashFleetRelays.filter(r => r.node_id !== nodeId);
+      }
+
+      closeModal();
+      loadNodes();
+      if (typeof loadRelays === 'function') loadRelays();
+      if (typeof loadOverview === 'function') loadOverview();
+    } else {
+      alert('Failed to delete device: ' + (result.error || result.message || 'Unknown error'));
+    }
+  } catch (err) {
+    alert('Error deleting device: ' + err.message);
+  }
+}
+window.confirmDeleteNode = confirmDeleteNode;
+
+// --------------------------------------------------------------------------
+// 🗑️ DELETED & ARCHIVED FLEET DEVICES MODAL
+// --------------------------------------------------------------------------
+async function showDeletedNodesModal() {
+  let deletedList = [];
+  try {
+    const res = await fetchWithAuth(`${API_BASE}/nodes/deleted`);
+    const data = await res.json();
+    deletedList = data.deletedNodes || [];
+  } catch (err) {
+    console.error("Failed to load deleted nodes:", err);
+  }
+
+  const nowEpoch = Date.now() / 1000;
+
+  const html = `
+    <div class="modal-content" style="max-width: 680px; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; padding: 24px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+      <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #1e293b; padding-bottom: 12px; margin-bottom: 16px;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <h3 style="margin: 0; color: #fff; font-size: 17px;">🗑️ Deleted & Inactive Devices</h3>
+          <span style="background: rgba(239, 68, 68, 0.2); color: #ef4444; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 10px;">${deletedList.length} Archived</span>
+        </div>
+        <button class="btn btn-secondary" style="padding: 4px 8px;" onclick="closeModal()">&times;</button>
+      </div>
+
+      <p style="font-size: 12.5px; color: #94a3b8; margin: 0 0 16px 0; line-height: 1.5;">
+        These devices were previously removed from the fleet. Their telemetry is ignored so they do not auto-reconnect. 
+        You can re-add or restore any device below at any time to bring it back into the active fleet.
+      </p>
+
+      ${deletedList.length === 0 ? `
+        <div style="text-align: center; padding: 40px 20px; color: #64748b; background: rgba(30, 41, 59, 0.4); border-radius: 10px; border: 1px dashed #334155;">
+          <div style="font-size: 32px; margin-bottom: 10px;">✨</div>
+          <div style="font-weight: 600; color: #94a3b8; margin-bottom: 4px;">No Deleted Devices</div>
+          <div style="font-size: 12px;">All discovered fleet nodes are currently active.</div>
+        </div>
+      ` : `
+        <div style="max-height: 380px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px;">
+          ${deletedList.map(item => {
+            const isAliveOnLan = item.last_seen_epoch && (nowEpoch - item.last_seen_epoch < 90);
+            const deletedDateStr = item.deleted_at ? new Date(item.deleted_at * 1000).toLocaleString() : 'Recently';
+            return `
+              <div style="background: rgba(30, 41, 59, 0.6); border: 1px solid #1e293b; border-radius: 10px; padding: 14px; display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+                <div style="flex: 1;">
+                  <div style="display: flex; align-items: center; gap: 8px;">
+                    <span style="font-weight: 600; color: #ffffff; font-size: 14px;">${escapeHtml(item.name || item.node_id)}</span>
+                    <span style="font-size: 10px; font-weight: 600; background: #334155; color: #cbd5e1; padding: 2px 6px; border-radius: 4px;">${escapeHtml(item.hardware_type || 'ESP8266')}</span>
+                  </div>
+                  <div style="font-size: 11.5px; color: #64748b; font-family: monospace; margin-top: 3px;">
+                    ${escapeHtml(item.node_id)} ${item.ip_address ? `• IP: ${escapeHtml(item.ip_address)}` : ''}
+                  </div>
+                  <div style="display: flex; align-items: center; gap: 12px; margin-top: 6px; font-size: 11.5px;">
+                    <span style="color: #94a3b8;">Removed: ${deletedDateStr}</span>
+                    ${isAliveOnLan ? `
+                      <span style="color: #10b981; font-weight: 600;">● Active on LAN (Heard recently)</span>
+                    ` : `
+                      <span style="color: #64748b;">○ Offline</span>
+                    `}
+                  </div>
+                </div>
+                <div>
+                  <button class="btn btn-primary" style="background: #10b981; color: #ffffff; border: none; font-size: 12px; font-weight: 600; padding: 7px 14px; border-radius: 6px; cursor: pointer; display: flex; align-items: center; gap: 6px;" onclick="restoreDeletedNode('${item.node_id}', '${escapeHtml(item.name || item.node_id)}')">
+                    <span>➕ Re-Add Device</span>
+                  </button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `}
+
+      <div style="display: flex; justify-content: flex-end; padding-top: 16px; margin-top: 16px; border-top: 1px solid #1e293b;">
+        <button class="btn btn-secondary" onclick="closeModal()">Close</button>
+      </div>
+    </div>
+  `;
+  openModal(html);
+}
+window.showDeletedNodesModal = showDeletedNodesModal;
+
+async function restoreDeletedNode(nodeId, nodeName) {
+  const displayName = nodeName || nodeId;
+  try {
+    const res = await fetchWithAuth(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}/restore`, {
+      method: "POST"
+    });
+    const result = await res.json();
+    if (result.success) {
+      alert(result.message || `Device '${displayName}' restored to active fleet!`);
+      closeModal();
+      loadNodes();
+      if (typeof loadRelays === 'function') loadRelays();
+    } else {
+      alert("Error restoring device: " + (result.error || "Unknown error"));
+    }
+  } catch (err) {
+    alert("Request failed: " + err.message);
+  }
+}
+window.restoreDeletedNode = restoreDeletedNode;
+
 
 // --------------------------------------------------------------------------
 // 🚪 ASSIGN NODE TO ROOM MODAL
@@ -730,9 +906,12 @@ async function showNodeSettingsModal(nodeId) {
         </div>
       </div>
 
-      <div style="display: flex; justify-content: flex-end; gap: 10px; padding-top: 14px; border-top: 1px solid #1e293b;">
-        <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
-        <button class="btn-save-settings" onclick="saveNodeSettings('${nodeId}')">Save Changes</button>
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-top: 14px; border-top: 1px solid #1e293b;">
+        <button type="button" class="btn btn-danger" style="background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.4); color: #ef4444; padding: 6px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer;" onclick="confirmDeleteNode('${nodeId}', '${escapeHtml(node.name || nodeId)}')">🗑️ Delete Device</button>
+        <div style="display: flex; gap: 10px;">
+          <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+          <button class="btn-save-settings" onclick="saveNodeSettings('${nodeId}')">Save Changes</button>
+        </div>
       </div>
     </div>
   `;
@@ -782,15 +961,24 @@ window.saveNodeSettings = saveNodeSettings;
 // --------------------------------------------------------------------------
 async function showNodeInfoModal(nodeId) {
   let node = (fleetData.nodes || []).find(n => n.node_id === nodeId) || { node_id: nodeId };
+  let channels = (fleetData.relays || []).filter(r => r.node_id === nodeId);
   try {
     const res = await fetchWithAuth(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}`);
     if (res.ok) {
       const data = await res.json();
       if (data.node) node = { ...node, ...data.node };
+      else node = { ...node, ...data };
+      if (Array.isArray(data.relays) && data.relays.length > 0) {
+        channels = data.relays;
+      } else if (Array.isArray(data.channels) && data.channels.length > 0) {
+        channels = data.channels;
+      }
     }
   } catch (e) {}
 
-  const channels = (fleetData.relays || []).filter(r => r.node_id === nodeId);
+  if (channels.length === 0 && Array.isArray(node.channels) && node.channels.length > 0) {
+    channels = node.channels;
+  }
   const isOnline = Boolean(node.is_online);
   const nodeIp = node.ip_address || node.ip || '';
   const isBreaker = nodeId.includes('30487D') || (node.hardware_type || '').includes('Breaker');
@@ -882,23 +1070,26 @@ async function showNodeInfoModal(nodeId) {
             </tr>
           </thead>
           <tbody>
-            ${channels.length === 0 ? '<tr><td colspan="5" style="padding: 12px; text-align: center; color: #64748b;">No channels configured.</td></tr>' : channels.map(c => `
+            ${channels.length === 0 ? '<tr><td colspan="5" style="padding: 12px; text-align: center; color: #64748b;">No channels configured.</td></tr>' : channels.map(c => {
+              const chNum = c.channel_id != null ? c.channel_id : c.id;
+              const isChOn = c.current_state === 1 || c.state === true || c.state === 1;
+              return `
               <tr style="border-bottom: 1px solid rgba(255,255,255,0.03);">
-                <td style="padding: 8px 12px; color: #38bdf8; font-weight: 600;">CH${c.channel_id}</td>
+                <td style="padding: 8px 12px; color: #38bdf8; font-weight: 600;">CH${chNum}</td>
                 <td style="padding: 8px 12px; color: #fff;">${escapeHtml(c.name)}</td>
-                <td style="padding: 8px 12px;"><span class="gpio-badge">GPIO ${c.pin != null ? c.pin : c.channel_id}</span></td>
+                <td style="padding: 8px 12px;"><span class="gpio-badge">GPIO ${c.pin != null ? c.pin : chNum}</span></td>
                 <td style="padding: 8px 12px;">
-                  <span style="color: ${c.current_state ? '#10b981' : '#ef4444'}; font-weight: 600;">
-                    ${c.current_state ? 'ON' : 'OFF'}
+                  <span style="color: ${isChOn ? '#10b981' : '#ef4444'}; font-weight: 600;">
+                    ${isChOn ? 'ON' : 'OFF'}
                   </span>
                 </td>
                 <td style="padding: 8px 12px; text-align: right;">
-                  <button class="btn btn-secondary" style="font-size: 11px; padding: 2px 8px;" onclick="toggleRelay('${c.node_id}', ${c.channel_id}, ${!c.current_state}); setTimeout(() => showNodeInfoModal('${nodeId}'), 300);">
+                  <button class="btn btn-secondary" style="font-size: 11px; padding: 2px 8px;" onclick="toggleRelay('${c.node_id || nodeId}', ${chNum}, ${!isChOn}); setTimeout(() => showNodeInfoModal('${nodeId}'), 300);">
                     Toggle
                   </button>
                 </td>
               </tr>
-            `).join('')}
+            `;}).join('')}
           </tbody>
         </table>
       </div>
@@ -915,6 +1106,7 @@ async function showNodeInfoModal(nodeId) {
             <button class="btn-neutral-action" style="color: #38bdf8; border-color: rgba(56,189,248,0.3);" onclick="showNodeLogsModal('${node.node_id}')">📜 Hardware Logs</button>
             <button class="btn-neutral-action" style="color: #a78bfa; border-color: rgba(167,139,250,0.3);" onclick="showNodeIrModal('${node.node_id}')">📡 IR Remote</button>
           ` : ''}
+          <button class="btn-neutral-action" style="color: #ef4444; border-color: rgba(239,68,68,0.4); background: rgba(239,68,68,0.1);" onclick="closeModal(); confirmDeleteNode('${node.node_id}', '${escapeHtml(node.name || node.node_id)}')">🗑️ Delete</button>
         </div>
         <button class="btn btn-primary" onclick="closeModal()">Close</button>
       </div>
@@ -1046,7 +1238,7 @@ async function refreshNodeLogs(nodeId) {
 // INFRARED (IR) CONTROLLER & LEARNER
 // --------------------------------------------------------------------------
 let irTrainingTimer = null;
-let capturedIrData = null;
+// Shared via core/state.js & window.capturedIrData
 
 function stopIrTrainingTimer() {
   if (irTrainingTimer) {
@@ -1322,6 +1514,37 @@ function handleNodeDiagnostics(nodeId) {
   showNodeInfoModal(nodeId);
 }
 
+async function pingNode(nodeId) {
+  if (!nodeId) return;
+  try {
+    const res = await fetchWithAuth(`${API_BASE}/nodes/${nodeId}/ping`, { method: 'POST' });
+    const data = await res.json();
+    if (data.success) {
+      if (typeof showToast === 'function') {
+        showToast({ title: '⚡ Node Ping Response', message: data.message || `Node ${nodeId} responded to ping`, severity: 'SUCCESS' });
+      } else {
+        alert(data.message || `Node ${nodeId} responded to ping`);
+      }
+      if (currentView === 'nodes') loadNodes();
+      else if (currentView === 'relays') loadRelays();
+      else if (currentView === 'overview') updateOverviewTelemetrySilently();
+    } else {
+      const errMsg = data.message || data.error || 'Node unreachable';
+      if (typeof showToast === 'function') {
+        showToast({ title: '⚡ Node Unreachable', message: errMsg, severity: 'WARNING' });
+      } else {
+        alert(`Node unreachable: ${errMsg}`);
+      }
+    }
+  } catch (err) {
+    if (typeof showToast === 'function') {
+      showToast({ title: '⚡ Ping Error', message: err.message, severity: 'ERROR' });
+    } else {
+      alert(`Ping error: ${err.message}`);
+    }
+  }
+}
+
 async function handleBatchPingFleet() {
   try {
     const res = await fetchWithAuth(`${API_BASE}/nodes/batch-ping`, { method: 'POST' });
@@ -1348,6 +1571,7 @@ async function handleBatchSyncFleetPins() {
 
 export {
   blastSavedIrButton,
+  confirmDeleteNode,
   getFilteredNodesList,
   getRoomOptionsForHomeHtml,
   handleAutoProvisionPcf,
@@ -1373,11 +1597,15 @@ export {
   onAddNodeHomeChange,
   onAssignNodeHomeChange,
   onNodeConfigHomeChange,
+  pingNode,
   refreshNodeLogs,
   renderDevicesRows,
+  renderDevicesView,
+  restoreDeletedNode,
   saveNodeSettings,
   showAddNodeModal,
   showAssignNodeModal,
+  showDeletedNodesModal,
   showNodeInfoModal,
   showNodeIrModal,
   showNodeLogsModal,
@@ -1391,6 +1619,7 @@ export {
 if (typeof window !== 'undefined') {
   Object.assign(window, {
     blastSavedIrButton,
+  confirmDeleteNode,
   getFilteredNodesList,
   getRoomOptionsForHomeHtml,
   handleAutoProvisionPcf,
@@ -1416,11 +1645,15 @@ if (typeof window !== 'undefined') {
   onAddNodeHomeChange,
   onAssignNodeHomeChange,
   onNodeConfigHomeChange,
+  pingNode,
   refreshNodeLogs,
   renderDevicesRows,
+  renderDevicesView,
+  restoreDeletedNode,
   saveNodeSettings,
   showAddNodeModal,
   showAssignNodeModal,
+  showDeletedNodesModal,
   showNodeInfoModal,
   showNodeIrModal,
   showNodeLogsModal,

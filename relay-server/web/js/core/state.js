@@ -31,6 +31,14 @@ export const state = {
     { time: '00:15:15', tag: 'INFO', msg: 'Tuya Smart Breaker online at 192.168.1.25' },
     { time: '00:15:02', tag: 'OTA', msg: 'Firmware status checked: nodes up-to-date' },
   ],
+  cachedHomes: [],
+  cachedRooms: [],
+  cachedHomesList: [],
+  cachedRoomsList: [],
+  cachedRelaysList: [],
+  activeViewingRoomId: null,
+  capturedIrData: null,
+  selectedFsNodeId: null,
   unreadNotifCount: 0,
 };
 

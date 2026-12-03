@@ -5,12 +5,12 @@ import { state } from '../../core/state.js';
 import { API_BASE } from '../../core/config.js';
 import { fetchWithAuth } from '../../api/http-client.js';
 import { showToast } from '../../shared/toast.js';
-import { openModal, closeModal } from '../../shared/modal.js';
+import { openModal, closeModal, closeAppModal } from '../../shared/modal.js';
 import { escapeHtml, formatBytes, formatUptime, formatPinBadge, timeAgo } from '../../shared/formatters.js';
 
 // 12. LITTLEFS FILESYSTEM MANAGER VIEW
 // ==============================================================================
-let selectedFsNodeId = null;
+// Shared via core/state.js & window.selectedFsNodeId
 let currentFsData = null;
 
 async function loadLittlefs() {
@@ -313,9 +313,19 @@ async function refreshLittlefsList() {
       }
 
       detailsEl.innerHTML = `
-        <div class="metric-card" style="border-left: 4px solid var(--accent-red);">
-          <h3 style="color: var(--accent-red);">Filesystem Query Failed</h3>
-          <p style="margin-top: 6px; color: var(--text-secondary);">${escapeHtml(data.error || 'Microcontroller was unresponsive')}</p>
+        <div class="metric-card" style="border-left: 4px solid var(--accent-red); padding: 24px;">
+          <div style="display: flex; align-items: flex-start; gap: 14px;">
+            <span style="font-size: 32px;">🔴</span>
+            <div style="flex: 1;">
+              <h3 style="color: var(--accent-red); margin: 0 0 8px 0; font-size: 16px;">Node Offline — Filesystem Explorer Unavailable</h3>
+              <p style="color: var(--text-secondary); margin: 0 0 12px 0; font-size: 13.5px; line-height: 1.5;">
+                ${escapeHtml(data.error || 'The target microcontroller is currently offline or unreachable. LittleFS filesystem explorer cannot be loaded until the node reconnects.')}
+              </p>
+              <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: 6px; padding: 12px; font-size: 12.5px; color: var(--text-muted);">
+                <strong>Status:</strong> The device is disconnected from the local network. Power on the microcontroller to inspect, upload, or download LittleFS files.
+              </div>
+            </div>
+          </div>
         </div>
       `;
       return;

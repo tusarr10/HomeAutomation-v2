@@ -5,21 +5,21 @@ import { state } from '../../core/state.js';
 import { API_BASE } from '../../core/config.js';
 import { fetchWithAuth } from '../../api/http-client.js';
 import { showToast } from '../../shared/toast.js';
-import { openModal, closeModal } from '../../shared/modal.js';
+import { openModal, closeModal, closeAppModal } from '../../shared/modal.js';
 import { escapeHtml, formatBytes, formatUptime, formatPinBadge, timeAgo } from '../../shared/formatters.js';
 
 // VIEW ③ & ④: ROOMS & HOMES MANAGEMENT (GROUPED BY HOME & 3D ROOM GUI)
 // ==========================================================================
 let currentRoomsHomesSubTab = 'rooms'; // 'rooms' or 'homes'
 let selectedRoomHomeFilter = 'all'; // 'all' or numeric homeId
-let activeViewingRoomId = null; // null or numeric roomId
+// Shared via core/state.js & window.activeViewingRoomId // null or numeric roomId
 let isRoomLayoutEditMode = false;
 let roomStageAngle = -42;
 let currentRoomViewMode = '2d'; // '2d' (architectural blueprint) or '3d' (isometric stage)
-let cachedRoomsList = [];
-let cachedHomesList = [];
+// Shared via core/state.js & window.cachedRoomsList
+// Shared via core/state.js & window.cachedHomesList
 let cachedNodesList = [];
-let cachedRelaysList = [];
+// Shared via core/state.js & window.cachedRelaysList
 
 async function loadRoomsAndHomes() {
   const container = document.getElementById("content-area");
@@ -1007,7 +1007,7 @@ function openEditRoomApplianceModal(nodeId, channelId, roomId) {
   const currentRelayKey = `${nodeId}:${channelId}`;
 
   const html = `
-    <div class="modal-box" style="max-width: 520px; width: 92%;">
+    <div class="modal-box" style="max-width: 520px; width: 92%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header" style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 12px;">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div id="edit-appliance-icon-preview" style="width: 40px; height: 40px; border-radius: 50%; background: #0f172a; border: 2px solid #38bdf8; display: flex; align-items: center; justify-content: center; font-size: 22px; box-shadow: 0 0 15px rgba(56, 189, 248, 0.4);">
@@ -1105,7 +1105,7 @@ function openAddRoomApplianceModal(roomId) {
   const availableRelays = allRelays.filter(r => (r.room || '').toLowerCase() !== (room.name || '').toLowerCase());
 
   const html = `
-    <div class="modal-box" style="max-width: 520px; width: 92%;">
+    <div class="modal-box" style="max-width: 520px; width: 92%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header" style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 12px;">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div id="edit-appliance-icon-preview" style="width: 40px; height: 40px; border-radius: 50%; background: #0f172a; border: 2px solid #10b981; display: flex; align-items: center; justify-content: center; font-size: 22px; box-shadow: 0 0 15px rgba(16, 185, 129, 0.4);">
@@ -1700,7 +1700,7 @@ function showAddRoomModal(preselectedHomeId = null) {
   ).join('');
 
   const modalHtml = `
-    <div class="modal-box" style="max-width: 480px; width: 90%;">
+    <div class="modal-box" style="max-width: 480px; width: 90%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div class="hardware-badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8;">🏠</div>
@@ -1832,7 +1832,7 @@ function showEditRoomModal(roomId) {
   const homes = (cachedHomesList && cachedHomesList.length > 0) ? cachedHomesList : (fleetData.homes || []);
 
   const modalHtml = `
-    <div class="modal-box" style="max-width: 480px; width: 90%;">
+    <div class="modal-box" style="max-width: 480px; width: 90%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div class="hardware-badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8;">✏️</div>
@@ -1971,7 +1971,7 @@ async function handleDeleteRoom(roomId, roomName) {
 
 function showCreateHomeModal() {
   const modalHtml = `
-    <div class="modal-box" style="max-width: 480px; width: 90%;">
+    <div class="modal-box" style="max-width: 480px; width: 90%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div class="hardware-badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8;">🏡</div>
@@ -2089,7 +2089,7 @@ function showEditHomeModal(homeId) {
   if (!home) return;
 
   const modalHtml = `
-    <div class="modal-box" style="max-width: 480px; width: 90%;">
+    <div class="modal-box" style="max-width: 480px; width: 90%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
           <div class="hardware-badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8;">✏️</div>

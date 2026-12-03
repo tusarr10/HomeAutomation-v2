@@ -804,7 +804,7 @@ function handleLiveEvent(type, data) {
     if (currentView === "nodes") loadNodes();
     else if (currentView === "overview") loadOverview();
   } else if (type === "poll_settings_changed") {
-    updateTopbarSyncIndicator(data);
+    if (typeof updateTopbarSyncIndicator === 'function') updateTopbarSyncIndicator(data);
   } else if (type === "command_executed" || type === "command_acknowledged") {
     if (currentView === "commands") loadCommands();
   } else if (type === "config_updated" || type === "config_synced") {
@@ -840,6 +840,12 @@ function openModal(htmlContent) {
 function closeModal() {
   const overlay = document.getElementById("global-modal-overlay");
   if (overlay) overlay.style.display = "none";
+}
+
+function closeAppModal() {
+  closeModal();
+  const appModal = document.getElementById("app-modal-container");
+  if (appModal) appModal.innerHTML = "";
 }
 
 function handleRealtimeIrEvent(nodeId, evt) {
