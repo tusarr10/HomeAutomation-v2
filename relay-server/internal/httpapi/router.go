@@ -787,7 +787,7 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 6. System Logs & Audit Events
-	if (path == "/api/v1/system/logs" || path == "/api/v1/logs/audit" || path == "/api/v1/system/audit-logs") && r.Method == http.MethodGet {
+	if (path == "/api/v1/system/logs" || path == "/api/v1/logs" || path == "/api/logs" || path == "/api/v1/logs/audit" || path == "/api/v1/system/audit-logs") && r.Method == http.MethodGet {
 		if rt.database != nil {
 			if auditLogs, err := rt.database.GetAuditLogs(100); err == nil && len(auditLogs) > 0 {
 				list := make([]map[string]interface{}, 0, len(auditLogs))
@@ -1228,7 +1228,7 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 11. Circuit Breaker Telemetry & Control
-	if (path == "/api/v1/breaker" || path == "/api/v1/breaker/status" || path == "/api/breaker/status") && r.Method == http.MethodGet {
+	if (path == "/api/v1/breaker" || path == "/api/v1/breaker/status" || path == "/api/breaker/status" || path == "/api/v1/breaker/telemetry" || path == "/api/breaker/telemetry") && r.Method == http.MethodGet {
 		b := rt.sm.GetBreaker()
 		var energySummary interface{}
 		if rt.database != nil {
@@ -1395,7 +1395,7 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 11b. Energy Consumption & Power Analytics Endpoints (P3 / Task RS-F6)
-	if path == "/api/v1/analytics/energy/summary" && r.Method == http.MethodGet {
+	if (path == "/api/v1/analytics/energy/summary" || path == "/api/v1/energy/summary" || path == "/api/energy/summary") && r.Method == http.MethodGet {
 		nodeID := r.URL.Query().Get("node_id")
 		if rt.database != nil {
 			summary := rt.database.GetEnergySummary(nodeID)
@@ -1411,7 +1411,7 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if path == "/api/v1/analytics/energy/history" && r.Method == http.MethodGet {
+	if (path == "/api/v1/analytics/energy/history" || path == "/api/v1/energy/history" || path == "/api/energy/history" || path == "/api/v1/energy/hourly" || path == "/api/energy/hourly") && r.Method == http.MethodGet {
 		rangeParam := r.URL.Query().Get("range")
 		if rangeParam == "" {
 			rangeParam = "24h"
@@ -1437,7 +1437,20 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if path == "/api/v1/analytics/energy/settings" && r.Method == http.MethodPost {
+	if (path == "/api/v1/analytics/energy/settings" || path == "/api/v1/energy/settings" || path == "/api/energy/settings") && r.Method == http.MethodGet {
+		if rt.database != nil {
+			settings := rt.database.GetEnergySettings()
+			sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "settings": settings})
+			return
+		}
+		sendJSON(w, http.StatusOK, map[string]interface{}{
+			"success": true,
+			"settings": map[string]interface{}{"tariff_rate": 0.15, "currency": "$", "monthly_budget": 50.0},
+		})
+		return
+	}
+
+	if (path == "/api/v1/analytics/energy/settings" || path == "/api/v1/energy/settings" || path == "/api/energy/settings") && r.Method == http.MethodPost {
 		var req map[string]interface{}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "Invalid request body"})

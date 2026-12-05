@@ -234,8 +234,8 @@ class TuyaBreakerBridge {
     if (dps['102']) {
       this.logSerial('RX', 'DP102', `Stream: "${dps['102']}" -> V=${decoded.voltage_v}V | I=${decoded.current_a}A | P=${decoded.power_w}W | PF=${decoded.power_factor || '0.99'}`);
     }
-    this.logSerial('RX', 'STATUS', `Contact=${decoded.switch_state ? 'ON (Closed)' : 'OFF (Tripped)'} | Lock=${decoded.child_lock ? 'LOCKED' : 'Unlocked'} | Temp=${decoded.temperature_c}°C (Limit DP 115=${decoded.high_temp_threshold_c || 94}°C)`);
-    this.logSerial('RX', 'PROTECT', `EarthLeakage=${decoded.leakage_current_ma}mA (Trip DP 132=${decoded.leakage_threshold_ma}mA) | Overcurrent=${decoded.overcurrent_limit_a || 30}A | Overvol DP 121=${dps['121'] || 14144}`);
+    this.logSerial('RX', 'STATUS', `Contact=${decoded.switch_state ? 'ON (Closed)' : 'OFF (Tripped)'} | Lock=${decoded.child_lock ? 'LOCKED' : 'Unlocked'} | Temp=${decoded.temperature_c}°C (Cutoff=${decoded.high_temp_threshold_c || 100}°C)`);
+    this.logSerial('RX', 'PROTECT', `EarthLeakage=${decoded.leakage_current_ma}mA (DP 107, Limit=${decoded.leakage_threshold_ma || 30}mA) | NoticeBit(DP 126)=${dps['126'] ?? 0} | PF(DP 115)=${decoded.power_factor}`);
     this.logSerial('RX', 'RAW_DPS', JSON.stringify(dps));
 
     // 4. Broadcast real-time WebSocket event

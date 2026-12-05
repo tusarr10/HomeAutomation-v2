@@ -104,20 +104,27 @@ type BreakerDecoded struct {
 	FrequencyHz          float64         `json:"frequency_hz"`
 	TemperatureC         float64         `json:"temperature_c"`
 	TotalEnergyKWh       float64         `json:"total_energy_kwh"`
-	LeakageCurrentMA     float64         `json:"leakage_current_ma"`
-	LeakageThresholdMA   float64         `json:"leakage_threshold_ma"`
-	LeakageMasterEnabled bool            `json:"leakage_master_enabled"`
-	LeakageDelayS        float64         `json:"leakage_delay_s"`
-	HighTempThresholdC   float64         `json:"high_temp_threshold_c"`
-	OvercurrentLimitA    float64         `json:"overcurrent_limit_a"`
-	OvercurrentDelayS    float64         `json:"overcurrent_delay_s"`
-	ProtectionDelayS     float64         `json:"protection_delay_s"`
-	AutoRecloseDelayS    float64         `json:"auto_reclose_delay_s"`
-	AutoRecloseEnabled   bool            `json:"auto_reclose_enabled"`
-	AutoRecloseAttempts  float64         `json:"auto_reclose_attempts"`
-	OvervoltageThreshold float64         `json:"overvoltage_threshold"`
-	OvervoltageDelayS    float64         `json:"overvoltage_delay_s"`
-	BalanceThreshold     float64         `json:"balance_threshold"`
+	LeakageCurrentMA      float64         `json:"leakage_current_ma"`
+	LeakageThresholdMA    float64         `json:"leakage_threshold_ma"`
+	LeakageRecoveryDelayS float64         `json:"leakage_recovery_delay_s"`
+	LeakageCount          float64         `json:"leakage_count"`
+	LeakageMasterEnabled  bool            `json:"leakage_master_enabled"`
+	LeakageDelayS         float64         `json:"leakage_delay_s"`
+	OcProtectionDelayS    float64         `json:"oc_protection_delay_s"`
+	OcRecoveryDelayS      float64         `json:"oc_recovery_delay_s"`
+	OcCount               float64         `json:"oc_count"`
+	HighTempThresholdC    float64         `json:"high_temp_threshold_c"`
+	OvercurrentLimitA     float64         `json:"overcurrent_limit_a"`
+	OvercurrentDelayS     float64         `json:"overcurrent_delay_s"`
+	ProtectionDelayS      float64         `json:"protection_delay_s"`
+	AutoRecloseDelayS     float64         `json:"auto_reclose_delay_s"`
+	AutoRecloseEnabled    bool            `json:"auto_reclose_enabled"`
+	AutoRecloseAttempts   float64         `json:"auto_reclose_attempts"`
+	OvervoltageThreshold  float64         `json:"overvoltage_threshold"`
+	OvervoltageDelayS     float64         `json:"overvoltage_delay_s"`
+	BalanceThreshold      float64         `json:"balance_threshold"`
+	NoticeDisplayRaw      int64           `json:"notice_display_raw"`
+	OutagePowerNotice     bool            `json:"outage_power_notice"`
 	ChildLock            bool            `json:"child_lock"`
 	PowerOnBehavior      string          `json:"power_on_behavior"`
 	ModelStr             string          `json:"model_str"`
@@ -1918,10 +1925,29 @@ func (sm *StateManager) UpdateNodeSettings(nodeID, name, ip, room string, homeID
 	return n, nil
 }
 
+func cloneBreakerData(b BreakerData) BreakerData {
+	if b.Reading.DPS != nil {
+		dpsCopy := make(map[string]interface{}, len(b.Reading.DPS))
+		for k, v := range b.Reading.DPS {
+			dpsCopy[k] = v
+		}
+		b.Reading.DPS = dpsCopy
+	}
+	if b.Reading.Decoded.Faults != nil {
+		faultsCopy := make(map[string]bool, len(b.Reading.Decoded.Faults))
+		for k, v := range b.Reading.Decoded.Faults {
+			faultsCopy[k] = v
+		}
+		b.Reading.Decoded.Faults = faultsCopy
+	}
+	return b
+}
+
 func (sm *StateManager) UpdateBreaker(b BreakerData) {
+	b = cloneBreakerData(b)
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 	sm.breaker = b
+	sm.mu.Unlock()
 
 	breakerNodeID := b.Config.DeviceID
 	if breakerNodeID == "" {
@@ -1929,14 +1955,14 @@ func (sm *StateManager) UpdateBreaker(b BreakerData) {
 	}
 
 	payload := map[string]interface{}{
-		"nodeId":        breakerNodeID,
-		"isOnline":      b.Reading.Online,
-		"timestamp":     b.Reading.Timestamp,
-		"config":        b.Config,
-		"reading":       b.Reading,
-		"decoded":       b.Reading.Decoded,
-		"dps":           b.Reading.DPS,
-		"source":        b.Reading.Source,
+		"nodeId":    breakerNodeID,
+		"isOnline":  b.Reading.Online,
+		"timestamp": b.Reading.Timestamp,
+		"config":    b.Config,
+		"reading":   b.Reading,
+		"decoded":   b.Reading.Decoded,
+		"dps":       b.Reading.DPS,
+		"source":    b.Reading.Source,
 	}
 
 	sm.emit("breaker_telemetry", payload)
@@ -1963,7 +1989,7 @@ func (sm *StateManager) UpdateBreaker(b BreakerData) {
 func (sm *StateManager) GetBreaker() BreakerData {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
-	return sm.breaker
+	return cloneBreakerData(sm.breaker)
 }
 
 func (sm *StateManager) StartOfflineWatcher(timeoutSec int) {

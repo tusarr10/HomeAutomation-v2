@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -1739,7 +1740,44 @@ func (db *DB) CreateSession(userID int, ip, ua string) (string, error) {
 
 // ------------------- Overview Statistics -------------------
 
+var (
+	overviewCacheMu     sync.RWMutex
+	overviewCacheStats  map[string]any
+	overviewCacheExpiry time.Time
+)
+
+func cloneAnyMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		if sub, ok := v.(map[string]any); ok {
+			dst[k] = cloneAnyMap(sub)
+		} else {
+			dst[k] = v
+		}
+	}
+	return dst
+}
+
+func cloneOverviewWithCentral(src map[string]any, isCentralOnline bool) map[string]any {
+	res := cloneAnyMap(src)
+	if srv, ok := res["server"].(map[string]any); ok {
+		srv["central_online"] = isCentralOnline
+	}
+	return res
+}
+
 func (db *DB) GetOverviewStats(isCentralOnline bool) map[string]any {
+	overviewCacheMu.RLock()
+	if overviewCacheStats != nil && time.Now().Before(overviewCacheExpiry) {
+		res := cloneOverviewWithCentral(overviewCacheStats, isCentralOnline)
+		overviewCacheMu.RUnlock()
+		return res
+	}
+	overviewCacheMu.RUnlock()
+
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 
@@ -1754,7 +1792,7 @@ func (db *DB) GetOverviewStats(isCentralOnline bool) map[string]any {
 	_ = db.QueryRow("SELECT COUNT(*) FROM rooms").Scan(&totalRooms)
 	_ = db.QueryRow("SELECT COUNT(*), COALESCE(SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END), 0) FROM automations").Scan(&totalAutos, &enabledAutos)
 
-	return map[string]any{
+	res := map[string]any{
 		"nodes": map[string]any{
 			"total":   totalNodes,
 			"online":  onlineNodes,
@@ -1827,6 +1865,13 @@ func (db *DB) GetOverviewStats(isCentralOnline bool) map[string]any {
 			"central_online": isCentralOnline,
 		},
 	}
+
+	overviewCacheMu.Lock()
+	overviewCacheStats = res
+	overviewCacheExpiry = time.Now().Add(3 * time.Second)
+	overviewCacheMu.Unlock()
+
+	return cloneOverviewWithCentral(res, isCentralOnline)
 }
 
 // ------------------- Offline Sync Spool -------------------
@@ -2109,10 +2154,45 @@ func (db *DB) RecordEnergySnapshot(data map[string]any) (int64, float64, error) 
 	}
 
 	id, _ := res.LastInsertId()
+
+	energyCacheMu.Lock()
+	delete(energyCache, nodeID)
+	delete(energyCache, "")
+	energyCacheMu.Unlock()
+
 	return id, deltaEnergyKWh, nil
 }
 
+type energyCacheEntry struct {
+	summary   EnergySummary
+	expiresAt time.Time
+}
+
+var (
+	energyCacheMu sync.RWMutex
+	energyCache   = make(map[string]energyCacheEntry)
+)
+
+func cloneEnergySummary(s EnergySummary) EnergySummary {
+	return EnergySummary{
+		Current:   cloneAnyMap(s.Current),
+		Today:     cloneAnyMap(s.Today),
+		Last24h:   cloneAnyMap(s.Last24h),
+		Yesterday: cloneAnyMap(s.Yesterday),
+		ThisMonth: cloneAnyMap(s.ThisMonth),
+		Settings:  s.Settings,
+	}
+}
+
 func (db *DB) GetEnergySummary(nodeID string) EnergySummary {
+	energyCacheMu.RLock()
+	if entry, ok := energyCache[nodeID]; ok && time.Now().Before(entry.expiresAt) {
+		cloned := cloneEnergySummary(entry.summary)
+		energyCacheMu.RUnlock()
+		return cloned
+	}
+	energyCacheMu.RUnlock()
+
 	settings := db.GetEnergySettings()
 
 	db.mu.RLock()
@@ -2188,25 +2268,34 @@ func (db *DB) GetEnergySummary(nodeID string) EnergySummary {
 		}
 	}
 
-	// 2. Today's total delta kWh
+	// 2. Fast Indexed Range Dates
 	now := time.Now()
-	todayStr := now.Format("2006-01-02")
-	yestStr := now.AddDate(0, 0, -1).Format("2006-01-02")
+	todayStart := now.Format("2006-01-02") + " 00:00:00"
+	tomorrowStart := now.AddDate(0, 0, 1).Format("2006-01-02") + " 00:00:00"
+	yestStart := now.AddDate(0, 0, -1).Format("2006-01-02") + " 00:00:00"
 	cutoff24h := now.Add(-24 * time.Hour).Format("2006-01-02 15:04:05")
-	monthStr := now.Format("2006-01")
 
+	monthStart := fmt.Sprintf("%04d-%02d-01 00:00:00", now.Year(), int(now.Month()))
+	nextYear, nextMonth := now.Year(), int(now.Month())+1
+	if nextMonth > 12 {
+		nextMonth = 1
+		nextYear++
+	}
+	nextMonthStart := fmt.Sprintf("%04d-%02d-01 00:00:00", nextYear, nextMonth)
+
+	// Today
 	queryToday := `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w, AVG(voltage_v) as avg_v, AVG(power_w) as avg_w
-		FROM energy_history WHERE date(timestamp) = ?`
+		FROM energy_history WHERE timestamp >= ? AND timestamp < ?`
 	var (
 		todayKwh, todayPeak, todayAvgV, todayAvgW float64
 	)
 	var errToday error
 	if nodeID != "" {
 		queryToday = `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w, AVG(voltage_v) as avg_v, AVG(power_w) as avg_w
-			FROM energy_history WHERE date(timestamp) = ? AND node_id = ?`
-		errToday = db.QueryRow(queryToday, todayStr, nodeID).Scan(&todayKwh, &todayPeak, &todayAvgV, &todayAvgW)
+			FROM energy_history WHERE node_id = ? AND timestamp >= ? AND timestamp < ?`
+		errToday = db.QueryRow(queryToday, nodeID, todayStart, tomorrowStart).Scan(&todayKwh, &todayPeak, &todayAvgV, &todayAvgW)
 	} else {
-		errToday = db.QueryRow(queryToday, todayStr).Scan(&todayKwh, &todayPeak, &todayAvgV, &todayAvgW)
+		errToday = db.QueryRow(queryToday, todayStart, tomorrowStart).Scan(&todayKwh, &todayPeak, &todayAvgV, &todayAvgW)
 	}
 	if errToday == nil {
 		todayKwh = mathRound(todayKwh, 3)
@@ -2221,17 +2310,17 @@ func (db *DB) GetEnergySummary(nodeID string) EnergySummary {
 
 	// 3. Yesterday's total delta kWh
 	queryYesterday := `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w
-		FROM energy_history WHERE date(timestamp) = ?`
+		FROM energy_history WHERE timestamp >= ? AND timestamp < ?`
 	var (
 		yestKwh, yestPeak float64
 	)
 	var errYest error
 	if nodeID != "" {
 		queryYesterday = `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w
-			FROM energy_history WHERE date(timestamp) = ? AND node_id = ?`
-		errYest = db.QueryRow(queryYesterday, yestStr, nodeID).Scan(&yestKwh, &yestPeak)
+			FROM energy_history WHERE node_id = ? AND timestamp >= ? AND timestamp < ?`
+		errYest = db.QueryRow(queryYesterday, nodeID, yestStart, todayStart).Scan(&yestKwh, &yestPeak)
 	} else {
-		errYest = db.QueryRow(queryYesterday, yestStr).Scan(&yestKwh, &yestPeak)
+		errYest = db.QueryRow(queryYesterday, yestStart, todayStart).Scan(&yestKwh, &yestPeak)
 	}
 	if errYest == nil {
 		yestKwh = mathRound(yestKwh, 3)
@@ -2251,8 +2340,8 @@ func (db *DB) GetEnergySummary(nodeID string) EnergySummary {
 	var err24h error
 	if nodeID != "" {
 		query24h = `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w, AVG(voltage_v) as avg_v, AVG(power_w) as avg_w
-			FROM energy_history WHERE timestamp >= ? AND node_id = ?`
-		err24h = db.QueryRow(query24h, cutoff24h, nodeID).Scan(&k24, &p24, &v24, &w24)
+			FROM energy_history WHERE node_id = ? AND timestamp >= ?`
+		err24h = db.QueryRow(query24h, nodeID, cutoff24h).Scan(&k24, &p24, &v24, &w24)
 	} else {
 		err24h = db.QueryRow(query24h, cutoff24h).Scan(&k24, &p24, &v24, &w24)
 	}
@@ -2270,17 +2359,17 @@ func (db *DB) GetEnergySummary(nodeID string) EnergySummary {
 
 	// 5. This Month's total delta kWh & projections
 	queryMonth := `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w
-		FROM energy_history WHERE strftime('%Y-%m', timestamp) = ?`
+		FROM energy_history WHERE timestamp >= ? AND timestamp < ?`
 	var (
 		monthKwh, monthPeak float64
 	)
 	var errMonth error
 	if nodeID != "" {
 		queryMonth = `SELECT COALESCE(SUM(delta_energy_kwh), 0) as kwh, MAX(power_w) as peak_w
-			FROM energy_history WHERE strftime('%Y-%m', timestamp) = ? AND node_id = ?`
-		errMonth = db.QueryRow(queryMonth, monthStr, nodeID).Scan(&monthKwh, &monthPeak)
+			FROM energy_history WHERE node_id = ? AND timestamp >= ? AND timestamp < ?`
+		errMonth = db.QueryRow(queryMonth, nodeID, monthStart, nextMonthStart).Scan(&monthKwh, &monthPeak)
 	} else {
-		errMonth = db.QueryRow(queryMonth, monthStr).Scan(&monthKwh, &monthPeak)
+		errMonth = db.QueryRow(queryMonth, monthStart, nextMonthStart).Scan(&monthKwh, &monthPeak)
 	}
 	if errMonth == nil {
 		monthKwh = mathRound(monthKwh, 3)
@@ -2297,7 +2386,14 @@ func (db *DB) GetEnergySummary(nodeID string) EnergySummary {
 		}
 	}
 
-	return summary
+	energyCacheMu.Lock()
+	energyCache[nodeID] = energyCacheEntry{
+		summary:   summary,
+		expiresAt: time.Now().Add(10 * time.Second),
+	}
+	energyCacheMu.Unlock()
+
+	return cloneEnergySummary(summary)
 }
 
 func (db *DB) GetEnergyHistory(rangeStr string, nodeID string) []EnergyHistorySlot {
@@ -2334,9 +2430,9 @@ func (db *DB) GetEnergyHistory(rangeStr string, nodeID string) []EnergyHistorySl
 			             ROUND(MAX(power_w), 1) as peak_w,
 			             ROUND(AVG(voltage_v), 1) as avg_v
 			      FROM energy_history
-			      WHERE timestamp >= ? AND node_id = ?
+			      WHERE node_id = ? AND timestamp >= ?
 			      GROUP BY slot ORDER BY slot ASC`
-			rows, err = db.Query(q, sinceStr, nodeID)
+			rows, err = db.Query(q, nodeID, sinceStr)
 		} else {
 			rows, err = db.Query(q, sinceStr)
 		}
@@ -2393,9 +2489,9 @@ func (db *DB) GetEnergyHistory(rangeStr string, nodeID string) []EnergyHistorySl
 		             ROUND(MAX(power_w), 1) as peak_w,
 		             ROUND(AVG(voltage_v), 1) as avg_v
 		      FROM energy_history
-		      WHERE timestamp >= ? AND node_id = ?
+		      WHERE node_id = ? AND timestamp >= ?
 		      GROUP BY slot ORDER BY slot ASC`
-		rows, err = db.Query(q, sinceStr, nodeID)
+		rows, err = db.Query(q, nodeID, sinceStr)
 	} else {
 		rows, err = db.Query(q, sinceStr)
 	}

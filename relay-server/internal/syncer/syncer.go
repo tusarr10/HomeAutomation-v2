@@ -617,25 +617,48 @@ func applyDecodedDP(cur *state.BreakerData, dp string, val interface{}) {
 		if sVal, ok := val.(string); ok {
 			cur.Reading.Decoded.PowerOnBehavior = sVal
 		}
+	case "107":
+		if fVal, ok := toFloat(val); ok {
+			cur.Reading.Decoded.LeakageCurrentMA = fVal
+		}
 	case "115":
 		if fVal, ok := toFloat(val); ok {
-			cur.Reading.Decoded.HighTempThresholdC = fVal
+			cur.Reading.Decoded.PowerFactor = float64(int(fVal+0.5)) / 100.0
+		}
+	case "120":
+		if fVal, ok := toFloat(val); ok {
+			cur.Reading.Decoded.OvercurrentLimitA = fVal
 		}
 	case "121":
 		if fVal, ok := toFloat(val); ok {
 			cur.Reading.Decoded.OvervoltageThreshold = fVal
 		}
+	case "126":
+		if fVal, ok := toFloat(val); ok {
+			noticeRaw := int64(fVal)
+			cur.Reading.Decoded.NoticeDisplayRaw = noticeRaw
+			cur.Reading.Decoded.OutagePowerNotice = (noticeRaw & 1) != 0
+		}
 	case "132":
 		if fVal, ok := toFloat(val); ok {
-			cur.Reading.Decoded.LeakageThresholdMA = fVal
+			cur.Reading.Decoded.LeakageRecoveryDelayS = fVal
 		}
 	case "127":
 		if bVal, ok := val.(bool); ok {
 			cur.Reading.Decoded.LeakageMasterEnabled = bVal
 		}
+	case "129":
+		if fVal, ok := toFloat(val); ok {
+			cur.Reading.Decoded.OcProtectionDelayS = fVal
+			cur.Reading.Decoded.LeakageDelayS = fVal
+		}
 	case "130":
 		if fVal, ok := toFloat(val); ok {
-			cur.Reading.Decoded.OvercurrentLimitA = fVal
+			cur.Reading.Decoded.OcRecoveryDelayS = fVal
+		}
+	case "131":
+		if fVal, ok := toFloat(val); ok {
+			cur.Reading.Decoded.OcCount = fVal
 		}
 	case "119":
 		if bVal, ok := val.(bool); ok {
@@ -647,6 +670,7 @@ func applyDecodedDP(cur *state.BreakerData, dp string, val interface{}) {
 		}
 	case "133":
 		if fVal, ok := toFloat(val); ok {
+			cur.Reading.Decoded.LeakageCount = fVal
 			cur.Reading.Decoded.AutoRecloseAttempts = fVal
 		}
 	}

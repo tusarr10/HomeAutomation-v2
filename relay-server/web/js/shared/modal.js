@@ -17,3 +17,9 @@ export function closeModal() {
   const overlay = document.getElementById('global-modal-overlay');
   if (overlay) overlay.style.display = 'none';
 }
+
+export function closeAppModal() {
+  closeModal();
+  const appModal = document.getElementById('app-modal-container');
+  if (appModal) appModal.innerHTML = '';
+}

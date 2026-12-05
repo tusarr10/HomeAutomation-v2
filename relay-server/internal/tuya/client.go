@@ -369,8 +369,8 @@ func (c *Client) QueryStatus() (state.BreakerData, error) {
 		}
 	}
 
-	// Trigger UPDATEDPS for fresh DP 102 stream
-	refreshMsg, _ := c.packMessage(CmdUpdateDPS, []byte("{\"dpId\":[17,26,38,40,101,102,103,112,114,115,126,132]}"), c.sessionKey)
+	// Trigger UPDATEDPS for fresh DP 102 stream and leakage/alarm DPs
+	refreshMsg, _ := c.packMessage(CmdUpdateDPS, []byte("{\"dpId\":[17,26,38,40,101,102,103,107,109,110,112,114,115,126,132]}"), c.sessionKey)
 	if refreshMsg != nil {
 		_, _ = c.conn.Write(refreshMsg)
 		// Quick read if status packet arrives
@@ -496,51 +496,107 @@ func decodeDPS(dps map[string]interface{}) state.BreakerDecoded {
 		dec.TotalEnergyKWh = math.Round((v/100.0)*100) / 100
 	}
 
-	// Temperature probe (DP 114) & threshold (DP 115)
+	// Temperature probe (DP 114)
 	if v, ok := getFloat(dps["114"]); ok {
 		dec.TemperatureC = v
 	}
-	if v, ok := getFloat(dps["115"]); ok {
-		dec.HighTempThresholdC = v
-	} else {
-		dec.HighTempThresholdC = 93.0
-	}
 
-	// Leakage current (DP 126) & threshold (DP 132)
-	if v, ok := getFloat(dps["126"]); ok {
+	// Official Thing Model (z5humpatqlqefnfe): DP 107 is leakage_current (mA, scale 0);
+	// DP 126 is notice_display bitmap (bit 0 = outagepwoer_notice, bit 1 = arrearage_notice, bit 2 = Insufficient_notice).
+	if v, ok := getFloat(dps["107"]); ok {
 		dec.LeakageCurrentMA = v
 	}
-	if v, ok := getFloat(dps["132"]); ok {
-		dec.LeakageThresholdMA = v
-	} else {
-		dec.LeakageThresholdMA = 200.0
+	if v, ok := getFloat(dps["126"]); ok {
+		noticeRaw := int64(v)
+		dec.NoticeDisplayRaw = noticeRaw
+		dec.OutagePowerNotice = (noticeRaw & 1) != 0
 	}
 
-	// Leakage master & delay (DP 127, 129)
+	// Optional DP 109 (alarm_set_1) & DP 110 (alarm_set_2) packed 4-byte base64 rules
+	leakageThreshMA := 30.0
+	highTempThreshC := 100.0
+	overcurrentLimitA := 63.0
+	if v, ok := getFloat(dps["120"]); ok && v > 0 {
+		overcurrentLimitA = v
+	}
+	if raw109, ok := dps["109"].(string); ok && raw109 != "" {
+		if rawBytes, err := base64.StdEncoding.DecodeString(raw109); err == nil {
+			for i := 0; i+3 < len(rawBytes); i += 4 {
+				tID := rawBytes[i]
+				valU16 := binary.BigEndian.Uint16(rawBytes[i+2 : i+4])
+				if tID == 4 {
+					leakageThreshMA = float64(valU16)
+				} else if tID == 5 {
+					highTempThreshC = float64(int16(valU16))
+				}
+			}
+		}
+	}
+	if raw110, ok := dps["110"].(string); ok && raw110 != "" {
+		if rawBytes, err := base64.StdEncoding.DecodeString(raw110); err == nil {
+			for i := 0; i+3 < len(rawBytes); i += 4 {
+				tID := rawBytes[i]
+				valU16 := binary.BigEndian.Uint16(rawBytes[i+2 : i+4])
+				if tID == 1 {
+					overcurrentLimitA = float64(valU16)
+				}
+			}
+		}
+	}
+
+	dec.LeakageThresholdMA = leakageThreshMA
+	dec.HighTempThresholdC = highTempThreshC
+	dec.OvercurrentLimitA = overcurrentLimitA
+
+	// Leakage recovery delay (DP 132) & count (DP 133)
+	if v, ok := getFloat(dps["132"]); ok {
+		dec.LeakageRecoveryDelayS = v
+	} else {
+		dec.LeakageRecoveryDelayS = 200.0
+	}
+	if v, ok := getFloat(dps["133"]); ok {
+		dec.LeakageCount = v
+		dec.AutoRecloseAttempts = v
+	} else {
+		dec.LeakageCount = 10.0
+		dec.AutoRecloseAttempts = 10.0
+	}
+
+	// Sync DP Info (DP 127) & Overcurrent protection delay / recovery delay / count (DP 129, 130, 131)
 	if v, ok := dps["127"].(bool); ok {
 		dec.LeakageMasterEnabled = v
 	} else {
 		dec.LeakageMasterEnabled = true
 	}
 	if v, ok := getFloat(dps["129"]); ok {
+		dec.OcProtectionDelayS = v
 		dec.LeakageDelayS = v
 	} else {
+		dec.OcProtectionDelayS = 1.0
 		dec.LeakageDelayS = 1.0
 	}
-
-	// Overcurrent limit & delay (DP 130, 116 / 131)
 	if v, ok := getFloat(dps["130"]); ok {
-		dec.OvercurrentLimitA = v
+		dec.OcRecoveryDelayS = v
 	} else {
-		dec.OvercurrentLimitA = 30.0
+		dec.OcRecoveryDelayS = 30.0
 	}
+	if v, ok := getFloat(dps["131"]); ok {
+		dec.OcCount = v
+	}
+
+	// Power-on timer (DP 116) & protection trip delay (DP 117)
 	if v, ok := getFloat(dps["116"]); ok {
 		dec.OvercurrentDelayS = v
 	} else {
 		dec.OvercurrentDelayS = 5.0
 	}
+	if v, ok := getFloat(dps["117"]); ok {
+		dec.ProtectionDelayS = v
+	} else {
+		dec.ProtectionDelayS = 1.0
+	}
 
-	// Overvoltage threshold & delay (DP 121, 105)
+	// Overvoltage threshold & delay (DP 121, 105) & balance threshold (DP 123)
 	if v, ok := getFloat(dps["121"]); ok {
 		dec.OvervoltageThreshold = v
 	} else {
@@ -549,8 +605,13 @@ func decodeDPS(dps map[string]interface{}) state.BreakerDecoded {
 	if v, ok := getFloat(dps["105"]); ok {
 		dec.OvervoltageDelayS = v
 	}
+	if v, ok := getFloat(dps["123"]); ok {
+		dec.BalanceThreshold = v
+	} else {
+		dec.BalanceThreshold = 1000
+	}
 
-	// Auto-reclose (DP 119, 118, 133)
+	// Energy saving backlight mode / Auto-reclose (DP 119, 118)
 	if v, ok := dps["119"].(bool); ok {
 		dec.AutoRecloseEnabled = v
 	} else {
@@ -560,11 +621,6 @@ func decodeDPS(dps map[string]interface{}) state.BreakerDecoded {
 		dec.AutoRecloseDelayS = v
 	} else {
 		dec.AutoRecloseDelayS = 30.0
-	}
-	if v, ok := getFloat(dps["133"]); ok {
-		dec.AutoRecloseAttempts = v
-	} else {
-		dec.AutoRecloseAttempts = 10.0
 	}
 
 	// Hardware safety fault bitmask (DP 26)
@@ -608,7 +664,10 @@ func decodeDPS(dps map[string]interface{}) state.BreakerDecoded {
 			apparentVA := dec.VoltageV * dec.CurrentA
 			dec.ApparentPowerVA = math.Round(apparentVA*10) / 10
 
-			if apparentVA > 0 {
+			// Official Thing Model DP 115: power_factor (scale 2, e.g. 92 -> 0.92)
+			if v, ok := getFloat(dps["115"]); ok && v > 0 {
+				dec.PowerFactor = math.Round((v/100.0)*100) / 100
+			} else if apparentVA > 0 {
 				dec.PowerFactor = math.Round((dec.PowerW/apparentVA)*1000) / 1000
 				if dec.PowerFactor > 1.0 {
 					dec.PowerFactor = 0.99
@@ -616,6 +675,13 @@ func decodeDPS(dps map[string]interface{}) state.BreakerDecoded {
 			} else {
 				dec.PowerFactor = 0.99
 			}
+		}
+	}
+
+	// Fallback if DP 102 wasn't present but DP 115 is
+	if dec.PowerFactor == 0 {
+		if v, ok := getFloat(dps["115"]); ok && v > 0 {
+			dec.PowerFactor = math.Round((v/100.0)*100) / 100
 		}
 	}
 

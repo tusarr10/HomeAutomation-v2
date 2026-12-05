@@ -5,7 +5,7 @@ import { state } from '../../core/state.js';
 import { API_BASE } from '../../core/config.js';
 import { fetchWithAuth } from '../../api/http-client.js';
 import { showToast } from '../../shared/toast.js';
-import { openModal, closeModal } from '../../shared/modal.js';
+import { openModal, closeModal, closeAppModal } from '../../shared/modal.js';
 import { escapeHtml, formatBytes, formatUptime, formatPinBadge, timeAgo } from '../../shared/formatters.js';
 
 // 13. DEVICE CONFIGURATION & SYNCHRONIZATION ENGINE VIEW

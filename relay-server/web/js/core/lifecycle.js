@@ -92,7 +92,9 @@ function loadCurrentView() {
     return;
   }
   const container = document.getElementById("content-area");
-  container.innerHTML = `<div style="text-align:center; padding: 40px; color: var(--text-secondary);">Loading ${currentView}...</div>`;
+  if (!container.firstElementChild) {
+    container.innerHTML = `<div style="text-align:center; padding: 40px; color: var(--text-secondary);"><span class="pulse-dot"></span> Loading ${currentView}...</div>`;
+  }
 
   switch (currentView) {
     case "overview": loadOverview(); break;
@@ -150,25 +152,32 @@ function initAppLifecycle() {
     }
   }, 25000);
 
-  // Continuous 3s fallback poller for live breaker & overview telemetry
+  // Adaptive poller for live breaker & overview telemetry
+  let pollerTicks = 0;
   setInterval(() => {
-    if (state.currentUser) {
-      if (state.currentView === "overview") {
-        if (typeof updateOverviewTelemetrySilently === 'function') {
-          updateOverviewTelemetrySilently();
-        }
-      } else if (state.currentView === "breaker") {
-        fetchWithAuth(`${API_BASE}/breaker/status`)
-          .then(r => r.json())
-          .then(d => {
-            if (d && d.success && typeof updateBreakerDom === 'function') {
-              updateBreakerDom(d);
-            }
-          })
-          .catch(() => {});
-      }
+    if (!state.currentUser) return;
+    pollerTicks++;
+    const isWsOpen = state.ws && state.ws.readyState === WebSocket.OPEN;
+    // When WebSocket is active, poll every 10s (every 5 ticks of 2s timer).
+    // When WS is disconnected, poll every 2s (every tick) as fallback.
+    if (isWsOpen && (pollerTicks % 5 !== 0)) {
+      return;
     }
-  }, 3000);
+    if (state.currentView === "overview") {
+      if (typeof updateOverviewTelemetrySilently === 'function') {
+        updateOverviewTelemetrySilently();
+      }
+    } else if (state.currentView === "breaker") {
+      fetchWithAuth(`${API_BASE}/breaker/status`)
+        .then(r => r.json())
+        .then(d => {
+          if (d && d.success && typeof updateBreakerDom === 'function') {
+            updateBreakerDom(d);
+          }
+        })
+        .catch(() => {});
+    }
+  }, 2000);
 }
 
 

@@ -118,25 +118,32 @@ function initAppLifecycle() {{
     }}
   }}, 25000);
 
-  // Continuous 3s fallback poller for live breaker & overview telemetry
+  // Adaptive poller for live breaker & overview telemetry
+  let pollerTicks = 0;
   setInterval(() => {{
-    if (state.currentUser) {{
-      if (state.currentView === "overview") {{
-        if (typeof updateOverviewTelemetrySilently === 'function') {{
-          updateOverviewTelemetrySilently();
-        }}
-      }} else if (state.currentView === "breaker") {{
-        fetchWithAuth(`${{API_BASE}}/breaker/status`)
-          .then(r => r.json())
-          .then(d => {{
-            if (d && d.success && typeof updateBreakerDom === 'function') {{
-              updateBreakerDom(d);
-            }}
-          }})
-          .catch(() => {{}});
-      }}
+    if (!state.currentUser) return;
+    pollerTicks++;
+    const isWsOpen = state.ws && state.ws.readyState === WebSocket.OPEN;
+    // When WebSocket is active, poll every 10s (every 5 ticks of 2s timer).
+    // When WS is disconnected, poll every 2s (every tick) as fallback.
+    if (isWsOpen && (pollerTicks % 5 !== 0)) {{
+      return;
     }}
-  }}, 3000);
+    if (state.currentView === "overview") {{
+      if (typeof updateOverviewTelemetrySilently === 'function') {{
+        updateOverviewTelemetrySilently();
+      }}
+    }} else if (state.currentView === "breaker") {{
+      fetchWithAuth(`${{API_BASE}}/breaker/status`)
+        .then(r => r.json())
+        .then(d => {{
+          if (d && d.success && typeof updateBreakerDom === 'function') {{
+            updateBreakerDom(d);
+          }}
+        }})
+        .catch(() => {{}});
+    }}
+  }}, 2000);
 }}
 
 {make_export_block(['toggleMobileSidebar', 'switchView', 'setupNavigation', 'loadCurrentView', 'initAppLifecycle'])}
@@ -224,8 +231,32 @@ features_config = [
     ('system-api', 'system-api', '// 19. SYSTEM ARCHITECTURE & DEVELOPER API TESTING HUB', None),
 ]
 
+SHARED_STATE_VARS = [
+    'dashFleetRelays',
+    'dashFleetNodes',
+    'dashFleetHomes',
+    'cachedHomes',
+    'cachedRooms',
+    'cachedHomesList',
+    'cachedRoomsList',
+    'cachedRelaysList',
+    'activeViewingRoomId',
+    'capturedIrData',
+    'selectedFsNodeId',
+]
+
+def bind_shared_state_vars(chunk_text):
+    for v in SHARED_STATE_VARS:
+        chunk_text = re.sub(
+            rf'^let\s+{v}\s*=[^\n]*;',
+            f'// Shared via core/state.js & window.{v}',
+            chunk_text,
+            flags=re.MULTILINE
+        )
+    return chunk_text
+
 for dir_name, file_name, s_kw, e_kw in features_config:
-    f_chunk = get_chunk(s_kw, e_kw)
+    f_chunk = bind_shared_state_vars(get_chunk(s_kw, e_kw))
     f_funcs = extract_funcs_from_text(f_chunk)
     file_path = os.path.join(base_js, 'features', dir_name, f'{file_name}.js')
     with open(file_path, 'w', encoding='utf-8') as f:
@@ -236,7 +267,7 @@ import {{ state }} from '../../core/state.js';
 import {{ API_BASE }} from '../../core/config.js';
 import {{ fetchWithAuth }} from '../../api/http-client.js';
 import {{ showToast }} from '../../shared/toast.js';
-import {{ openModal, closeModal }} from '../../shared/modal.js';
+import {{ openModal, closeModal, closeAppModal }} from '../../shared/modal.js';
 import {{ escapeHtml, formatBytes, formatUptime, formatPinBadge, timeAgo }} from '../../shared/formatters.js';
 
 {f_chunk}
@@ -258,7 +289,7 @@ import {{ state }} from '../../core/state.js';
 import {{ API_BASE }} from '../../core/config.js';
 import {{ fetchWithAuth }} from '../../api/http-client.js';
 import {{ showToast }} from '../../shared/toast.js';
-import {{ openModal, closeModal }} from '../../shared/modal.js';
+import {{ openModal, closeModal, closeAppModal }} from '../../shared/modal.js';
 import {{ escapeHtml, formatBytes, formatUptime, formatPinBadge, timeAgo }} from '../../shared/formatters.js';
 
 {auto_chunk}
@@ -280,7 +311,7 @@ import {{ state }} from '../../core/state.js';
 import {{ API_BASE }} from '../../core/config.js';
 import {{ fetchWithAuth }} from '../../api/http-client.js';
 import {{ showToast }} from '../../shared/toast.js';
-import {{ openModal, closeModal }} from '../../shared/modal.js';
+import {{ openModal, closeModal, closeAppModal }} from '../../shared/modal.js';
 import {{ escapeHtml, formatBytes, formatUptime, formatPinBadge, timeAgo }} from '../../shared/formatters.js';
 
 {fw_chunk}
