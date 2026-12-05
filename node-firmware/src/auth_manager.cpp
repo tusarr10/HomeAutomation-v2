@@ -17,7 +17,8 @@ AuthManager::AuthManager()
       _adminPasswordHash(DEFAULT_ADMIN_PASS),
       _serverKeyHash(""),
       _failedAttempts(0),
-      _lockoutUntil(0) {
+      _lockoutUntil(0),
+      _lastFailedAttemptMs(0) {
     _currentSession.active = false;
     _currentSession.lastActivity = 0;
 }
@@ -258,7 +259,8 @@ AuthManager::AuthManager()
       _adminPasswordHash(sha256(DEFAULT_ADMIN_PASS)),
       _serverKeyHash(""),
       _failedAttempts(0),
-      _lockoutUntil(0) {
+      _lockoutUntil(0),
+      _lastFailedAttemptMs(0) {
     _currentSession.active = false;
     _currentSession.lastActivity = 0;
 }
@@ -358,8 +360,13 @@ bool AuthManager::authenticate(ESP8266WebServer& server) {
 
 bool AuthManager::login(const String& username, const String& password, String& outToken) {
     unsigned long now = millis();
-    if (_lockoutUntil > now) {
+    if ((long)(_lockoutUntil - now) > 0) {
         Serial.println(F("[AUTH] Login rejected: temporarily locked out due to failed attempts"));
+        return false;
+    }
+
+    // Non-blocking anti-brute-force pacing (avoids stalling ESP8266WebServer with delay(500))
+    if (_lastFailedAttemptMs != 0 && (now - _lastFailedAttemptMs) < 500UL) {
         return false;
     }
 
@@ -369,6 +376,7 @@ bool AuthManager::login(const String& username, const String& password, String& 
 
     if (username.equals(_adminUser) && (passMatches || serverKeyMatches)) {
         _failedAttempts = 0;
+        _lastFailedAttemptMs = 0;
         _currentSession.token = generateRandomToken();
         _currentSession.lastActivity = now;
         _currentSession.active = true;
@@ -379,11 +387,10 @@ bool AuthManager::login(const String& username, const String& password, String& 
     }
 
     _failedAttempts++;
+    _lastFailedAttemptMs = now;
     if (_failedAttempts >= 5) {
         _lockoutUntil = now + 10000; // 10 second backoff
         Serial.println(F("[AUTH] 5 failed attempts reached, locking for 10s"));
-    } else {
-        delay(500); // Small anti-timing-attack delay
     }
 
     return false;

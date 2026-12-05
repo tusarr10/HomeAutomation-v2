@@ -164,6 +164,9 @@ void ReceiverClient::startAsyncPush(const char* eventType) {
         _packetsFailed++;
         _lastSyncStatus = F("TCP Connection failed");
         _lastStatusCode = -2;
+        if (_packetsFailed == 1 || (_packetsFailed % 10) == 0) {
+            Logger::log(String(F("[RECEIVER] TCP connect failed x")) + String(_packetsFailed));
+        }
         _tcpClient.stop(10);
         _state = RC_STATE_IDLE;
         return;
@@ -191,6 +194,9 @@ void ReceiverClient::finishAsyncPush(bool ok) {
         _lastStatusCode = -2;
         _lastSyncStatus = F("TCP ACK Timeout");
         _lastServerResponse = F("Timeout waiting for server ACK");
+        if (_packetsFailed == 1 || (_packetsFailed % 10) == 0) {
+            Logger::log(String(F("[RECEIVER] TCP ACK timeout x")) + String(_packetsFailed));
+        }
     }
 
     _state = RC_STATE_IDLE;
@@ -633,6 +639,9 @@ void ReceiverClient::startAsyncPush(const char* eventType) {
         _packetsFailed++;
         _lastSyncStatus = F("TCP Connection failed");
         _lastStatusCode = -2;
+        if (_packetsFailed == 1 || (_packetsFailed % 10) == 0) {
+            Logger::log(String(F("[RECEIVER] TCP connect failed x")) + String(_packetsFailed));
+        }
         _tcpClient.stop(10);
         _state = RC_STATE_IDLE;
         return;
@@ -660,6 +669,9 @@ void ReceiverClient::finishAsyncPush(bool ok) {
         _lastStatusCode = -2;
         _lastSyncStatus = F("TCP ACK Timeout");
         _lastServerResponse = F("Timeout waiting for server ACK");
+        if (_packetsFailed == 1 || (_packetsFailed % 10) == 0) {
+            Logger::log(String(F("[RECEIVER] TCP ACK timeout x")) + String(_packetsFailed));
+        }
     }
 
     _state = RC_STATE_IDLE;
@@ -1117,6 +1129,9 @@ void ReceiverClient::startAsyncPush(const char* eventType) {
         _packetsFailed++;
         _lastSyncStatus = F("TCP Connection failed");
         _lastStatusCode = -2;
+        if (_packetsFailed == 1 || (_packetsFailed % 10) == 0) {
+            Logger::log(String(F("[RECEIVER] TCP connect failed x")) + String(_packetsFailed));
+        }
         _tcpClient.stop(10);
         _state = RC_STATE_IDLE;
         return;
@@ -1144,6 +1159,9 @@ void ReceiverClient::finishAsyncPush(bool ok) {
         _lastStatusCode = -2;
         _lastSyncStatus = F("TCP ACK Timeout");
         _lastServerResponse = F("Timeout waiting for server ACK");
+        if (_packetsFailed == 1 || (_packetsFailed % 10) == 0) {
+            Logger::log(String(F("[RECEIVER] TCP ACK timeout x")) + String(_packetsFailed));
+        }
     }
 
     _state = RC_STATE_IDLE;
@@ -1232,7 +1250,7 @@ bool ReceiverClient::sendHttp(const char* eventType, String& outResponse, int& o
     WiFiClient client;
     HTTPClient http;
 
-    client.setTimeout(2500);
+    client.setTimeout(1000);
     String path = _config.httpPath;
     if (!path.startsWith("/")) path = "/" + path;
     String url = "http://" + _config.serverHost + ":" + String(_config.serverPort) + path;
@@ -1243,7 +1261,7 @@ bool ReceiverClient::sendHttp(const char* eventType, String& outResponse, int& o
         return false;
     }
 
-    http.setTimeout(2500);
+    http.setTimeout(1000);
     http.addHeader(F("Content-Type"), F("application/json"));
     http.addHeader(F("X-Node-ID"), _config.nodeId);
     if (_config.authToken.length() > 0) {
