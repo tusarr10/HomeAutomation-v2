@@ -2037,7 +2037,7 @@ void WebServerManager::registerApiRoutes() {
     });
 
     _server.on("/api/logs", HTTP_GET, [this]() {
-        DynamicJsonDocument doc(2560);
+        DynamicJsonDocument doc(3072);
         JsonArray arr = doc.to<JsonArray>();
         Logger::getLogsJson(arr);
         String out;
@@ -3687,7 +3687,7 @@ void WebServerManager::registerApiRoutes() {
     });
 
     _server.on("/api/logs", HTTP_GET, [this]() {
-        DynamicJsonDocument doc(2560);
+        DynamicJsonDocument doc(3072);
         JsonArray arr = doc.to<JsonArray>();
         Logger::getLogsJson(arr);
         sendJsonDoc(200, doc);

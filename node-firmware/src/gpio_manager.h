@@ -181,6 +181,7 @@ private:
     void applyPhysicalPin(const GpioChannel& channel);
     void loadFromStorage();
     void saveToStorage();
+    void markDirtyForSave();
 };
 
 #else
@@ -262,10 +263,13 @@ private:
     uint8_t _i2cSdaPin;
     uint8_t _i2cSclPin;
     uint8_t _i2cAddress;
+    bool _savePending;
+    unsigned long _lastStateChangeMs;
 
     void applyPhysicalPin(const GpioChannel& channel);
     void loadFromStorage();
     void saveToStorage();
+    void markDirtyForSave();
 };
 
 #endif

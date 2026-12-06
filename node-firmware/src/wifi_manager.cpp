@@ -430,6 +430,7 @@ void WifiManager::saveToStorage() {
 #include "wifi_manager.h"
 #include "storage_manager.h"
 #include "automation.h"
+#include "web_server.h"
 #include <algorithm>
 
 String WifiManager::getDefaultApSsid() {
@@ -663,7 +664,7 @@ void WifiManager::loop() {
                 if (_apActive && WiFi.softAPgetStationNum() > 0) {
                     Serial.println(F("[WIFI] Client connected to SoftAP. Deferring router reconnect."));
                 } else {
-                    Serial.println(F("[WIFI] Connection lost, fallback AP active. Attempting reconnect..."));
+                    Logger::log(F("[WIFI] Router link lost. Reconnecting..."));
                     if (!_apActive) {
                         WiFi.mode(WIFI_AP_STA);
                         startAP();
@@ -892,6 +893,7 @@ void WifiManager::saveToStorage() {
 #include "wifi_manager.h"
 #include "storage_manager.h"
 #include "automation.h"
+#include "web_server.h"
 #include <algorithm>
 
 String WifiManager::getDefaultApSsid() {
@@ -979,8 +981,9 @@ void WifiManager::startAP() {
         _dnsServer.start(DNS_PORT, "*", DEFAULT_AP_IP);
         Serial.printf_P(PSTR("[WIFI] Access Point '%s' started at IP: %s\n"),
                       _config.apSsid.c_str(), WiFi.softAPIP().toString().c_str());
+        Logger::log(String(F("[WIFI] AP '")) + _config.apSsid + F("' started (") + WiFi.softAPIP().toString() + F(")"));
     } else {
-        Serial.println(F("[WIFI] Failed to start Access Point!"));
+        Logger::log(F("[WIFI] Failed to start Access Point!"));
     }
 }
 
@@ -1097,6 +1100,7 @@ void WifiManager::loop() {
             _wifiConnectedTime = now;
             Serial.printf_P(PSTR("[WIFI] Connected to router! IP: %s, RSSI: %d dBm\n"),
                           WiFi.localIP().toString().c_str(), WiFi.RSSI());
+            Logger::log(String(F("[WIFI] Connected IP=")) + WiFi.localIP().toString() + F(" RSSI=") + String(WiFi.RSSI()) + F("dBm"));
 
             // Trigger immediate NTP synchronization with Indian / Google servers
             AutomationEngine::getInstance().syncNtp();
@@ -1109,7 +1113,7 @@ void WifiManager::loop() {
         } else if (now - _connectStartTime >= STA_CONNECT_TIMEOUT_MS) {
             _isConnecting = false;
             WiFi.disconnect(false);
-            Serial.println(F("[WIFI] Connection to router timed out. SoftAP channel stabilized."));
+            Logger::log(F("[WIFI] Router connect timed out. Fallback AP active."));
 
             // Recovery: Ensure AP is running so user can access dashboard
             if (!_apActive) {
@@ -1129,7 +1133,7 @@ void WifiManager::loop() {
                 if (_apActive && WiFi.softAPgetStationNum() > 0) {
                     Serial.println(F("[WIFI] Client connected to SoftAP. Deferring router reconnect."));
                 } else {
-                    Serial.println(F("[WIFI] Connection lost, fallback AP active. Attempting reconnect..."));
+                    Logger::log(F("[WIFI] Router link lost. Reconnecting..."));
                     if (!_apActive) {
                         WiFi.mode(WIFI_AP_STA);
                         startAP();

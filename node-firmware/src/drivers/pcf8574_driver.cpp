@@ -7,7 +7,8 @@ Pcf8574Driver::Pcf8574Driver()
       _i2cAddress(PCF8574_DEFAULT_ADDR),
       _outputByte(0xFF), // 0xFF: all pins HIGH (active-low relays de-energized / OFF)
       _sdaPin(DEFAULT_I2C_SDA),
-      _sclPin(DEFAULT_I2C_SCL) {}
+      _sclPin(DEFAULT_I2C_SCL),
+      _lastProbeMs(0) {}
 
 Pcf8574Driver& Pcf8574Driver::getInstance() {
     static Pcf8574Driver instance;
@@ -69,6 +70,7 @@ uint8_t Pcf8574Driver::scanAddress(uint8_t preferredAddr) {
             return addr;
         }
         delayMicroseconds(25);
+        yield();
     }
 
     // 3. Scan PCF8574A range (0x38 to 0x3F)
@@ -79,13 +81,22 @@ uint8_t Pcf8574Driver::scanAddress(uint8_t preferredAddr) {
             return addr;
         }
         delayMicroseconds(25);
+        yield();
     }
 
     return 0; // Not detected
 }
 
-bool Pcf8574Driver::probe(uint8_t addr) {
+bool Pcf8574Driver::probe(uint8_t addr, bool force) {
     if (addr == 0) addr = _i2cAddress;
+
+    // Rate-limit missing-expander I2C scans so /api/status polls do not stall the main loop
+    unsigned long now = millis();
+    if (!_detected && !force && _lastProbeMs != 0 && (now - _lastProbeMs < 30000UL)) {
+        return false;
+    }
+
+    _lastProbeMs = now;
     uint8_t found = scanAddress(addr);
     if (found != 0) {
         _i2cAddress = found;
@@ -107,6 +118,7 @@ bool Pcf8574Driver::begin(uint8_t sdaPin, uint8_t sclPin, uint8_t defaultAddr) {
     Wire.setClock(100000); // 100 kHz standard I2C clock
     delayMicroseconds(50);
 
+    _lastProbeMs = millis();
     uint8_t foundAddr = scanAddress(defaultAddr);
     if (foundAddr != 0) {
         _i2cAddress = foundAddr;
@@ -134,14 +146,18 @@ bool Pcf8574Driver::writeByte(uint8_t byteVal) {
         _detected = true;
         return true;
     } else {
-        // Attempt quick rediscovery if previously lost or hung
-        uint8_t recheck = scanAddress(_i2cAddress);
-        if (recheck != 0) {
-            _i2cAddress = recheck;
-            _detected = true;
-            Wire.beginTransmission(_i2cAddress);
-            Wire.write(_outputByte);
-            return (Wire.endTransmission() == 0);
+        // Rate-limit bus rediscovery when expander is missing to avoid 17-address scans per relay write
+        unsigned long now = millis();
+        if (_lastProbeMs == 0 || (now - _lastProbeMs >= 10000UL)) {
+            _lastProbeMs = now;
+            uint8_t recheck = scanAddress(_i2cAddress);
+            if (recheck != 0) {
+                _i2cAddress = recheck;
+                _detected = true;
+                Wire.beginTransmission(_i2cAddress);
+                Wire.write(_outputByte);
+                return (Wire.endTransmission() == 0);
+            }
         }
         _detected = false;
         return false;
@@ -198,6 +214,7 @@ std::vector<uint8_t> Pcf8574Driver::scanBus(uint8_t sdaPin, uint8_t sclPin) {
     Wire.setClock(100000);
     delayMicroseconds(50);
 
+    _lastProbeMs = millis();
     for (uint8_t addr = 1; addr < 127; addr++) {
         Wire.beginTransmission(addr);
         if (Wire.endTransmission() == 0) {
@@ -208,6 +225,7 @@ std::vector<uint8_t> Pcf8574Driver::scanBus(uint8_t sdaPin, uint8_t sclPin) {
             }
         }
         delayMicroseconds(20);
+        if ((addr & 0x07) == 0) yield();
     }
     return found;
 }

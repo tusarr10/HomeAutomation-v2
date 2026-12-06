@@ -35,7 +35,7 @@ public:
     bool readInputsRaw(uint8_t& outByte, uint8_t& outTxErr);
 
     bool writeByte(uint8_t byteVal);
-    bool probe(uint8_t addr = 0);
+    bool probe(uint8_t addr = 0, bool force = false);
     uint8_t scanAddress(uint8_t preferredAddr = 0);
 
     bool isDetected() const { return _detected; }
@@ -54,6 +54,7 @@ private:
     uint8_t _outputByte;
     uint8_t _sdaPin;
     uint8_t _sclPin;
+    unsigned long _lastProbeMs;
 };
 
 #endif // FEATURE_PCF8574

@@ -974,6 +974,7 @@ uint8_t GpioManager::getPcfOutputByte() const {
 #include "gpio_manager.h"
 #include "storage_manager.h"
 #include "ir_manager.h"
+#include "web_server.h"
 #if FEATURE_PCF8574
 #include "drivers/pcf8574_driver.h"
 #endif
@@ -1096,7 +1097,9 @@ GpioManager::GpioManager()
       _i2cEnabled(false),
       _i2cSdaPin(4),
       _i2cSclPin(5),
-      _i2cAddress(0x27) {
+      _i2cAddress(0x27),
+      _savePending(false),
+      _lastStateChangeMs(0) {
     _channels.reserve(MAX_GPIO_CHANNELS);
 }
 
@@ -1262,10 +1265,13 @@ bool GpioManager::begin() {
         if (Pcf8574Driver::getInstance().isDetected()) {
             _i2cAddress = Pcf8574Driver::getInstance().getAddress();
             Serial.printf_P(PSTR("[GPIO] PCF8574 Expander active at 0x%02X\n"), _i2cAddress);
+            Logger::log(String(F("[I2C] PCF8574 active at 0x")) + String(_i2cAddress, HEX));
             if (!i2cDoc.containsKey("address") || i2cDoc["address"].as<uint8_t>() != _i2cAddress) {
                 i2cDoc["address"] = _i2cAddress;
                 StorageManager::getInstance().saveJsonFile(FILE_I2C_CONFIG, i2cDoc);
             }
+        } else {
+            Logger::log(F("[I2C] PCF8574 not detected on bus (scans throttled to 30s)"));
         }
     } else {
         Serial.println(F("[GPIO] I2C Expander is disabled. Pins D1 (GPIO 5) and D2 (GPIO 4) are free for regular outputs."));
@@ -1315,7 +1321,7 @@ bool GpioManager::begin() {
 void GpioManager::loop() {
     unsigned long now = millis();
     for (auto& ch : _channels) {
-        if (ch.pulseEndTime > 0 && now >= ch.pulseEndTime) {
+        if (ch.pulseEndTime > 0 && (long)(now - ch.pulseEndTime) >= 0) {
             ch.pulseEndTime = 0;
             ch.currentState = false;
             applyPhysicalPin(ch);
@@ -1323,8 +1329,13 @@ void GpioManager::loop() {
             if (_stateCallback) {
                 _stateCallback(ch.id, false);
             }
-            saveToStorage();
+            markDirtyForSave();
         }
+    }
+
+    // Flush debounced LittleFS state save 1.5s after the last relay change
+    if (_savePending && (now - _lastStateChangeMs >= 1500UL)) {
+        saveToStorage();
     }
     // 3. Poll digital input sensors (PIR / Door / generic INPUT) every 80ms
     static unsigned long lastInputPollMs = 0;
@@ -1441,7 +1452,7 @@ bool GpioManager::setState(uint8_t id, bool logicalState) {
             if (_stateCallback) {
                 _stateCallback(ch.id, logicalState);
             }
-            saveToStorage(); // Atomic LittleFS write
+            markDirtyForSave(); // Debounced LittleFS write to avoid blocking HTTP handlers
             return true;
         }
     }
@@ -1644,7 +1655,13 @@ void GpioManager::loadFromStorage() {
     Serial.printf_P(PSTR("[GPIO] Loaded %u channel(s) from LittleFS storage.\n"), (unsigned int)_channels.size());
 }
 
+void GpioManager::markDirtyForSave() {
+    _savePending = true;
+    _lastStateChangeMs = millis();
+}
+
 void GpioManager::saveToStorage() {
+    _savePending = false;
     DynamicJsonDocument doc(4096);
     JsonArray arr = doc.to<JsonArray>();
     for (const auto& ch : _channels) {

@@ -43,6 +43,7 @@ private:
     AuthSession _currentSession;
     uint8_t _failedAttempts;
     unsigned long _lockoutUntil;
+    unsigned long _lastFailedAttemptMs;
 
     String extractToken(ESP8266WebServer& server);
     String generateRandomToken();
@@ -91,6 +92,7 @@ private:
     AuthSession _currentSession;
     uint8_t _failedAttempts;
     unsigned long _lockoutUntil;
+    unsigned long _lastFailedAttemptMs;
 
     String extractToken(ESP8266WebServer& server);
     String generateRandomToken();
