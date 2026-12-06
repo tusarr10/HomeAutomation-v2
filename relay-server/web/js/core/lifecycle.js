@@ -50,6 +50,12 @@ window.addEventListener('resize', () => {
   }
 });
 
+/** Extract the display title from a sidebar nav item without picking trailing status/count badges. */
+function getNavItemTitle(item) {
+  const titleEl = item.querySelector("span:not(.nav-icon):not(.status-badge)") || item.querySelector("span:last-child");
+  return titleEl ? titleEl.textContent : "";
+}
+
 function switchView(view) {
   if (!currentUser) {
     showLoginScreen();
@@ -62,7 +68,7 @@ function switchView(view) {
     document.querySelectorAll(".nav-item").forEach(i => i.classList.remove("active"));
     item.classList.add("active");
     currentView = view;
-    document.getElementById("view-title").textContent = item.querySelector("span:last-child").textContent;
+    document.getElementById("view-title").textContent = getNavItemTitle(item);
     loadCurrentView();
   }
 }
@@ -80,7 +86,7 @@ function setupNavigation() {
       document.querySelectorAll(".nav-item").forEach(i => i.classList.remove("active"));
       item.classList.add("active");
       currentView = item.dataset.view;
-      document.getElementById("view-title").textContent = item.querySelector("span:last-child").textContent;
+      document.getElementById("view-title").textContent = getNavItemTitle(item);
       loadCurrentView();
     });
   });

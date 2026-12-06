@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -125,15 +126,18 @@ type BreakerDecoded struct {
 	BalanceThreshold      float64         `json:"balance_threshold"`
 	NoticeDisplayRaw      int64           `json:"notice_display_raw"`
 	OutagePowerNotice     bool            `json:"outage_power_notice"`
-	ChildLock            bool            `json:"child_lock"`
-	PowerOnBehavior      string          `json:"power_on_behavior"`
-	ModelStr             string          `json:"model_str"`
-	FaultRaw             int64           `json:"fault_raw"`
-	Faults               map[string]bool `json:"faults"`
-	HasAlarm             bool            `json:"has_alarm"`
-	ApparentPowerVA      float64         `json:"apparent_power_va"`
-	RawDP102Base64       string          `json:"raw_dp102_base64,omitempty"`
-	RawDP102Hex          string          `json:"raw_dp102_hex,omitempty"`
+	ArrearageNotice       bool            `json:"arrearage_notice"`
+	InsufficientNotice    bool            `json:"insufficient_notice"`
+	ChildLock             bool            `json:"child_lock"`
+	PowerOnBehavior       string          `json:"power_on_behavior"`
+	ModelStr              string          `json:"model_str"`
+	FaultRaw              int64           `json:"fault_raw"`
+	Faults                map[string]bool `json:"faults"`
+	HasAlarm              bool            `json:"has_alarm"`
+	Warnings              []string        `json:"warnings,omitempty"`
+	ApparentPowerVA       float64         `json:"apparent_power_va"`
+	RawDP102Base64        string          `json:"raw_dp102_base64,omitempty"`
+	RawDP102Hex           string          `json:"raw_dp102_hex,omitempty"`
 }
 
 type BreakerReading struct {
@@ -160,9 +164,12 @@ type Notification struct {
 	ID        string `json:"id"`
 	Title     string `json:"title"`
 	Message   string `json:"message"`
-	Type      string `json:"type"` // "info", "warning", "error", "success"
+	Type      string `json:"type"`     // "info", "warning", "error", "success"
+	Severity  string `json:"severity"` // "INFO", "WARNING", "ERROR", "SUCCESS"
+	Category  string `json:"category"` // "SYSTEM", "BREAKER", "POWER", "PIN", "NODE"
 	Read      bool   `json:"read"`
 	CreatedAt string `json:"created_at"`
+	Timestamp string `json:"timestamp"`
 }
 
 type SystemLogEntry struct {
@@ -215,8 +222,10 @@ type StateManager struct {
 	commandQueue   map[string][]*Command
 	recentCommands []*Command
 	relayHistory   map[string][]RelayHistoryEntry
-	breaker        BreakerData
-	notifications  []Notification
+	breaker            BreakerData
+	breakerInitialized bool
+	lastBreakerWarns   map[string]bool
+	notifications      []Notification
 	logs           []SystemLogEntry
 	automations    []AutomationRule
 	homes          []Home
@@ -236,16 +245,20 @@ func NewStateManager(database *db.DB) *StateManager {
 		nodes:          make(map[string]*Node),
 		commandQueue:   make(map[string][]*Command),
 		recentCommands: make([]*Command, 0),
-		relayHistory:   make(map[string][]RelayHistoryEntry),
-		database:       database,
+		relayHistory:     make(map[string][]RelayHistoryEntry),
+		lastBreakerWarns: make(map[string]bool),
+		database:         database,
 		notifications: []Notification{
 			{
 				ID:        "notif-1",
 				Title:     "Edge Broker Online",
 				Message:   "SmartHome Go Edge Relay Server initialized on local gateway.",
 				Type:      "success",
+				Severity:  "SUCCESS",
+				Category:  "SYSTEM",
 				Read:      false,
 				CreatedAt: nowStr,
+				Timestamp: time.Now().Format(time.RFC3339),
 			},
 		},
 		logs: []SystemLogEntry{
@@ -1263,6 +1276,48 @@ func (sm *StateManager) GetNotifications() []Notification {
 	return cp
 }
 
+func (sm *StateManager) AddNotification(title, message, severity, category string) Notification {
+	sevUpper := strings.ToUpper(strings.TrimSpace(severity))
+	if sevUpper == "" {
+		sevUpper = "INFO"
+	}
+	typ := "info"
+	switch sevUpper {
+	case "ERROR":
+		typ = "error"
+	case "WARNING", "WARN":
+		typ = "warning"
+		sevUpper = "WARNING"
+	case "SUCCESS":
+		typ = "success"
+	}
+	if category == "" {
+		category = "SYSTEM"
+	}
+	now := time.Now()
+	n := Notification{
+		ID:        fmt.Sprintf("notif-%d", now.UnixNano()),
+		Title:     title,
+		Message:   message,
+		Type:      typ,
+		Severity:  sevUpper,
+		Category:  category,
+		Read:      false,
+		CreatedAt: now.Format("2006-01-02 15:04:05"),
+		Timestamp: now.Format(time.RFC3339),
+	}
+
+	sm.mu.Lock()
+	sm.notifications = append([]Notification{n}, sm.notifications...)
+	if len(sm.notifications) > 100 {
+		sm.notifications = sm.notifications[:100]
+	}
+	sm.mu.Unlock()
+
+	sm.emit("notification", n)
+	return n
+}
+
 func (sm *StateManager) GetUnreadNotifCount() int {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
@@ -1940,18 +1995,174 @@ func cloneBreakerData(b BreakerData) BreakerData {
 		}
 		b.Reading.Decoded.Faults = faultsCopy
 	}
+	if b.Reading.Decoded.Warnings != nil {
+		warnsCopy := make([]string, len(b.Reading.Decoded.Warnings))
+		copy(warnsCopy, b.Reading.Decoded.Warnings)
+		b.Reading.Decoded.Warnings = warnsCopy
+	}
 	return b
+}
+
+var breakerFaultLabels = map[string]string{
+	"leakage_alarm":       "Earth Leakage Trip",
+	"overcurrent_alarm":   "Overcurrent / Overload",
+	"overvoltage_alarm":   "Over-Voltage Fault",
+	"undervoltage_alarm":  "Under-Voltage Fault",
+	"credit_alarm":        "Prepaid Credit Alarm",
+	"high_temp_alarm":     "High Temperature Overheat",
+	"unbalance_alarm":     "Phase Unbalance Fault",
+	"phase_loss_alarm":    "Phase Loss Fault",
+	"reverse_phase_alarm": "Reverse Phase Fault",
+	"overpower_alarm":     "Over-Power Fault",
+	"overload_alarm":      "Overload Alarm",
+	"relay_failure_alarm": "Relay Hardware Failure",
+}
+
+func evaluateBreakerWarnings(b *BreakerData) map[string]string {
+	warns := make(map[string]string)
+	dec := b.Reading.Decoded
+
+	if !b.Reading.Online {
+		warns["offline"] = "Smart Circuit Breaker is offline / unreachable over LAN"
+		return warns
+	}
+	if dec.VoltageV > 265.0 {
+		warns["high_voltage"] = fmt.Sprintf("High mains voltage detected: %.1f V (nominal 230 V)", dec.VoltageV)
+	} else if dec.VoltageV > 0 && dec.VoltageV < 185.0 {
+		warns["low_voltage"] = fmt.Sprintf("Low mains voltage / brownout: %.1f V (nominal 230 V)", dec.VoltageV)
+	}
+	if dec.LeakageCurrentMA > 0 {
+		thresh := dec.LeakageThresholdMA
+		if thresh <= 0 {
+			thresh = 30
+		}
+		warns["leakage"] = fmt.Sprintf("Residual earth leakage draw: %.0f mA (limit %.0f mA)", dec.LeakageCurrentMA, thresh)
+	}
+	if dec.TemperatureC >= 65.0 {
+		warns["high_temp"] = fmt.Sprintf("Elevated internal temperature: %.0f°C", dec.TemperatureC)
+	}
+	if dec.OvercurrentLimitA > 0 && dec.CurrentA >= dec.OvercurrentLimitA*0.85 {
+		warns["high_current"] = fmt.Sprintf("Load current near limit: %.2f A / %.0f A", dec.CurrentA, dec.OvercurrentLimitA)
+	}
+	if dec.OutagePowerNotice {
+		warns["outage_notice"] = "Power outage notice flag active (DP 126 bit 0)"
+	}
+	if dec.ArrearageNotice {
+		warns["arrearage_notice"] = "Prepaid arrearage notice active (DP 126 bit 1)"
+	}
+	if dec.InsufficientNotice {
+		warns["insufficient_notice"] = "Insufficient prepaid energy balance notice (DP 126 bit 2)"
+	}
+	return warns
 }
 
 func (sm *StateManager) UpdateBreaker(b BreakerData) {
 	b = cloneBreakerData(b)
+
+	warnMap := evaluateBreakerWarnings(&b)
+	warnList := make([]string, 0, len(warnMap))
+	for _, msg := range warnMap {
+		warnList = append(warnList, msg)
+	}
+	sort.Strings(warnList)
+	b.Reading.Decoded.Warnings = warnList
+
 	sm.mu.Lock()
+	prev := sm.breaker
+	wasInit := sm.breakerInitialized
+	if sm.lastBreakerWarns == nil {
+		sm.lastBreakerWarns = make(map[string]bool)
+	}
+	prevWarns := make(map[string]bool, len(sm.lastBreakerWarns))
+	for k, v := range sm.lastBreakerWarns {
+		prevWarns[k] = v
+	}
+	nextWarns := make(map[string]bool, len(warnMap))
+	for k := range warnMap {
+		nextWarns[k] = true
+	}
+	sm.lastBreakerWarns = nextWarns
 	sm.breaker = b
+	sm.breakerInitialized = true
 	sm.mu.Unlock()
 
 	breakerNodeID := b.Config.DeviceID
 	if breakerNodeID == "" {
 		breakerNodeID = "NODE-30487DE85D5C"
+	}
+
+	// Collect active DP 26 faults and detect transitions
+	var activeFaultNames []string
+	var newlyTriggeredFaults []string
+	for k, isActive := range b.Reading.Decoded.Faults {
+		if isActive {
+			label := breakerFaultLabels[k]
+			if label == "" {
+				label = k
+			}
+			activeFaultNames = append(activeFaultNames, label)
+			if !wasInit || prev.Reading.Decoded.Faults == nil || !prev.Reading.Decoded.Faults[k] {
+				newlyTriggeredFaults = append(newlyTriggeredFaults, label)
+			}
+		}
+	}
+	sort.Strings(activeFaultNames)
+	sort.Strings(newlyTriggeredFaults)
+
+	if len(newlyTriggeredFaults) > 0 {
+		msg := fmt.Sprintf("Smart Breaker fault(s) active (DP 26 = 0x%X): %s", b.Reading.Decoded.FaultRaw, strings.Join(newlyTriggeredFaults, ", "))
+		sm.AddNotification("🚨 Circuit Breaker Fault Alarm", msg, "ERROR", "BREAKER")
+		sm.AddSystemLog("ERROR", msg, breakerNodeID)
+		if sm.database != nil {
+			sm.database.LogSystemEvent(breakerNodeID, "BREAKER_ALARM", "ERROR", msg)
+		}
+	} else if wasInit && prev.Reading.Decoded.HasAlarm && !b.Reading.Decoded.HasAlarm {
+		msg := "All circuit breaker hardware safety alarms cleared (DP 26 = 0)."
+		sm.AddNotification("✅ Breaker Alarms Cleared", msg, "SUCCESS", "BREAKER")
+		sm.AddSystemLog("INFO", msg, breakerNodeID)
+		if sm.database != nil {
+			sm.database.LogSystemEvent(breakerNodeID, "BREAKER_RECOVERED", "INFO", msg)
+		}
+	}
+
+	if wasInit && prev.Reading.Decoded.SwitchState != b.Reading.Decoded.SwitchState {
+		if !b.Reading.Decoded.SwitchState {
+			msg := fmt.Sprintf("Main Circuit Breaker TRIPPED / OPENED (V=%.1fV, I=%.2fA, P=%.0fW)", b.Reading.Decoded.VoltageV, b.Reading.Decoded.CurrentA, b.Reading.Decoded.PowerW)
+			sm.AddNotification("⚡ Breaker Tripped / Opened", msg, "WARNING", "BREAKER")
+			sm.AddSystemLog("WARN", msg, breakerNodeID)
+			if sm.database != nil {
+				sm.database.LogSystemEvent(breakerNodeID, "BREAKER_TRIP", "WARNING", msg)
+			}
+		} else {
+			msg := "Main Circuit Breaker CLOSED (Energized)"
+			sm.AddNotification("⚡ Breaker Closed", msg, "SUCCESS", "BREAKER")
+			sm.AddSystemLog("INFO", msg, breakerNodeID)
+			if sm.database != nil {
+				sm.database.LogSystemEvent(breakerNodeID, "BREAKER_SWITCH", "INFO", msg)
+			}
+		}
+	}
+
+	// Emit one-shot notifications when a new power/safety warning activates
+	if wasInit {
+		for k, msg := range warnMap {
+			if !prevWarns[k] {
+				sev := "WARNING"
+				title := "⚠️ Power / Breaker Warning"
+				if k == "leakage" && b.Reading.Decoded.LeakageThresholdMA > 0 && b.Reading.Decoded.LeakageCurrentMA > b.Reading.Decoded.LeakageThresholdMA {
+					sev = "ERROR"
+					title = "🚨 Earth Leakage Exceeded Limit"
+				} else if k == "offline" {
+					sev = "ERROR"
+					title = "🔴 Circuit Breaker Offline"
+				}
+				sm.AddNotification(title, msg, sev, "POWER")
+				sm.AddSystemLog("WARN", msg, breakerNodeID)
+				if sm.database != nil {
+					sm.database.LogSystemEvent(breakerNodeID, "BREAKER_WARNING", sev, msg)
+				}
+			}
+		}
 	}
 
 	payload := map[string]interface{}{

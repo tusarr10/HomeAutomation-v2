@@ -237,9 +237,11 @@ function renderBreakerDashboard(container, data) {
       <button class="breaker-tab-btn ${breakerSubTab === 'serial' ? 'active' : ''}" onclick="switchBreakerTab('serial')">
         <span>📟</span> Live Serial Monitor
       </button>
-      <button class="breaker-tab-btn ${breakerSubTab === 'alarms' ? 'active' : ''}" onclick="switchBreakerTab('alarms')">
+      <button class="breaker-tab-btn ${breakerSubTab === 'alarms' ? 'active' : ''}" id="breaker-tab-alarms-btn" onclick="switchBreakerTab('alarms')">
         <span>🚨</span> Alarms & Faults
-        ${dec.has_alarm ? '<span class="status-badge badge-offline" style="font-size: 9px; padding: 1px 4px;">ALARM</span>' : ''}
+        <span id="breaker-alarms-tab-badge">
+          ${dec.has_alarm ? '<span class="status-badge badge-offline" style="font-size: 9px; padding: 1px 4px;">ALARM</span>' : ((dec.warnings && dec.warnings.length > 0) ? `<span class="status-badge badge-sync" style="font-size: 9px; padding: 1px 4px; background: rgba(245, 158, 11, 0.2); color: #fbbf24; border-color: rgba(245, 158, 11, 0.4);">WARN (${dec.warnings.length})</span>` : '')}
+        </span>
       </button>
       <button class="breaker-tab-btn ${breakerSubTab === 'dps' ? 'active' : ''}" onclick="switchBreakerTab('dps')">
         <span>🔍</span> Raw DP Inspector
@@ -817,25 +819,37 @@ function renderBreakerSubTab(data) {
   if (breakerSubTab === 'alarms') {
     const faults = dec.faults || {};
     const hasAlarm = Boolean(dec.has_alarm);
+    const activeWarnings = Array.isArray(dec.warnings) ? dec.warnings : [];
+    const hasWarnings = activeWarnings.length > 0;
     const faultItems = [
-      { key: "earth_leakage_fault", name: "Earth Leakage Trip", desc: "Residual current exceeded protection threshold" },
-      { key: "short_circuit_fault", name: "Short Circuit Fault", desc: "Instantaneous high-current fault detected" },
-      { key: "overcurrent_fault", name: "Overcurrent / Overload", desc: "Continuous load exceeded safe limit" },
-      { key: "surge_fault", name: "Surge / Lightning Spike", desc: "Transient over-voltage surge registered" },
-      { key: "overvoltage_fault", name: "Over-Voltage Fault", desc: "Grid voltage exceeded high protection threshold" },
-      { key: "undervoltage_fault", name: "Under-Voltage Fault", desc: "Grid voltage dropped below minimum threshold" },
-      { key: "phase_loss_fault", name: "Phase Loss / Imbalance", desc: "Missing phase or phase angle divergence" },
-      { key: "high_temp_fault", name: "High Temperature Overheat", desc: "Internal sensor reached critical thermal limit" }
+      { key: "leakage_alarm", alias: "earth_leakage_fault", name: "Earth Leakage Trip (Bit 0)", desc: "Residual current exceeded protection threshold" },
+      { key: "overcurrent_alarm", alias: "overcurrent_fault", name: "Overcurrent Alarm (Bit 1)", desc: "Load current exceeded configured protection limit" },
+      { key: "overvoltage_alarm", alias: "overvoltage_fault", name: "Over-Voltage Fault (Bit 2)", desc: "Mains voltage exceeded high protection threshold" },
+      { key: "undervoltage_alarm", alias: "undervoltage_fault", name: "Under-Voltage Fault (Bit 3)", desc: "Mains voltage dropped below minimum threshold" },
+      { key: "credit_alarm", alias: "credit_fault", name: "Prepaid Credit Alarm (Bit 4)", desc: "Prepaid energy balance exhausted or alarm active" },
+      { key: "high_temp_alarm", alias: "high_temp_fault", name: "High Temperature Overheat (Bit 5)", desc: "Internal probe reached critical thermal cutoff" },
+      { key: "unbalance_alarm", alias: "unbalance_fault", name: "Phase Unbalance Fault (Bit 6)", desc: "Line/load imbalance condition registered" },
+      { key: "phase_loss_alarm", alias: "phase_loss_fault", name: "Phase Loss Fault (Bit 7)", desc: "Missing supply phase detected" },
+      { key: "reverse_phase_alarm", alias: "reverse_phase_fault", name: "Reverse Phase Fault (Bit 8)", desc: "Reverse phase sequence / wiring fault" },
+      { key: "overpower_alarm", alias: "overpower_fault", name: "Over-Power Fault (Bit 9)", desc: "Active wattage exceeded high power limit" },
+      { key: "overload_alarm", alias: "overload_fault", name: "Overload Alarm (Bit 10)", desc: "Sustained overload condition registered" },
+      { key: "relay_failure_alarm", alias: "relay_failure_fault", name: "Relay Hardware Failure (Bit 11)", desc: "Contactor mechanical / feedback failure" }
     ];
 
+    const bannerBg = hasAlarm ? 'rgba(239, 68, 68, 0.12)' : (hasWarnings ? 'rgba(245, 158, 11, 0.12)' : 'rgba(16, 185, 129, 0.08)');
+    const bannerBorder = hasAlarm ? 'rgba(239, 68, 68, 0.35)' : (hasWarnings ? 'rgba(245, 158, 11, 0.35)' : 'rgba(16, 185, 129, 0.25)');
+    const bannerColor = hasAlarm ? '#f87171' : (hasWarnings ? '#fbbf24' : '#34d399');
+    const bannerText = hasAlarm ? '🚨 HARDWARE SAFETY ALARM ACTIVE' : (hasWarnings ? `⚠️ ${activeWarnings.length} POWER / SAFETY WARNING(S) ACTIVE` : '✅ ALL SAFETY SENSORS NORMAL');
+
     return `
-      <div style="padding: 16px 20px; background: ${hasAlarm ? 'rgba(239, 68, 68, 0.12)' : 'rgba(16, 185, 129, 0.08)'}; border: 1px solid ${hasAlarm ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.25)'}; border-radius: 12px; margin-bottom: 20px; display: flex; align-items: center; justify-content: space-between;">
+      <div style="padding: 16px 20px; background: ${bannerBg}; border: 1px solid ${bannerBorder}; border-radius: 12px; margin-bottom: 16px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;">
         <div>
-          <div style="font-weight: 700; font-size: 15px; color: ${hasAlarm ? '#f87171' : '#34d399'};">
-            ${hasAlarm ? '🚨 HARDWARE SAFETY ALARM ACTIVE' : '✅ ALL SAFETY SENSORS NORMAL'}
+          <div style="font-weight: 700; font-size: 15px; color: ${bannerColor};">
+            ${bannerText}
           </div>
           <div style="font-size: 12px; color: var(--text-secondary); margin-top: 4px;">
             Hardware Safety Fault Register (DP 26): <strong>0x${(dec.fault_raw || 0).toString(16).toUpperCase()}</strong> (${dec.fault_raw || 0})
+            &bull; Notice Bitmap (DP 126): <strong>${dec.notice_display_raw ?? dps['126'] ?? 0}</strong>
           </div>
         </div>
         <div>
@@ -843,9 +857,18 @@ function renderBreakerSubTab(data) {
         </div>
       </div>
 
+      ${(hasWarnings || dec.outage_power_notice || dec.arrearage_notice || dec.insufficient_notice) ? `
+        <div style="padding: 14px 18px; background: rgba(245, 158, 11, 0.08); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: 10px; margin-bottom: 18px;">
+          <div style="font-size: 13px; font-weight: 700; color: #fbbf24; margin-bottom: 8px;">⚠️ Active Power Warnings & Notices</div>
+          <ul style="margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--text-primary); line-height: 1.7;">
+            ${activeWarnings.map(w => `<li>${escapeHtml(w)}</li>`).join('')}
+          </ul>
+        </div>
+      ` : ''}
+
       <div class="faults-grid">
         ${faultItems.map(item => {
-          const isTriggered = Boolean(faults[item.key]);
+          const isTriggered = Boolean(faults[item.key] || faults[item.alias]);
           return `
             <div class="fault-item ${isTriggered ? 'alarm-triggered' : 'fault-ok'}">
               <div class="fault-indicator"></div>
@@ -1486,6 +1509,24 @@ function updateBreakerDom(data) {
 
     const pfEl = document.getElementById("bm-pf");
     if (pfEl && dec.power_factor !== undefined) pfEl.textContent = dec.power_factor;
+  }
+
+  const alarmsBadge = document.getElementById("breaker-alarms-tab-badge");
+  if (alarmsBadge) {
+    if (dec.has_alarm) {
+      alarmsBadge.innerHTML = '<span class="status-badge badge-offline" style="font-size: 9px; padding: 1px 4px;">ALARM</span>';
+    } else if (Array.isArray(dec.warnings) && dec.warnings.length > 0) {
+      alarmsBadge.innerHTML = `<span class="status-badge badge-sync" style="font-size: 9px; padding: 1px 4px; background: rgba(245, 158, 11, 0.2); color: #fbbf24; border-color: rgba(245, 158, 11, 0.4);">WARN (${dec.warnings.length})</span>`;
+    } else {
+      alarmsBadge.innerHTML = '';
+    }
+  }
+
+  if (breakerSubTab === 'alarms') {
+    const subContainer = document.getElementById("breaker-subtab-container");
+    if (subContainer) {
+      subContainer.innerHTML = renderBreakerSubTab(data);
+    }
   }
 }
 

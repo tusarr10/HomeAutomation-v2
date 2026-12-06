@@ -37,7 +37,9 @@ export function showToast(notif, optSeverity = 'INFO', optCategory = 'SYSTEM', o
   else if (severity === 'error') icon = '❌';
   else if (severity === 'warning') icon = '⚠️';
 
-  if (notif.category === 'PIN' || (notif.title && notif.title.includes('Pin'))) {
+  if (notif.category === 'BREAKER' || notif.category === 'POWER') {
+    icon = severity === 'error' ? '🚨' : (severity === 'success' ? '✅' : '⚡');
+  } else if (notif.category === 'PIN' || (notif.title && notif.title.includes('Pin'))) {
     icon = notif.title.includes('ON') ? '⚡' : (notif.title.includes('OFF') ? '⚪' : '🔌');
   } else if (notif.category === 'NODE' || (notif.title && notif.title.includes('Node'))) {
     icon = notif.title.includes('Online') ? '🟢' : '🔴';
@@ -77,7 +79,7 @@ export async function checkUnreadNotifications() {
   try {
     const res = await fetch(`${API_BASE}/system/notifications/unread-count`);
     const data = await res.json();
-    setNotificationBadges(data.unreadCount || 0);
+    setNotificationBadges(data.unreadCount ?? data.unread ?? data.count ?? 0);
   } catch (e) {}
 }
 

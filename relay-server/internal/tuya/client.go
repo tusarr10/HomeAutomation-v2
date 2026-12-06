@@ -510,6 +510,8 @@ func decodeDPS(dps map[string]interface{}) state.BreakerDecoded {
 		noticeRaw := int64(v)
 		dec.NoticeDisplayRaw = noticeRaw
 		dec.OutagePowerNotice = (noticeRaw & 1) != 0
+		dec.ArrearageNotice = (noticeRaw & 2) != 0
+		dec.InsufficientNotice = (noticeRaw & 4) != 0
 	}
 
 	// Optional DP 109 (alarm_set_1) & DP 110 (alarm_set_2) packed 4-byte base64 rules
@@ -623,20 +625,24 @@ func decodeDPS(dps map[string]interface{}) state.BreakerDecoded {
 		dec.AutoRecloseDelayS = 30.0
 	}
 
-	// Hardware safety fault bitmask (DP 26)
+	// Hardware safety fault bitmask (DP 26 - full 12-bit Thing Model bitmap)
 	faultInt := int64(0)
 	if f, ok := getFloat(dps["26"]); ok {
 		faultInt = int64(f)
 	}
 	dec.FaultRaw = faultInt
-	dec.Faults["leakage_alarm"] = (faultInt & 0x01) != 0
-	dec.Faults["overcurrent_alarm"] = (faultInt & 0x02) != 0
-	dec.Faults["overvoltage_alarm"] = (faultInt & 0x04) != 0
-	dec.Faults["undervoltage_alarm"] = (faultInt & 0x08) != 0
-	dec.Faults["high_temp_alarm"] = (faultInt & 0x20) != 0
-	dec.Faults["unbalance_alarm"] = (faultInt & 0x40) != 0
-	dec.Faults["phase_loss_alarm"] = (faultInt & 0x80) != 0
-	dec.Faults["relay_failure_alarm"] = (faultInt & 0x800) != 0
+	dec.Faults["leakage_alarm"] = (faultInt & (1 << 0)) != 0
+	dec.Faults["overcurrent_alarm"] = (faultInt & (1 << 1)) != 0
+	dec.Faults["overvoltage_alarm"] = (faultInt & (1 << 2)) != 0
+	dec.Faults["undervoltage_alarm"] = (faultInt & (1 << 3)) != 0
+	dec.Faults["credit_alarm"] = (faultInt & (1 << 4)) != 0
+	dec.Faults["high_temp_alarm"] = (faultInt & (1 << 5)) != 0
+	dec.Faults["unbalance_alarm"] = (faultInt & (1 << 6)) != 0
+	dec.Faults["phase_loss_alarm"] = (faultInt & (1 << 7)) != 0
+	dec.Faults["reverse_phase_alarm"] = (faultInt & (1 << 8)) != 0
+	dec.Faults["overpower_alarm"] = (faultInt & (1 << 9)) != 0
+	dec.Faults["overload_alarm"] = (faultInt & (1 << 10)) != 0
+	dec.Faults["relay_failure_alarm"] = (faultInt & (1 << 11)) != 0
 
 	for _, v := range dec.Faults {
 		if v {

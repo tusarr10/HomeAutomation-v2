@@ -760,8 +760,9 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 	if path == "/api/v1/system/notifications/unread-count" && r.Method == http.MethodGet {
 		cnt := rt.sm.GetUnreadNotifCount()
 		sendJSON(w, http.StatusOK, map[string]interface{}{
-			"count":  cnt,
-			"unread": cnt,
+			"count":       cnt,
+			"unread":      cnt,
+			"unreadCount": cnt,
 		})
 		return
 	}

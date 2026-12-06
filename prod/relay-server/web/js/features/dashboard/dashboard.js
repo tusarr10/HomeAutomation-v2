@@ -469,10 +469,75 @@ async function updateOverviewTelemetrySilently() {
   } catch (e) {}
 }
 
+let lastDashAlertHtml = '';
+
+function buildBreakerAlertBarHtml(dec = {}, isOnline = true) {
+  const hasAlarm = Boolean(dec.has_alarm || (dec.fault_raw && dec.fault_raw !== 0));
+  const isTripped = dec.switch_state === false;
+  const warnings = Array.isArray(dec.warnings) ? dec.warnings : [];
+
+  if (hasAlarm) {
+    const activeNames = Object.entries(dec.faults || {})
+      .filter(([, v]) => Boolean(v))
+      .map(([k]) => k.replace(/_/g, ' ').toUpperCase());
+    const detail = activeNames.length > 0 ? activeNames.join(', ') : `Fault Register DP 26 = 0x${(dec.fault_raw || 0).toString(16).toUpperCase()}`;
+    return `
+      <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 10px; flex-wrap: wrap; color: #fecaca;">
+        <span style="display: flex; align-items: center; gap: 6px;">
+          <span>🚨</span>
+          <span><strong>BREAKER HARDWARE ALARM ACTIVE:</strong> ${escapeHtml(detail)}</span>
+        </span>
+        <button class="btn" onclick="switchView('breaker'); setTimeout(() => switchBreakerTab('alarms'), 80);" style="font-size: 11px; padding: 3px 9px; background: rgba(239,68,68,0.22); border-color: rgba(239,68,68,0.5); color: #fecaca;">Inspect Alarms ↗</button>
+      </div>
+    `;
+  }
+
+  if (!isOnline) {
+    return `
+      <span style="display: flex; align-items: center; gap: 6px; color: #fecaca;">
+        <span>🔴</span>
+        <span><strong>Smart Breaker Offline:</strong> Unable to reach breaker over local LAN (192.168.1.25). Telemetry may be stale.</span>
+      </span>
+    `;
+  }
+
+  if (isTripped) {
+    return `
+      <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 10px; flex-wrap: wrap; color: #fde68a;">
+        <span style="display: flex; align-items: center; gap: 6px;">
+          <span>⚠️</span>
+          <span><strong>Circuit Breaker Tripped / Isolated (DP 108 OFF):</strong> Downstream mains power is currently cut off.${warnings.length ? ' ' + escapeHtml(warnings[0]) : ''}</span>
+        </span>
+        <button class="btn" onclick="switchView('breaker')" style="font-size: 11px; padding: 3px 9px;">Open Breaker ↗</button>
+      </div>
+    `;
+  }
+
+  if (warnings.length > 0) {
+    return `
+      <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 10px; flex-wrap: wrap; color: #fde68a;">
+        <span style="display: flex; align-items: center; gap: 6px;">
+          <span>⚠️</span>
+          <span><strong>Power / Safety Warning:</strong> ${escapeHtml(warnings.join(' • '))}</span>
+        </span>
+        <button class="btn" onclick="switchView('breaker'); setTimeout(() => switchBreakerTab('alarms'), 80);" style="font-size: 11px; padding: 3px 9px;">Details ↗</button>
+      </div>
+    `;
+  }
+
+  return `
+    <span style="display: flex; align-items: center; gap: 6px;">
+      <span>🔒</span>
+      <span><strong>Live Feeder Line Protection Active:</strong> Remote actuation is locked. All circuit power switches are inhibited to protect connected equipment from unintended power cutoff.</span>
+    </span>
+  `;
+}
+
 function updateBreakerTilesSilently(breakerRes) {
   if (!breakerRes) return;
   const reading = breakerRes.reading || breakerRes;
   const dec = breakerRes.decoded || reading.decoded || (reading.voltage_v != null ? reading : {});
+  const isOnline = Boolean(breakerRes.isOnline !== false && reading.online !== false);
 
   if (dec.voltage_v != null) setTextIfDiff(document.getElementById('breaker-val-voltage'), dec.voltage_v);
   if (dec.current_a != null) setTextIfDiff(document.getElementById('breaker-val-current'), Number(dec.current_a).toFixed(2));
@@ -480,7 +545,31 @@ function updateBreakerTilesSilently(breakerRes) {
   if (dec.total_energy_kwh != null) setTextIfDiff(document.getElementById('breaker-val-energy'), dec.total_energy_kwh);
   if (dec.temperature_c != null) setTextIfDiff(document.getElementById('breaker-val-temp'), dec.temperature_c);
   if (dec.frequency_hz != null) setTextIfDiff(document.getElementById('breaker-val-freq'), dec.frequency_hz);
-  if (dec.leakage_current_ma != null) setTextIfDiff(document.getElementById('breaker-val-leak'), dec.leakage_current_ma);
+  if (dec.leakage_current_ma != null) {
+    const leakEl = document.getElementById('breaker-val-leak');
+    setTextIfDiff(leakEl, dec.leakage_current_ma);
+    if (leakEl) {
+      const thresh = Number(dec.leakage_threshold_ma || 30);
+      leakEl.style.color = dec.leakage_current_ma > thresh ? '#ef4444' : (dec.leakage_current_ma > 0 ? '#f59e0b' : '#10b981');
+    }
+    const leakSub = document.getElementById('dash-breaker-leak-sub');
+    if (leakSub) {
+      setTextIfDiff(leakSub, `Trip Limit: ${dec.leakage_threshold_ma || 30} mA (${dec.leakage_current_ma === 0 ? 'Safe' : 'Residual Draw'})`);
+    }
+  }
+
+  const alertBar = document.getElementById('dash-breaker-alert-bar');
+  if (alertBar) {
+    const nextHtml = buildBreakerAlertBarHtml(dec, isOnline);
+    if (nextHtml !== lastDashAlertHtml) {
+      lastDashAlertHtml = nextHtml;
+      alertBar.innerHTML = nextHtml;
+      const hasAlarm = Boolean(dec.has_alarm || (dec.fault_raw && dec.fault_raw !== 0)) || !isOnline;
+      const hasWarn = dec.switch_state === false || (Array.isArray(dec.warnings) && dec.warnings.length > 0);
+      alertBar.style.borderColor = hasAlarm ? 'rgba(239, 68, 68, 0.45)' : (hasWarn ? 'rgba(245, 158, 11, 0.45)' : '');
+      alertBar.style.background = hasAlarm ? 'rgba(239, 68, 68, 0.12)' : (hasWarn ? 'rgba(245, 158, 11, 0.1)' : '');
+    }
+  }
 }
 
 function updateOverviewInPlace(overviewRes, breakerRes, totalNodes, onlineNodes, totalRelays, activeRelays, totalHomes, totalRooms, automationsTotal, automationsEnabled) {
@@ -582,12 +671,16 @@ async function loadOverview() {
       frequency_hz: 50.0,
       leakage_current_ma: 0,
       leakage_threshold_ma: 30,
+      high_temp_threshold_c: 100,
+      overcurrent_limit_a: 63,
       power_factor: 0.92,
+      decoded: {},
       device_name: 'Wi-Fi Smart Circuit Breaker (Mains Feeder)'
     };
 
     if (breakerRes && breakerRes.reading) {
       const dec = breakerRes.reading.decoded || {};
+      breakerTelemetry.decoded = dec;
       breakerTelemetry.online = Boolean(breakerRes.reading.online);
       if (dec.voltage_v != null) breakerTelemetry.voltage_v = dec.voltage_v;
       if (dec.current_a != null) breakerTelemetry.current_a = Number(dec.current_a).toFixed(2);
@@ -599,6 +692,8 @@ async function loadOverview() {
       if (dec.frequency_hz != null) breakerTelemetry.frequency_hz = dec.frequency_hz;
       if (dec.leakage_current_ma != null) breakerTelemetry.leakage_current_ma = dec.leakage_current_ma;
       if (dec.leakage_threshold_ma != null) breakerTelemetry.leakage_threshold_ma = dec.leakage_threshold_ma;
+      if (dec.high_temp_threshold_c != null) breakerTelemetry.high_temp_threshold_c = dec.high_temp_threshold_c;
+      if (dec.overcurrent_limit_a != null) breakerTelemetry.overcurrent_limit_a = dec.overcurrent_limit_a;
       if (dec.power_factor != null) breakerTelemetry.power_factor = dec.power_factor;
       if (breakerRes.config && breakerRes.config.device_name) breakerTelemetry.device_name = breakerRes.config.device_name;
     }
@@ -775,7 +870,7 @@ async function loadOverview() {
                 <span class="breaker-sensor-value" id="breaker-val-current" style="color: #38bdf8;">${breakerTelemetry.current_a}</span>
                 <span class="breaker-sensor-unit">A</span>
               </div>
-              <div class="breaker-sensor-sub">Trip Limit: 30A / 63A</div>
+              <div class="breaker-sensor-sub">Trip Limit: ${breakerTelemetry.overcurrent_limit_a || 63} A</div>
             </div>
 
             <!-- 3. Active Power -->
@@ -814,7 +909,7 @@ async function loadOverview() {
                 <span class="breaker-sensor-value" id="breaker-val-temp" style="color: #f59e0b;">${breakerTelemetry.temperature_c}</span>
                 <span class="breaker-sensor-unit">°C</span>
               </div>
-              <div class="breaker-sensor-sub">Trip Cutoff: 96°C</div>
+              <div class="breaker-sensor-sub">Trip Cutoff: ${breakerTelemetry.high_temp_threshold_c || 100}°C</div>
             </div>
 
             <!-- 6. Line Frequency -->
@@ -840,15 +935,12 @@ async function loadOverview() {
                 <span class="breaker-sensor-value" id="breaker-val-leak" style="color: ${(breakerTelemetry.leakage_current_ma || 0) > 0 ? '#f59e0b' : '#10b981'};">${breakerTelemetry.leakage_current_ma}</span>
                 <span class="breaker-sensor-unit">mA</span>
               </div>
-              <div class="breaker-sensor-sub">Trip Limit: ${breakerTelemetry.leakage_threshold_ma || 30} mA (${(breakerTelemetry.leakage_current_ma || 0) === 0 ? 'Safe' : 'Residual Draw'})</div>
+              <div class="breaker-sensor-sub" id="dash-breaker-leak-sub">Trip Limit: ${breakerTelemetry.leakage_threshold_ma || 30} mA (${(breakerTelemetry.leakage_current_ma || 0) === 0 ? 'Safe' : 'Residual Draw'})</div>
             </div>
           </div>
 
-          <div class="dash-breaker-safety-bar">
-            <span style="display: flex; align-items: center; gap: 6px;">
-              <span>🔒</span>
-              <span><strong>Live Feeder Line Protection Active:</strong> Remote actuation is locked. All circuit power switches are inhibited to protect connected equipment from unintended power cutoff.</span>
-            </span>
+          <div class="dash-breaker-safety-bar" id="dash-breaker-alert-bar" style="${(breakerTelemetry.decoded.has_alarm || !breakerTelemetry.online) ? 'border-color: rgba(239,68,68,0.45); background: rgba(239,68,68,0.12);' : ((breakerTelemetry.decoded.switch_state === false || (breakerTelemetry.decoded.warnings && breakerTelemetry.decoded.warnings.length > 0)) ? 'border-color: rgba(245,158,11,0.45); background: rgba(245,158,11,0.1);' : '')}">
+            ${buildBreakerAlertBarHtml(breakerTelemetry.decoded, breakerTelemetry.online)}
           </div>
         </div>
 
