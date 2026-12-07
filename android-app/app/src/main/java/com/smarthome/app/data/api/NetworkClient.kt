@@ -15,10 +15,13 @@ import java.util.concurrent.TimeUnit
 
 class NetworkClient {
 
+    @Volatile
     private var currentBaseUrl: String = "http://192.168.1.2:9200"
+
+    @Volatile
     private var currentToken: String = ""
 
-    private val json = Json {
+    val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
         encodeDefaults = true
@@ -39,14 +42,23 @@ class NetworkClient {
 
             val requestBuilder = request.newBuilder().url(newHttpUrl)
 
-            if (currentToken.isNotBlank()) {
-                requestBuilder.header("Authorization", "Bearer $currentToken")
-                requestBuilder.header("X-Server-Key", currentToken)
+            val token = currentToken
+            if (token.isNotBlank()) {
+                requestBuilder.header("Authorization", "Bearer $token")
+                requestBuilder.header("X-Server-Key", token)
             }
             request = requestBuilder.build()
         }
         chain.proceed(request)
     }
+
+    // Separate client for pinging arbitrary URLs WITHOUT dynamicUrlInterceptor overriding the host
+    private val pingClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
+        .writeTimeout(3, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
 
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .addInterceptor(dynamicUrlInterceptor)
@@ -59,6 +71,15 @@ class NetworkClient {
         .retryOnConnectionFailure(true)
         .build()
 
+    // Dedicated SSE client without BASIC logging overhead & with infinite read timeout
+    val sseOkHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor(dynamicUrlInterceptor)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
     private val contentType = "application/json".toMediaType()
 
     private var retrofit: Retrofit = Retrofit.Builder()
@@ -67,6 +88,7 @@ class NetworkClient {
         .addConverterFactory(json.asConverterFactory(contentType))
         .build()
 
+    @Volatile
     var apiService: SmartHomeApiService = retrofit.create(SmartHomeApiService::class.java)
         private set
 
@@ -87,15 +109,21 @@ class NetworkClient {
     fun getBaseUrl(): String = currentBaseUrl
     fun getToken(): String = currentToken
 
-    suspend fun pingUrl(targetUrl: String): Pair<Boolean, Long> {
+    fun pingUrl(targetUrl: String): Pair<Boolean, Long> {
+        val clean = targetUrl.trim().removeSuffix("/")
+        if (clean.isBlank() || clean.toHttpUrlOrNull() == null) {
+            return Pair(false, -1L)
+        }
         val start = System.currentTimeMillis()
-        val url = "${targetUrl.trim().removeSuffix("/")}/api/v1/mobile/status"
+        val url = "$clean/api/v1/mobile/status"
         val requestBuilder = Request.Builder().url(url).get()
-        if (currentToken.isNotBlank()) {
-            requestBuilder.header("Authorization", "Bearer $currentToken")
+        val token = currentToken
+        if (token.isNotBlank()) {
+            requestBuilder.header("Authorization", "Bearer $token")
+            requestBuilder.header("X-Server-Key", token)
         }
         return try {
-            val response: Response = okHttpClient.newCall(requestBuilder.build()).execute()
+            val response: Response = pingClient.newCall(requestBuilder.build()).execute()
             val latency = System.currentTimeMillis() - start
             val success = response.isSuccessful
             response.close()

@@ -161,15 +161,16 @@ type RelayHistoryEntry struct {
 }
 
 type Notification struct {
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	Message   string `json:"message"`
-	Type      string `json:"type"`     // "info", "warning", "error", "success"
-	Severity  string `json:"severity"` // "INFO", "WARNING", "ERROR", "SUCCESS"
-	Category  string `json:"category"` // "SYSTEM", "BREAKER", "POWER", "PIN", "NODE"
-	Read      bool   `json:"read"`
-	CreatedAt string `json:"created_at"`
-	Timestamp string `json:"timestamp"`
+	ID        string                 `json:"id"`
+	Title     string                 `json:"title"`
+	Message   string                 `json:"message"`
+	Type      string                 `json:"type"`     // "info", "warning", "error", "success"
+	Severity  string                 `json:"severity"` // "INFO", "WARNING", "ERROR", "SUCCESS"
+	Category  string                 `json:"category"` // "SYSTEM", "BREAKER", "POWER", "PIN", "NODE"
+	Read      bool                   `json:"read"`
+	CreatedAt string                 `json:"created_at"`
+	Timestamp string                 `json:"timestamp"`
+	Metadata  map[string]interface{} `json:"metadata,omitempty"`
 }
 
 type SystemLogEntry struct {
@@ -215,6 +216,11 @@ type ConfigCacheSnapshot struct {
 
 type EventListener func(eventType string, data interface{})
 
+type listenerEntry struct {
+	id uint64
+	fn EventListener
+}
+
 type StateManager struct {
 	mu             sync.RWMutex
 	startTime      time.Time
@@ -222,15 +228,18 @@ type StateManager struct {
 	commandQueue   map[string][]*Command
 	recentCommands []*Command
 	relayHistory   map[string][]RelayHistoryEntry
-	breaker            BreakerData
-	breakerInitialized bool
-	lastBreakerWarns   map[string]bool
+	breaker              BreakerData
+	breakerInitialized   bool
+	breakerVoltageOutage bool
+	lastBreakerWarns     map[string]bool
 	notifications      []Notification
 	logs           []SystemLogEntry
 	automations    []AutomationRule
 	homes          []Home
 	rooms          []Room
-	listeners      []EventListener
+	listenersMu    sync.RWMutex
+	listeners      []listenerEntry
+	nextListenerID uint64
 	database       *db.DB
 }
 
@@ -459,14 +468,36 @@ func (sm *StateManager) restoreFromDatabase() {
 	}
 }
 
-func (sm *StateManager) AddListener(listener EventListener) {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-	sm.listeners = append(sm.listeners, listener)
+func (sm *StateManager) AddListener(listener EventListener) uint64 {
+	sm.listenersMu.Lock()
+	defer sm.listenersMu.Unlock()
+	sm.nextListenerID++
+	id := sm.nextListenerID
+	sm.listeners = append(sm.listeners, listenerEntry{id: id, fn: listener})
+	return id
+}
+
+// RemoveListener unregisters a previously added listener by ID to prevent memory/goroutine leaks.
+func (sm *StateManager) RemoveListener(id uint64) {
+	sm.listenersMu.Lock()
+	defer sm.listenersMu.Unlock()
+	for i, entry := range sm.listeners {
+		if entry.id == id {
+			sm.listeners = append(sm.listeners[:i], sm.listeners[i+1:]...)
+			return
+		}
+	}
 }
 
 func (sm *StateManager) emit(eventType string, data interface{}) {
-	for _, l := range sm.listeners {
+	sm.listenersMu.RLock()
+	snapshot := make([]EventListener, len(sm.listeners))
+	for i, entry := range sm.listeners {
+		snapshot[i] = entry.fn
+	}
+	sm.listenersMu.RUnlock()
+
+	for _, l := range snapshot {
 		go l(eventType, data)
 	}
 }
@@ -718,6 +749,8 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 		}
 	}
 
+	var alertName, alertIP string
+	sendOnlineAlert := false
 	if !wasOnline {
 		sm.emit("node_status", map[string]interface{}{
 			"nodeId":    nodeID,
@@ -727,6 +760,11 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 			"status":    "Online",
 			"name":      node.NodeName,
 		})
+		if exists {
+			sendOnlineAlert = true
+			alertName = node.NodeName
+			alertIP = node.IP
+		}
 	}
 
 	// Emit live state changes to WebSocket UI and mobile clients
@@ -747,15 +785,6 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 			"pin":        ch.Pin,
 			"state":      ch.NewState,
 		})
-		if sm.database != nil {
-			stStr := "OFF"
-			action := "PIN_OFF"
-			if ch.NewState {
-				stStr = "ON"
-				action = "PIN_ON"
-			}
-			sm.database.LogAudit(action, nodeID, fmt.Sprintf("Channel %d ('%s', GPIO %d) switched %s on node '%s' (Hardware sync)", ch.ChannelID, ch.Name, ch.Pin, stStr, node.NodeName))
-		}
 	}
 
 	// Always emit telemetry_update so browser dashboard & relays view update in place
@@ -850,6 +879,28 @@ func (sm *StateManager) IngestRawTelemetry(raw []byte, clientIP string, protocol
 	}
 
 	sm.mu.Unlock()
+
+	if sendOnlineAlert {
+		sm.emitNodeOnlineAlert(nodeID, alertName, alertIP)
+	}
+	if sm.database != nil && len(detectedChanges) > 0 {
+		nodeNameCopy := alertName
+		if nodeNameCopy == "" {
+			nodeNameCopy = nodeID
+		}
+		changesCopy := append([]chChange(nil), detectedChanges...)
+		go func() {
+			for _, ch := range changesCopy {
+				stStr := "OFF"
+				action := "PIN_OFF"
+				if ch.NewState {
+					stStr = "ON"
+					action = "PIN_ON"
+				}
+				sm.database.LogAudit(action, nodeID, fmt.Sprintf("Channel %d ('%s', GPIO %d) switched %s on node '%s' (Hardware sync)", ch.ChannelID, ch.Name, ch.Pin, stStr, nodeNameCopy))
+			}
+		}()
+	}
 
 	return pending, nil
 }
@@ -1082,11 +1133,29 @@ func (sm *StateManager) countSensorsLocked() int {
 	return cnt
 }
 
-func (sm *StateManager) GetAllRelays(roomFilter string, nodeFilter string, stateFilter *bool) []map[string]interface{} {
+// RelaySummary is a flat, low-allocation DTO matching legacy map[string]interface{} JSON keys.
+type RelaySummary struct {
+	ID           string `json:"id"`
+	NodeID       string `json:"node_id"`
+	NodeId       string `json:"nodeId"`
+	NodeName     string `json:"node_name"`
+	ChannelID    int    `json:"channel_id"`
+	ChannelId    int    `json:"channelId"`
+	Pin          int    `json:"pin"`
+	Name         string `json:"name"`
+	Room         string `json:"room"`
+	Function     string `json:"function"`
+	State        bool   `json:"state"`
+	CurrentState int    `json:"current_state"`
+	NodeOnline   bool   `json:"node_online"`
+	NodeIP       string `json:"node_ip"`
+}
+
+func (sm *StateManager) GetAllRelays(roomFilter string, nodeFilter string, stateFilter *bool) []RelaySummary {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 
-	relays := make([]map[string]interface{}, 0)
+	relays := make([]RelaySummary, 0, len(sm.nodes)*8)
 	for nodeID, node := range sm.nodes {
 		if nodeFilter != "" && nodeID != nodeFilter {
 			continue
@@ -1109,24 +1178,22 @@ func (sm *StateManager) GetAllRelays(roomFilter string, nodeFilter string, state
 				stVal = 1
 			}
 
-			relayID := fmt.Sprintf("%s_ch%d", nodeID, chID)
-			item := map[string]interface{}{
-				"id":            relayID,
-				"node_id":       nodeID,
-				"nodeId":        nodeID,
-				"node_name":     node.NodeName,
-				"channel_id":    chID,
-				"channelId":     chID,
-				"pin":           ch.Pin,
-				"name":          ch.Name,
-				"room":          ch.Room,
-				"function":      ch.Function,
-				"state":         ch.State,
-				"current_state": stVal,
-				"node_online":   node.IsOnline,
-				"node_ip":       node.IP,
-			}
-			relays = append(relays, item)
+			relays = append(relays, RelaySummary{
+				ID:           nodeID + "_ch" + strconv.Itoa(chID),
+				NodeID:       nodeID,
+				NodeId:       nodeID,
+				NodeName:     node.NodeName,
+				ChannelID:    chID,
+				ChannelId:    chID,
+				Pin:          ch.Pin,
+				Name:         ch.Name,
+				Room:         ch.Room,
+				Function:     ch.Function,
+				State:        ch.State,
+				CurrentState: stVal,
+				NodeOnline:   node.IsOnline,
+				NodeIP:       node.IP,
+			})
 		}
 	}
 	return relays
@@ -1277,6 +1344,10 @@ func (sm *StateManager) GetNotifications() []Notification {
 }
 
 func (sm *StateManager) AddNotification(title, message, severity, category string) Notification {
+	return sm.AddNotificationWithMeta(title, message, severity, category, nil)
+}
+
+func (sm *StateManager) AddNotificationWithMeta(title, message, severity, category string, metadata map[string]interface{}) Notification {
 	sevUpper := strings.ToUpper(strings.TrimSpace(severity))
 	if sevUpper == "" {
 		sevUpper = "INFO"
@@ -1305,6 +1376,7 @@ func (sm *StateManager) AddNotification(title, message, severity, category strin
 		Read:      false,
 		CreatedAt: now.Format("2006-01-02 15:04:05"),
 		Timestamp: now.Format(time.RFC3339),
+		Metadata:  metadata,
 	}
 
 	sm.mu.Lock()
@@ -1497,6 +1569,8 @@ func (sm *StateManager) CreateHome(name, address string) Home {
 		CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
 	}
 	sm.homes = append(sm.homes, h)
+	sm.emit("home_updated", map[string]interface{}{"action": "created", "home": h})
+	sm.emit("fleet_update", map[string]interface{}{"reason": "home_created", "homeId": h.ID})
 	return h
 }
 
@@ -1539,6 +1613,8 @@ func (sm *StateManager) UpdateHome(homeID int, name, description, timezone, addr
 	if !found {
 		sm.homes = append(sm.homes, h)
 	}
+	sm.emit("home_updated", map[string]interface{}{"action": "updated", "home": h})
+	sm.emit("fleet_update", map[string]interface{}{"reason": "home_updated", "homeId": homeID})
 	return h, nil
 }
 
@@ -1564,6 +1640,8 @@ func (sm *StateManager) DeleteHome(homeID int) error {
 		}
 	}
 	sm.homes = filtered
+	sm.emit("home_updated", map[string]interface{}{"action": "deleted", "homeId": homeID})
+	sm.emit("fleet_update", map[string]interface{}{"reason": "home_deleted", "homeId": homeID})
 	return nil
 }
 
@@ -1600,6 +1678,8 @@ func (sm *StateManager) CreateRoom(homeID int, name, floor, icon string) (Room, 
 	}
 
 	sm.rooms = append(sm.rooms, r)
+	sm.emit("room_updated", map[string]interface{}{"action": "created", "room": r})
+	sm.emit("fleet_update", map[string]interface{}{"reason": "room_created", "roomId": r.ID})
 	return r, nil
 }
 
@@ -1651,6 +1731,8 @@ func (sm *StateManager) UpdateRoom(roomID int, name, floor, icon string, homeID 
 		}
 	}
 
+	sm.emit("room_updated", map[string]interface{}{"action": "updated", "room": updatedRoom})
+	sm.emit("fleet_update", map[string]interface{}{"reason": "room_updated", "roomId": roomID})
 	return updatedRoom, nil
 }
 
@@ -1675,6 +1757,8 @@ func (sm *StateManager) DeleteRoom(roomIDStr string) (bool, error) {
 		}
 	}
 	sm.rooms = filtered
+	sm.emit("room_updated", map[string]interface{}{"action": "deleted", "roomId": roomIDStr})
+	sm.emit("fleet_update", map[string]interface{}{"reason": "room_deleted", "roomId": roomIDStr})
 	return found, nil
 }
 
@@ -1703,6 +1787,7 @@ func (sm *StateManager) DeleteNodeWithDetails(nodeID string, deletedBy, reason s
 	}
 	if found {
 		sm.emit("node_deleted", map[string]string{"nodeId": nodeID})
+		sm.emit("fleet_update", map[string]interface{}{"reason": "node_deleted", "nodeId": nodeID})
 	}
 	return found
 }
@@ -1738,6 +1823,7 @@ func (sm *StateManager) RestoreNode(nodeID string) (map[string]any, error) {
 	sm.mu.Unlock()
 
 	sm.emit("node_restored", map[string]interface{}{"nodeId": nodeID, "record": record})
+	sm.emit("fleet_update", map[string]interface{}{"reason": "node_restored", "nodeId": nodeID})
 	return record, nil
 }
 
@@ -1792,7 +1878,8 @@ func (sm *StateManager) AssignNodeToRoom(nodeID string, homeID, roomID int, targ
 		n.Channels[i].Room = finalRoomName
 	}
 
-	sm.emit("node_updated", map[string]interface{}{"nodeId": nodeID, "room": finalRoomName})
+	sm.emit("node_updated", map[string]interface{}{"nodeId": nodeID, "room": finalRoomName, "roomId": finalRoomID, "homeId": homeID})
+	sm.emit("fleet_update", map[string]interface{}{"reason": "node_assigned", "nodeId": nodeID, "room": finalRoomName, "roomId": finalRoomID})
 	return n, nil
 }
 
@@ -1977,6 +2064,7 @@ func (sm *StateManager) UpdateNodeSettings(nodeID, name, ip, room string, homeID
 	}
 
 	sm.emit("node_updated", map[string]interface{}{"nodeId": nodeID, "name": n.NodeName, "ip": n.IP, "room": n.Room})
+	sm.emit("fleet_update", map[string]interface{}{"reason": "node_settings_updated", "nodeId": nodeID, "room": n.Room})
 	return n, nil
 }
 
@@ -2023,12 +2111,12 @@ func evaluateBreakerWarnings(b *BreakerData) map[string]string {
 	dec := b.Reading.Decoded
 
 	if !b.Reading.Online {
-		warns["offline"] = "Smart Circuit Breaker is offline / unreachable over LAN"
+		warns["offline"] = "Circuit Breaker is offline / unreachable — hardware fault or mains power loss suspected"
 		return warns
 	}
 	if dec.VoltageV > 265.0 {
 		warns["high_voltage"] = fmt.Sprintf("High mains voltage detected: %.1f V (nominal 230 V)", dec.VoltageV)
-	} else if dec.VoltageV > 0 && dec.VoltageV < 185.0 {
+	} else if dec.VoltageV >= 50.0 && dec.VoltageV < 185.0 {
 		warns["low_voltage"] = fmt.Sprintf("Low mains voltage / brownout: %.1f V (nominal 230 V)", dec.VoltageV)
 	}
 	if dec.LeakageCurrentMA > 0 {
@@ -2082,6 +2170,15 @@ func (sm *StateManager) UpdateBreaker(b BreakerData) {
 		nextWarns[k] = true
 	}
 	sm.lastBreakerWarns = nextWarns
+	prevVoltageOutage := sm.breakerVoltageOutage
+	if !b.Reading.Online {
+		sm.breakerVoltageOutage = false
+	} else if wasInit && prev.Reading.Online && prev.Reading.Decoded.VoltageV >= 80.0 && b.Reading.Decoded.VoltageV < 50.0 {
+		sm.breakerVoltageOutage = true
+	} else if sm.breakerVoltageOutage && b.Reading.Decoded.VoltageV >= 80.0 {
+		sm.breakerVoltageOutage = false
+	}
+	nextVoltageOutage := sm.breakerVoltageOutage
 	sm.breaker = b
 	sm.breakerInitialized = true
 	sm.mu.Unlock()
@@ -2125,7 +2222,7 @@ func (sm *StateManager) UpdateBreaker(b BreakerData) {
 		}
 	}
 
-	if wasInit && prev.Reading.Decoded.SwitchState != b.Reading.Decoded.SwitchState {
+	if wasInit && prev.Reading.Online && b.Reading.Online && prev.Reading.Decoded.SwitchState != b.Reading.Decoded.SwitchState {
 		if !b.Reading.Decoded.SwitchState {
 			msg := fmt.Sprintf("Main Circuit Breaker TRIPPED / OPENED (V=%.1fV, I=%.2fA, P=%.0fW)", b.Reading.Decoded.VoltageV, b.Reading.Decoded.CurrentA, b.Reading.Decoded.PowerW)
 			sm.AddNotification("⚡ Breaker Tripped / Opened", msg, "WARNING", "BREAKER")
@@ -2143,23 +2240,56 @@ func (sm *StateManager) UpdateBreaker(b BreakerData) {
 		}
 	}
 
+	// Breaker offline recovery ("power came back") & mains voltage loss/restore notifications
+	if wasInit {
+		if !prev.Reading.Online && b.Reading.Online {
+			stateDesc := "OFF"
+			if b.Reading.Decoded.SwitchState {
+				stateDesc = "ON"
+			}
+			msg := fmt.Sprintf("%s is back online (%.1f V • Breaker %s). Power/LAN connectivity restored.", b.Config.DeviceName, b.Reading.Decoded.VoltageV, stateDesc)
+			sm.AddNotification("✅ Power Restored — Circuit Breaker Online", msg, "SUCCESS", "POWER")
+			sm.AddSystemLog("INFO", msg, breakerNodeID)
+			if sm.database != nil {
+				sm.database.LogSystemEvent(breakerNodeID, "BREAKER_POWER_RESTORED", "INFO", msg)
+			}
+		}
+		if !prevVoltageOutage && nextVoltageOutage {
+			msg := fmt.Sprintf("Mains voltage dropped to %.1f V on %s — power loss detected.", b.Reading.Decoded.VoltageV, b.Config.DeviceName)
+			sm.AddNotification("🚨 Mains Power Loss Detected", msg, "ERROR", "POWER")
+			sm.AddSystemLog("ERROR", msg, breakerNodeID)
+			if sm.database != nil {
+				sm.database.LogSystemEvent(breakerNodeID, "BREAKER_POWER_LOSS", "ERROR", msg)
+			}
+		} else if prevVoltageOutage && !nextVoltageOutage && b.Reading.Online {
+			msg := fmt.Sprintf("Mains voltage returned to %.1f V on %s.", b.Reading.Decoded.VoltageV, b.Config.DeviceName)
+			sm.AddNotification("✅ Mains Power Restored", msg, "SUCCESS", "POWER")
+			sm.AddSystemLog("INFO", msg, breakerNodeID)
+			if sm.database != nil {
+				sm.database.LogSystemEvent(breakerNodeID, "BREAKER_POWER_RESTORED", "INFO", msg)
+			}
+		}
+	}
+
 	// Emit one-shot notifications when a new power/safety warning activates
 	if wasInit {
 		for k, msg := range warnMap {
 			if !prevWarns[k] {
 				sev := "WARNING"
 				title := "⚠️ Power / Breaker Warning"
+				evtType := "BREAKER_WARNING"
 				if k == "leakage" && b.Reading.Decoded.LeakageThresholdMA > 0 && b.Reading.Decoded.LeakageCurrentMA > b.Reading.Decoded.LeakageThresholdMA {
 					sev = "ERROR"
 					title = "🚨 Earth Leakage Exceeded Limit"
 				} else if k == "offline" {
 					sev = "ERROR"
-					title = "🔴 Circuit Breaker Offline"
+					title = "🔴 Breaker Offline — Fault or Power Loss"
+					evtType = "BREAKER_OFFLINE"
 				}
 				sm.AddNotification(title, msg, sev, "POWER")
 				sm.AddSystemLog("WARN", msg, breakerNodeID)
 				if sm.database != nil {
-					sm.database.LogSystemEvent(breakerNodeID, "BREAKER_WARNING", sev, msg)
+					sm.database.LogSystemEvent(breakerNodeID, evtType, sev, msg)
 				}
 			}
 		}
@@ -2179,7 +2309,7 @@ func (sm *StateManager) UpdateBreaker(b BreakerData) {
 	sm.emit("breaker_telemetry", payload)
 	sm.emit("breaker_update", payload)
 
-	if sm.database != nil {
+	if sm.database != nil && (!wasInit || prev.Reading.Online != b.Reading.Online) {
 		_ = sm.database.SetNodeOnline("30487D", b.Reading.Online)
 	}
 
@@ -2203,35 +2333,103 @@ func (sm *StateManager) GetBreaker() BreakerData {
 	return cloneBreakerData(sm.breaker)
 }
 
+// emitNodeOfflineAlert pushes a real-time notification (with breaker outage correlation) when a node times out.
+func (sm *StateManager) emitNodeOfflineAlert(nodeID, nodeName, nodeIP string) {
+	if strings.Contains(strings.ToUpper(nodeID), "30487D") || strings.Contains(strings.ToLower(nodeName), "breaker") {
+		return
+	}
+	sm.mu.RLock()
+	breakerOnline := !sm.breakerInitialized || sm.breaker.Reading.Online
+	sm.mu.RUnlock()
+
+	label := nodeName
+	if label == "" {
+		label = nodeID
+	}
+	causeHint := "Check Wi-Fi connectivity or device power."
+	sev := "WARNING"
+	if !breakerOnline {
+		causeHint = "Smart Circuit Breaker is also offline — possible mains power loss."
+		sev = "ERROR"
+	}
+	ipPart := ""
+	if nodeIP != "" {
+		ipPart = fmt.Sprintf(" (%s)", nodeIP)
+	}
+	msg := fmt.Sprintf("Node '%s'%s missed heartbeats and is now OFFLINE. %s", label, ipPart, causeHint)
+	sm.AddNotificationWithMeta("🔴 Node Offline", msg, sev, "NODE", map[string]interface{}{"nodeId": nodeID, "ip": nodeIP, "isOnline": false})
+	sm.AddSystemLog("WARN", msg, nodeID)
+	if sm.database != nil {
+		sm.database.LogSystemEvent(nodeID, "NODE_OFFLINE", sev, msg)
+	}
+}
+
+// emitNodeOnlineAlert pushes a recovery notification when a previously offline node reconnects.
+func (sm *StateManager) emitNodeOnlineAlert(nodeID, nodeName, nodeIP string) {
+	if strings.Contains(strings.ToUpper(nodeID), "30487D") || strings.Contains(strings.ToLower(nodeName), "breaker") {
+		return
+	}
+	label := nodeName
+	if label == "" {
+		label = nodeID
+	}
+	ipPart := ""
+	if nodeIP != "" {
+		ipPart = fmt.Sprintf(" (%s)", nodeIP)
+	}
+	msg := fmt.Sprintf("Node '%s'%s reconnected and is back ONLINE.", label, ipPart)
+	sm.AddNotificationWithMeta("🟢 Node Back Online", msg, "SUCCESS", "NODE", map[string]interface{}{"nodeId": nodeID, "ip": nodeIP, "isOnline": true})
+	sm.AddSystemLog("INFO", msg, nodeID)
+	if sm.database != nil {
+		sm.database.LogSystemEvent(nodeID, "NODE_ONLINE", "INFO", msg)
+	}
+}
+
 func (sm *StateManager) StartOfflineWatcher(timeoutSec int) {
 	ticker := time.NewTicker(5 * time.Second)
 	go func() {
 		for range ticker.C {
 			now := time.Now().Unix()
+			type offlineEvt struct {
+				id   string
+				name string
+				ip   string
+			}
+			var newlyOffline []offlineEvt
+			seenOffline := make(map[string]bool)
+
 			sm.mu.Lock()
 			for nodeID, node := range sm.nodes {
 				if node.IsOnline && now-node.LastSeenEpoch > int64(timeoutSec) {
 					node.IsOnline = false
-					sm.emit("node_status", map[string]interface{}{
-						"nodeId":    nodeID,
-						"node_id":   nodeID,
-						"isOnline":  false,
-						"is_online": false,
-						"status":    "Offline",
-						"name":      node.NodeName,
-					})
+					seenOffline[nodeID] = true
+					newlyOffline = append(newlyOffline, offlineEvt{id: nodeID, name: node.NodeName, ip: node.IP})
 				}
 			}
 			sm.mu.Unlock()
+
+			for _, ev := range newlyOffline {
+				sm.emit("node_status", map[string]interface{}{
+					"nodeId":    ev.id,
+					"node_id":   ev.id,
+					"isOnline":  false,
+					"is_online": false,
+					"status":    "Offline",
+					"name":      ev.name,
+				})
+				sm.emitNodeOfflineAlert(ev.id, ev.name, ev.ip)
+			}
 
 			if sm.database != nil {
 				expired, _ := sm.database.CheckAndExpireOfflineNodes(timeoutSec)
 				for _, id := range expired {
 					sm.mu.Lock()
 					name := id
+					ip := ""
 					if n, ok := sm.nodes[id]; ok {
 						n.IsOnline = false
 						name = n.NodeName
+						ip = n.IP
 					}
 					sm.mu.Unlock()
 					sm.emit("node_status", map[string]interface{}{
@@ -2242,6 +2440,9 @@ func (sm *StateManager) StartOfflineWatcher(timeoutSec int) {
 						"status":    "Offline",
 						"name":      name,
 					})
+					if !seenOffline[id] {
+						sm.emitNodeOfflineAlert(id, name, ip)
+					}
 				}
 			}
 		}

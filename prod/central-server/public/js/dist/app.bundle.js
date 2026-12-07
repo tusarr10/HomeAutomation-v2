@@ -1,8 +1,8 @@
 (() => {
-  // central-server/public/js/core/config.js
+  // public/js/core/config.js
   var API_BASE = "/api/v1";
 
-  // central-server/public/js/core/event-bus.js
+  // public/js/core/event-bus.js
   var EventBus = class {
     constructor() {
       this.listeners = /* @__PURE__ */ new Map();
@@ -40,7 +40,7 @@
   };
   var eventBus = new EventBus();
 
-  // central-server/public/js/core/state.js
+  // public/js/core/state.js
   var state = {
     authToken: (typeof localStorage !== "undefined" ? localStorage.getItem("smarthome_token") : "") || "",
     currentUser: null,
@@ -84,7 +84,7 @@
     eventBus.emit("auth:user-changed", state.currentUser);
   }
 
-  // central-server/public/js/shared/formatters.js
+  // public/js/shared/formatters.js
   function formatUptime(seconds) {
     if (!seconds || seconds <= 0 || isNaN(seconds)) return "3d 12h";
     const d = Math.floor(seconds / 86400);
@@ -99,7 +99,7 @@
     return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
   }
 
-  // central-server/public/js/shared/toast.js
+  // public/js/shared/toast.js
   function showToast(notif, optSeverity = "INFO", optCategory = "SYSTEM", optTitle = null) {
     const container = document.getElementById("toast-container");
     if (!container) return;
@@ -130,6 +130,8 @@
     else if (severity === "warning") icon = "\u26A0\uFE0F";
     if (notif.category === "PIN" || notif.title && notif.title.includes("Pin")) {
       icon = notif.title.includes("ON") ? "\u26A1" : notif.title.includes("OFF") ? "\u26AA" : "\u{1F50C}";
+    } else if (notif.category === "BREAKER" || notif.category === "POWER" || notif.title && /breaker|power|leakage|voltage/i.test(notif.title)) {
+      icon = severity === "error" ? "\u{1F6A8}" : severity === "success" ? "\u26A1" : "\u26A0\uFE0F";
     } else if (notif.category === "NODE" || notif.title && notif.title.includes("Node")) {
       icon = notif.title.includes("Online") ? "\u{1F7E2}" : "\u{1F534}";
     } else if (notif.category === "RESTART" || notif.title && (notif.title.includes("Reboot") || notif.title.includes("Restart"))) {
@@ -165,7 +167,7 @@
     try {
       const res = await fetch(`${API_BASE}/system/notifications/unread-count`);
       const data = await res.json();
-      setNotificationBadges2(data.unreadCount || 0);
+      setNotificationBadges2(data.unreadCount ?? data.unread ?? data.count ?? 0);
     } catch (e) {
     }
   }
@@ -191,7 +193,7 @@
     setNotificationBadges2(state.unreadNotifCount + delta);
   }
 
-  // central-server/public/js/shared/modal.js
+  // public/js/shared/modal.js
   function openModal(htmlContent) {
     let overlay = document.getElementById("global-modal-overlay");
     if (!overlay) {
@@ -218,7 +220,7 @@
     window.closeAppModal = closeAppModal;
   }
 
-  // central-server/public/js/api/http-client.js
+  // public/js/api/http-client.js
   var isInterceptorInstalled = false;
   function setupFetchInterceptor() {
     if (isInterceptorInstalled || typeof window === "undefined") return;
@@ -271,7 +273,7 @@
     return window.fetch(url, options);
   }
 
-  // central-server/public/js/services/auth.service.js
+  // public/js/services/auth.service.js
   async function checkCurrentUser() {
     if (!authToken) {
       currentUser = null;
@@ -520,7 +522,7 @@
     });
   }
 
-  // central-server/public/js/services/websocket.service.js
+  // public/js/services/websocket.service.js
   function initWebSocket2() {
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${protocol}//${window.location.host}${API_BASE}/ws`;
@@ -714,7 +716,7 @@
     });
   }
 
-  // central-server/public/js/features/dashboard/dashboard.js
+  // public/js/features/dashboard/dashboard.js
   var quickRelaySelectedHome = "all";
   var quickRelayCurrentPage = 1;
   var quickRelayPageSize = 6;
@@ -1867,7 +1869,7 @@
     });
   }
 
-  // central-server/public/js/features/devices/devices.js
+  // public/js/features/devices/devices.js
   var allFleetNodes = [];
   var nodeFilterKeyword = "";
   var nodeFilterStatus = "all";
@@ -3150,7 +3152,7 @@ Code: ${code} (${bits} bits)`);
     });
   }
 
-  // central-server/public/js/features/relays/relays.js
+  // public/js/features/relays/relays.js
   var currentRelaySubTab = "device";
   var relayCategoryFilter = "all";
   var relaySearchKeyword = "";
@@ -4549,7 +4551,7 @@ Code: ${code} (${bits} bits)`);
     });
   }
 
-  // central-server/public/js/features/rooms-homes/rooms-homes.js
+  // public/js/features/rooms-homes/rooms-homes.js
   var currentRoomsHomesSubTab = "rooms";
   var selectedRoomHomeFilter = "all";
   var isRoomLayoutEditMode = false;
@@ -6631,7 +6633,7 @@ Code: ${code} (${bits} bits)`);
     });
   }
 
-  // central-server/public/js/features/sensors/sensors.js
+  // public/js/features/sensors/sensors.js
   var selectedSensorNodeId = "";
   var currentSensorSubTab = "device";
   var sensorCategoryFilter = "all";
@@ -7062,7 +7064,7 @@ Code: ${code} (${bits} bits)`);
     });
   }
 
-  // central-server/public/js/features/breaker/breaker.js
+  // public/js/features/breaker/breaker.js
   var breakerSubTab = "telemetry";
   var latestBreakerData = null;
   var tuyaDevicesList = [];
@@ -9124,7 +9126,7 @@ Code: ${code} (${bits} bits)`);
     });
   }
 
-  // central-server/public/js/features/automation/automation.js
+  // public/js/features/automation/automation.js
   var currentAutoSubTab = "automations";
   var editingAutomationId = null;
   async function loadAutomation() {
@@ -9544,7 +9546,7 @@ Code: ${code} (${bits} bits)`);
     });
   }
 
-  // central-server/public/js/features/firmware/firmware.js
+  // public/js/features/firmware/firmware.js
   var otaActiveTab = "catalog";
   var otaWizardState = {
     nodeId: null,
@@ -10889,7 +10891,7 @@ void handleStatus() {
     });
   }
 
-  // central-server/public/js/features/telemetry/telemetry.js
+  // public/js/features/telemetry/telemetry.js
   async function loadTelemetry() {
     const container = document.getElementById("content-area");
     try {
@@ -10974,7 +10976,7 @@ void handleStatus() {
     });
   }
 
-  // central-server/public/js/features/events/events.js
+  // public/js/features/events/events.js
   async function loadEvents() {
     const container = document.getElementById("content-area");
     try {
@@ -11015,7 +11017,7 @@ void handleStatus() {
     });
   }
 
-  // central-server/public/js/features/notifications/notifications.js
+  // public/js/features/notifications/notifications.js
   var currentNotifFilter = "all";
   async function loadNotifications2() {
     const container = document.getElementById("content-area");
@@ -11025,6 +11027,7 @@ void handleStatus() {
       const notifs = Array.isArray(allNotifs) ? allNotifs : allNotifs.notifications || [];
       markAllNotificationsRead(false);
       const filtered = notifs.filter((n) => {
+        if (currentNotifFilter === "breaker") return n.category === "BREAKER" || n.category === "POWER" || n.title && /breaker|power|leakage|voltage|fault|alarm/i.test(n.title);
         if (currentNotifFilter === "pins") return n.category === "PIN" || n.title && n.title.includes("Pin");
         if (currentNotifFilter === "nodes") return n.category === "NODE" || n.title && n.title.includes("Node") && !n.title.includes("Reboot");
         if (currentNotifFilter === "restarts") return n.category === "RESTART" || n.title && (n.title.includes("Reboot") || n.title.includes("Restart"));
@@ -11036,7 +11039,7 @@ void handleStatus() {
         <div>
           <h2 style="font-size: 18px; font-weight: 600;">Fleet Notifications & Status Alerts</h2>
           <div style="font-size: 13px; color: var(--text-secondary); margin-top: 2px;">
-            Showing ${filtered.length} of ${notifs.length} events (Pin ON/OFF, Node Status, Restarts)
+            Showing ${filtered.length} of ${notifs.length} events (Breaker Faults & Power Loss, Pin ON/OFF, Node Status)
           </div>
         </div>
         <div style="display: flex; gap: 10px;">
@@ -11047,6 +11050,7 @@ void handleStatus() {
 
       <div class="filter-pills">
         <button class="filter-btn ${currentNotifFilter === "all" ? "active" : ""}" onclick="setNotifFilter('all')">All Alerts (${notifs.length})</button>
+        <button class="filter-btn ${currentNotifFilter === "breaker" ? "active" : ""}" onclick="setNotifFilter('breaker')">\u{1F6A8} Breaker / Power</button>
         <button class="filter-btn ${currentNotifFilter === "pins" ? "active" : ""}" onclick="setNotifFilter('pins')">\u26A1 Pin Status</button>
         <button class="filter-btn ${currentNotifFilter === "nodes" ? "active" : ""}" onclick="setNotifFilter('nodes')">\u{1F7E2} Node Online/Offline</button>
         <button class="filter-btn ${currentNotifFilter === "restarts" ? "active" : ""}" onclick="setNotifFilter('restarts')">\u{1F504} Node Restarts</button>
@@ -11058,17 +11062,25 @@ void handleStatus() {
         ${filtered.map((n) => {
         let icon = "\u{1F514}";
         let borderClass = "toast-info";
-        if (n.category === "PIN" || n.title && n.title.includes("Pin")) {
+        const sevUpper = (n.severity || "INFO").toUpperCase();
+        if (n.category === "BREAKER" || n.category === "POWER" || n.title && /breaker|power|leakage|voltage|fault|alarm/i.test(n.title)) {
+          icon = sevUpper === "ERROR" ? "\u{1F6A8}" : sevUpper === "SUCCESS" ? "\u26A1" : "\u26A0\uFE0F";
+          borderClass = sevUpper === "ERROR" ? "toast-danger" : sevUpper === "SUCCESS" ? "toast-success" : "toast-warning";
+        } else if (n.category === "PIN" || n.title && n.title.includes("Pin")) {
           icon = n.title.includes("ON") ? "\u26A1" : "\u26AA";
           borderClass = n.title.includes("ON") ? "toast-success" : "toast-info";
         } else if (n.category === "NODE" || n.title && n.title.includes("Node")) {
           icon = n.title.includes("Online") ? "\u{1F7E2}" : "\u{1F534}";
-          borderClass = n.title.includes("Online") ? "toast-success" : "toast-danger";
+          borderClass = n.title.includes("Online") ? "toast-success" : sevUpper === "ERROR" ? "toast-danger" : "toast-warning";
         } else if (n.category === "RESTART" || n.title && (n.title.includes("Reboot") || n.title.includes("Restart"))) {
           icon = "\u{1F504}";
           borderClass = "toast-warning";
+        } else if (sevUpper === "SUCCESS") {
+          icon = "\u2705";
+          borderClass = "toast-success";
         }
         const borderColor = borderClass === "toast-success" ? "var(--accent-green)" : borderClass === "toast-danger" ? "var(--accent-red)" : borderClass === "toast-warning" ? "var(--accent-amber)" : "var(--accent-blue)";
+        const tsRaw = n.timestamp || n.createdAt;
         return `
             <div class="node-card" style="border-left: 4px solid ${borderColor};">
               <div class="card-header">
@@ -11078,12 +11090,12 @@ void handleStatus() {
                 </div>
                 <div style="display: flex; align-items: center; gap: 6px;">
                   <span class="status-badge ${borderClass === "toast-success" ? "badge-online" : borderClass === "toast-danger" ? "badge-offline" : "badge-sync"}">${escapeHtml(n.severity || "INFO")}</span>
-                  <button onclick="dismissNotification(${n.id})" title="Delete" style="background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 16px; padding: 2px 6px;">&times;</button>
+                  <button onclick="dismissNotification('${escapeHtml(String(n.id))}')" title="Delete" style="background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 16px; padding: 2px 6px;">&times;</button>
                 </div>
               </div>
               <p style="font-size: 13.5px; color: var(--text-secondary); margin: 10px 0; line-height: 1.5;">${escapeHtml(n.message)}</p>
               <div style="font-size: 11px; color: var(--text-muted); display: flex; justify-content: space-between;">
-                <span>${n.timestamp ? new Date(n.timestamp).toLocaleString() : "Just now"}</span>
+                <span>${tsRaw ? new Date(tsRaw).toLocaleString() : "Just now"}</span>
                 <span>Category: <strong>${escapeHtml(n.category || "SYSTEM")}</strong></span>
               </div>
             </div>
@@ -11133,7 +11145,7 @@ void handleStatus() {
     });
   }
 
-  // central-server/public/js/features/network/network.js
+  // public/js/features/network/network.js
   async function loadNetwork() {
     const container = document.getElementById("content-area");
     container.innerHTML = `
@@ -11169,7 +11181,7 @@ void handleStatus() {
     });
   }
 
-  // central-server/public/js/features/littlefs/littlefs.js
+  // public/js/features/littlefs/littlefs.js
   var currentFsData = null;
   async function loadLittlefs() {
     const container = document.getElementById("content-area");
@@ -11750,7 +11762,7 @@ void handleStatus() {
     });
   }
 
-  // central-server/public/js/features/config-sync/config-sync.js
+  // public/js/features/config-sync/config-sync.js
   var selectedConfigNodeId = null;
   var currentDeviceConfig = null;
   async function loadConfigSync2() {
@@ -11977,7 +11989,7 @@ void handleStatus() {
     });
   }
 
-  // central-server/public/js/features/commands/commands.js
+  // public/js/features/commands/commands.js
   var cachedCommands = [];
   var commandFilterNode = "ALL";
   var commandFilterStatus = "ALL";
@@ -12287,7 +12299,7 @@ void handleStatus() {
     });
   }
 
-  // central-server/public/js/features/users/users.js
+  // public/js/features/users/users.js
   var cachedUsers = [];
   var cachedRoles = [];
   var cachedScopes = [];
@@ -12798,7 +12810,7 @@ void handleStatus() {
     });
   }
 
-  // central-server/public/js/features/database/database.js
+  // public/js/features/database/database.js
   async function loadDatabase() {
     const container = document.getElementById("content-area");
     container.innerHTML = `
@@ -12819,7 +12831,7 @@ void handleStatus() {
     });
   }
 
-  // central-server/public/js/features/settings/settings.js
+  // public/js/features/settings/settings.js
   var currentSettingsTab = "server";
   var cachedServerSettings = null;
   async function loadSettings() {
@@ -13280,7 +13292,7 @@ void handleStatus() {
     });
   }
 
-  // central-server/public/js/features/logs/logs.js
+  // public/js/features/logs/logs.js
   var currentLogCategory = "ALL";
   var logSearchKeyword = "";
   async function loadLogs2() {
@@ -13398,7 +13410,7 @@ void handleStatus() {
     });
   }
 
-  // central-server/public/js/core/lifecycle.js
+  // public/js/core/lifecycle.js
   function toggleMobileSidebar(force) {
     const sidebar = document.getElementById("sidebar");
     const backdrop = document.getElementById("sidebar-backdrop");
@@ -13417,6 +13429,10 @@ void handleStatus() {
       toggleMobileSidebar(false);
     }
   });
+  function getNavItemTitle(item) {
+    const titleEl = item.querySelector("span:not(.nav-icon):not(.status-badge)") || item.querySelector("span:last-child");
+    return titleEl ? titleEl.textContent : "";
+  }
   function switchView(view) {
     if (!currentUser) {
       showLoginScreen();
@@ -13428,7 +13444,7 @@ void handleStatus() {
       document.querySelectorAll(".nav-item").forEach((i) => i.classList.remove("active"));
       item.classList.add("active");
       currentView = view;
-      document.getElementById("view-title").textContent = item.querySelector("span:last-child").textContent;
+      document.getElementById("view-title").textContent = getNavItemTitle(item);
       loadCurrentView2();
     }
   }
@@ -13444,7 +13460,7 @@ void handleStatus() {
         document.querySelectorAll(".nav-item").forEach((i) => i.classList.remove("active"));
         item.classList.add("active");
         currentView = item.dataset.view;
-        document.getElementById("view-title").textContent = item.querySelector("span:last-child").textContent;
+        document.getElementById("view-title").textContent = getNavItemTitle(item);
         loadCurrentView2();
       });
     });
@@ -13551,7 +13567,7 @@ void handleStatus() {
     });
   }
 
-  // central-server/public/js/services/realtime.service.js
+  // public/js/services/realtime.service.js
   function handleRealtimeIrEvent2(nodeId, evt) {
     const code = evt.ir_code || evt.code;
     const protocol = evt.ir_protocol || evt.protocol || "NEC";
@@ -13648,7 +13664,7 @@ void handleStatus() {
     });
   }
 
-  // central-server/public/js/compatibility/legacy-globals.js
+  // public/js/compatibility/legacy-globals.js
   function bindLegacyGlobals() {
     if (typeof window === "undefined") return;
     window.API_BASE = API_BASE;
@@ -13687,7 +13703,7 @@ void handleStatus() {
     }
   }
 
-  // central-server/public/js/app.js
+  // public/js/app.js
   setupFetchInterceptor();
   bindLegacyGlobals();
   if (typeof document !== "undefined") {

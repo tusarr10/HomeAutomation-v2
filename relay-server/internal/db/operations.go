@@ -2163,14 +2163,21 @@ func (db *DB) RecordEnergySnapshot(data map[string]any) (int64, float64, error) 
 	return id, deltaEnergyKWh, nil
 }
 
+type energyHistoryCacheEntry struct {
+	slots     []EnergyHistorySlot
+	expiresAt time.Time
+}
+
 type energyCacheEntry struct {
 	summary   EnergySummary
 	expiresAt time.Time
 }
 
 var (
-	energyCacheMu sync.RWMutex
-	energyCache   = make(map[string]energyCacheEntry)
+	energyCacheMu        sync.RWMutex
+	energyCache          = make(map[string]energyCacheEntry)
+	energyHistoryCacheMu sync.RWMutex
+	energyHistoryCache   = make(map[string]energyHistoryCacheEntry)
 )
 
 func cloneEnergySummary(s EnergySummary) EnergySummary {
@@ -2397,6 +2404,16 @@ func (db *DB) GetEnergySummary(nodeID string) EnergySummary {
 }
 
 func (db *DB) GetEnergyHistory(rangeStr string, nodeID string) []EnergyHistorySlot {
+	cacheKey := rangeStr + "|" + nodeID
+	energyHistoryCacheMu.RLock()
+	if entry, ok := energyHistoryCache[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+		cp := make([]EnergyHistorySlot, len(entry.slots))
+		copy(cp, entry.slots)
+		energyHistoryCacheMu.RUnlock()
+		return cp
+	}
+	energyHistoryCacheMu.RUnlock()
+
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 
@@ -2464,6 +2481,14 @@ func (db *DB) GetEnergyHistory(rangeStr string, nodeID string) []EnergyHistorySl
 				})
 			}
 		}
+		energyHistoryCacheMu.Lock()
+		cpCache := make([]EnergyHistorySlot, len(slots))
+		copy(cpCache, slots)
+		energyHistoryCache[cacheKey] = energyHistoryCacheEntry{
+			slots:     cpCache,
+			expiresAt: time.Now().Add(15 * time.Second),
+		}
+		energyHistoryCacheMu.Unlock()
 		return slots
 	}
 
@@ -2523,6 +2548,18 @@ func (db *DB) GetEnergyHistory(rangeStr string, nodeID string) []EnergyHistorySl
 			})
 		}
 	}
+
+	energyHistoryCacheMu.Lock()
+	if len(energyHistoryCache) > 32 {
+		energyHistoryCache = make(map[string]energyHistoryCacheEntry)
+	}
+	cpCache := make([]EnergyHistorySlot, len(slots))
+	copy(cpCache, slots)
+	energyHistoryCache[cacheKey] = energyHistoryCacheEntry{
+		slots:     cpCache,
+		expiresAt: time.Now().Add(15 * time.Second),
+	}
+	energyHistoryCacheMu.Unlock()
 
 	return slots
 }

@@ -21,12 +21,14 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.smarthome.app.ui.components.GlassCard
 import com.smarthome.app.ui.theme.*
 import com.smarthome.app.viewmodel.HomeViewModel
 
@@ -35,21 +37,34 @@ fun FloorPlanScreen(
     roomName: String,
     viewModel: HomeViewModel,
     onNavigateBack: () -> Unit,
+    onNavigateToDevices: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val bootstrap by viewModel.bootstrapState.collectAsState()
     var viewMode by remember { mutableStateOf("2D Blueprint") }
+    var showLabels by remember { mutableStateOf(true) }
     val haptic = LocalHapticFeedback.current
 
-    // Real relays in this room
     val roomRelays = bootstrap.relays.filter {
         it.room.equals(roomName, ignoreCase = true)
     }
 
+    val is3D = viewMode == "3D View"
+    val tiltAngle by animateFloatAsState(
+        targetValue = if (is3D) 32f else 0f,
+        animationSpec = tween(500),
+        label = "tilt3d"
+    )
+    val scaleFactor by animateFloatAsState(
+        targetValue = if (is3D) 0.90f else 1.0f,
+        animationSpec = tween(500),
+        label = "scale3d"
+    )
+
     val infiniteTransition = rememberInfiniteTransition(label = "blueprint")
     val pulseGlow by infiniteTransition.animateFloat(
-        initialValue = 0.3f,
-        targetValue = 0.8f,
+        initialValue = 0.35f,
+        targetValue = 0.85f,
         animationSpec = infiniteRepeatable(
             animation = tween(1200, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
@@ -74,26 +89,25 @@ fun FloorPlanScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 IconButton(onClick = onNavigateBack) {
-                    Icon(
-                        imageVector = Icons.Default.ArrowBack,
-                        contentDescription = "Back",
-                        tint = TextPrimary
+                    Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = TextPrimary)
+                }
+                Column {
+                    Text(
+                        text = roomName,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "${roomRelays.count { it.state }} of ${roomRelays.size} Active",
+                        fontSize = 11.sp,
+                        color = BrandGreen
                     )
                 }
-                Text(
-                    text = "$roomName Blueprint",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimary
-                )
             }
 
-            IconButton(onClick = {}) {
-                Icon(
-                    imageVector = Icons.Default.Search,
-                    contentDescription = "Search",
-                    tint = TextSecondary
-                )
+            IconButton(onClick = { viewModel.refresh() }) {
+                Icon(Icons.Default.Refresh, contentDescription = "Sync", tint = TextSecondary)
             }
         }
 
@@ -132,13 +146,19 @@ fun FloorPlanScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // 3. Interactive Blueprint Canvas
+        // 3. Interactive 2D/3D Architectural Blueprint Canvas
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .graphicsLayer {
+                    rotationX = tiltAngle
+                    scaleX = scaleFactor
+                    scaleY = scaleFactor
+                    cameraDistance = 12f * density
+                }
                 .clip(RoundedCornerShape(24.dp))
-                .border(1.dp, CardBorder.copy(alpha = 0.5f), RoundedCornerShape(24.dp))
+                .border(1.dp, CardBorder.copy(alpha = 0.6f), RoundedCornerShape(24.dp))
                 .background(Color(0xFF070B14))
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
@@ -146,35 +166,25 @@ fun FloorPlanScreen(
                 val h = size.height
 
                 // Blueprint Grid lines
-                val gridSpacing = 30.dp.toPx()
+                val gridSpacing = 28.dp.toPx()
                 var x = 0f
                 while (x < w) {
-                    drawLine(
-                        color = Color(0xFF131D2E),
-                        start = Offset(x, 0f),
-                        end = Offset(x, h),
-                        strokeWidth = 1f
-                    )
+                    drawLine(Color(0xFF131D2E), Offset(x, 0f), Offset(x, h), strokeWidth = 1f)
                     x += gridSpacing
                 }
                 var y = 0f
                 while (y < h) {
-                    drawLine(
-                        color = Color(0xFF131D2E),
-                        start = Offset(0f, y),
-                        end = Offset(w, y),
-                        strokeWidth = 1f
-                    )
+                    drawLine(Color(0xFF131D2E), Offset(0f, y), Offset(w, y), strokeWidth = 1f)
                     y += gridSpacing
                 }
 
                 // Outer Wall Border
                 val wallMargin = 16.dp.toPx()
-                val wallThickness = 6.dp.toPx()
+                val wallThickness = 5.dp.toPx()
                 drawRoundRect(
                     color = Color(0xFF1E3A8A),
-                    topLeft = Offset(wallMargin, wallMargin + 30.dp.toPx()),
-                    size = Size(w - 2 * wallMargin, h - 2 * wallMargin - 30.dp.toPx()),
+                    topLeft = Offset(wallMargin, wallMargin + 26.dp.toPx()),
+                    size = Size(w - 2 * wallMargin, h - 2 * wallMargin - 26.dp.toPx()),
                     cornerRadius = CornerRadius(16f, 16f),
                     style = Stroke(width = wallThickness)
                 )
@@ -182,31 +192,31 @@ fun FloorPlanScreen(
                 // Bay Window at Top
                 drawRoundRect(
                     color = BrandCyan,
-                    topLeft = Offset(w * 0.3f, wallMargin + 10.dp.toPx()),
-                    size = Size(w * 0.4f, 24.dp.toPx()),
+                    topLeft = Offset(w * 0.3f, wallMargin + 8.dp.toPx()),
+                    size = Size(w * 0.4f, 22.dp.toPx()),
                     cornerRadius = CornerRadius(12f, 12f),
                     style = Stroke(width = 3.dp.toPx())
                 )
 
-                // Left Wall: Smart TV
+                // Left Wall: TV
                 drawRoundRect(
-                    color = Color(0xFF3B82F6),
-                    topLeft = Offset(wallMargin + 4.dp.toPx(), h * 0.3f),
-                    size = Size(12.dp.toPx(), h * 0.25f),
+                    color = BrandBlueLight,
+                    topLeft = Offset(wallMargin + 4.dp.toPx(), h * 0.35f),
+                    size = Size(10.dp.toPx(), h * 0.24f),
                     cornerRadius = CornerRadius(4f, 4f)
                 )
 
                 // Center Modular Sofa
                 drawRoundRect(
                     color = Color(0xFF1E293B),
-                    topLeft = Offset(w * 0.25f, h * 0.48f),
-                    size = Size(w * 0.5f, 50.dp.toPx()),
+                    topLeft = Offset(w * 0.25f, h * 0.56f),
+                    size = Size(w * 0.5f, 46.dp.toPx()),
                     cornerRadius = CornerRadius(8f, 8f)
                 )
                 drawRoundRect(
                     color = CardBorder,
-                    topLeft = Offset(w * 0.25f, h * 0.48f),
-                    size = Size(w * 0.5f, 50.dp.toPx()),
+                    topLeft = Offset(w * 0.25f, h * 0.56f),
+                    size = Size(w * 0.5f, 46.dp.toPx()),
                     cornerRadius = CornerRadius(8f, 8f),
                     style = Stroke(width = 1.5.dp.toPx())
                 )
@@ -214,8 +224,8 @@ fun FloorPlanScreen(
                 // Coffee Table
                 drawRoundRect(
                     color = Color(0xFF111827),
-                    topLeft = Offset(w * 0.35f, h * 0.38f),
-                    size = Size(w * 0.3f, 30.dp.toPx()),
+                    topLeft = Offset(w * 0.35f, h * 0.44f),
+                    size = Size(w * 0.3f, 28.dp.toPx()),
                     cornerRadius = CornerRadius(6f, 6f)
                 )
 
@@ -223,7 +233,7 @@ fun FloorPlanScreen(
                 val doorX = w - wallMargin - 40.dp.toPx()
                 val doorY = h - wallMargin - 10.dp.toPx()
                 drawArc(
-                    color = BrandAmber.copy(alpha = 0.5f),
+                    color = BrandAmber.copy(alpha = 0.55f),
                     startAngle = 180f,
                     sweepAngle = 90f,
                     useCenter = false,
@@ -234,19 +244,14 @@ fun FloorPlanScreen(
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 10f), 0f)
                     )
                 )
-                drawLine(
-                    color = BrandAmber,
-                    start = Offset(doorX, doorY),
-                    end = Offset(doorX, doorY - 40.dp.toPx()),
-                    strokeWidth = 3.dp.toPx()
-                )
+                drawLine(BrandAmber, Offset(doorX, doorY), Offset(doorX, doorY - 40.dp.toPx()), strokeWidth = 3.dp.toPx())
             }
 
-            // Bay Window Badge Label
+            // Bay Window Label
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 18.dp)
+                    .padding(top = 14.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(BrandCyan.copy(alpha = 0.2f))
                     .padding(horizontal = 10.dp, vertical = 3.dp)
@@ -254,38 +259,22 @@ fun FloorPlanScreen(
                 Text("Bay Window", fontSize = 10.sp, color = BrandCyan, fontWeight = FontWeight.Bold)
             }
 
-            // Smart TV Label on left wall
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(start = 20.dp)
-            ) {
-                Text("SMART TV", fontSize = 9.sp, color = BrandBlue, fontWeight = FontWeight.Bold)
+            if (showLabels) {
+                Box(modifier = Modifier.align(Alignment.CenterStart).padding(start = 22.dp)) {
+                    Text("TV", fontSize = 9.sp, color = BrandBlueLight, fontWeight = FontWeight.Bold)
+                }
+                Box(modifier = Modifier.align(Alignment.Center).offset(y = (-24).dp)) {
+                    Text("Coffee Table", fontSize = 10.sp, color = TextMuted)
+                }
+                Box(modifier = Modifier.align(Alignment.Center).offset(y = (32).dp)) {
+                    Text("Sofa", fontSize = 11.sp, color = TextSecondary, fontWeight = FontWeight.Medium)
+                }
             }
 
-            // Coffee Table Label
-            Box(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .offset(y = (-55).dp)
-            ) {
-                Text("Coffee Table", fontSize = 10.sp, color = TextMuted)
-            }
-
-            // Modular Sofa Label
-            Box(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .offset(y = (5).dp)
-            ) {
-                Text("Modular Sofa", fontSize = 11.sp, color = TextSecondary, fontWeight = FontWeight.Medium)
-            }
-
-            // Door Badge Label
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 24.dp, bottom = 22.dp)
+                    .padding(end = 24.dp, bottom = 20.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .background(BrandAmber.copy(alpha = 0.2f))
                     .padding(horizontal = 8.dp, vertical = 2.dp)
@@ -293,55 +282,36 @@ fun FloorPlanScreen(
                 Text("DOOR", fontSize = 9.sp, color = BrandAmber, fontWeight = FontWeight.Bold)
             }
 
-            // Dynamically bind up to 3 real relays to blueprint positions
-            if (roomRelays.isNotEmpty()) {
-                val relay1 = roomRelays[0]
+            // Dynamically place all relays in this room on the blueprint
+            val pinPositions = listOf(
+                Pair(-60.dp, (-115).dp),
+                Pair(65.dp, (-115).dp),
+                Pair(0.dp, (-15).dp),
+                Pair((-80).dp, 75.dp),
+                Pair(50.dp, 75.dp),
+                Pair(0.dp, 125.dp)
+            )
+
+            roomRelays.take(pinPositions.size).forEachIndexed { idx, relay ->
+                val (ox, oy) = pinPositions[idx]
+                val pinColor = when (relay.deviceType) {
+                    "fan" -> BrandBlueLight
+                    "tv" -> BrandCyan
+                    "socket" -> BrandGreen
+                    else -> BrandAmber
+                }
                 BlueprintInteractivePin(
-                    label = "CH${relay1.channelId}\n${relay1.name}",
-                    active = relay1.state,
-                    color = BrandAmber,
+                    label = if (showLabels) "CH${relay.channelId}\n${relay.name}" else "CH${relay.channelId}",
+                    active = relay.state,
+                    color = pinColor,
                     pulse = pulseGlow,
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        viewModel.toggleRelay(relay1.nodeId, relay1.channelId)
+                        viewModel.toggleRelay(relay.nodeId, relay.channelId)
                     },
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .offset(x = (-40).dp, y = (-95).dp)
-                )
-            }
-
-            if (roomRelays.size > 1) {
-                val relay2 = roomRelays[1]
-                BlueprintInteractivePin(
-                    label = "CH${relay2.channelId}\n${relay2.name}",
-                    active = relay2.state,
-                    color = BrandBlue,
-                    pulse = pulseGlow,
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        viewModel.toggleRelay(relay2.nodeId, relay2.channelId)
-                    },
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .offset(x = (80).dp, y = (-95).dp)
-                )
-            }
-
-            if (roomRelays.size > 2) {
-                val relay3 = roomRelays[2]
-                BlueprintInteractivePin(
-                    label = "CH${relay3.channelId}\n${relay3.name}",
-                    active = relay3.state,
-                    color = BrandGreen,
-                    pulse = pulseGlow,
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        viewModel.toggleRelay(relay3.nodeId, relay3.channelId)
-                    },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .offset(y = (-55).dp)
+                        .offset(x = ox, y = oy)
                 )
             }
 
@@ -350,21 +320,17 @@ fun FloorPlanScreen(
                     modifier = Modifier
                         .align(Alignment.Center)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(SurfaceDark.copy(alpha = 0.9f))
+                        .background(SurfaceDark.copy(alpha = 0.92f))
                         .padding(16.dp)
                 ) {
-                    Text(
-                        text = "No Relays Assigned to $roomName",
-                        color = TextMuted,
-                        fontSize = 12.sp
-                    )
+                    Text("No Relays Assigned to $roomName", color = TextMuted, fontSize = 12.sp)
                 }
             }
         }
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // 4. Bottom Blueprint Toolbar
+        // 4. Bottom Blueprint Toolbar: [ Devices | Toggle Labels | All OFF | View ]
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -375,12 +341,78 @@ fun FloorPlanScreen(
             horizontalArrangement = Arrangement.SpaceAround,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            BlueprintToolAction(icon = Icons.Default.Devices, label = "Devices", onClick = {})
-            BlueprintToolAction(icon = Icons.Default.Edit, label = "Edit", onClick = {})
-            BlueprintToolAction(icon = Icons.Default.PinDrop, label = "Assign", onClick = {})
-            BlueprintToolAction(icon = Icons.Default.Visibility, label = "View", onClick = {})
+            BlueprintToolAction(icon = Icons.Default.Devices, label = "Devices", onClick = onNavigateToDevices)
+            BlueprintToolAction(icon = Icons.Default.PowerOff, label = "All OFF", onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                viewModel.batchRoom(roomName, false)
+            })
+            BlueprintToolAction(icon = Icons.Default.PowerSettingsNew, label = "All ON", onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                viewModel.batchRoom(roomName, true)
+            })
+            BlueprintToolAction(
+                icon = if (showLabels) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                label = "Labels",
+                onClick = { showLabels = !showLabels }
+            )
         }
+    }
+}
 
-        Spacer(modifier = Modifier.height(8.dp))
+@Composable
+fun BlueprintInteractivePin(
+    label: String,
+    active: Boolean,
+    color: Color,
+    pulse: Float,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.clickable(onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(if (active) color.copy(alpha = pulse * 0.42f) else SwitchOffBg)
+                .border(2.dp, if (active) color else CardBorder, CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(if (active) color else TextMuted)
+            )
+        }
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = label,
+            fontSize = 9.sp,
+            color = if (active) color else TextMuted,
+            fontWeight = FontWeight.Bold,
+            lineHeight = 11.sp,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
+fun BlueprintToolAction(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(imageVector = icon, contentDescription = label, tint = TextSecondary, modifier = Modifier.size(20.dp))
+        Text(text = label, fontSize = 10.sp, color = TextMuted)
     }
 }

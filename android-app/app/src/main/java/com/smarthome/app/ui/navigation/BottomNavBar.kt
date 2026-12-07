@@ -2,19 +2,22 @@ package com.smarthome.app.ui.navigation
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
-import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.currentBackStackEntryAsState
 import com.smarthome.app.ui.theme.*
 
@@ -27,28 +30,28 @@ fun BottomNavBar(
         Screen.Dashboard,
         Screen.Rooms,
         Screen.Devices,
-        Screen.Automation
+        Screen.Automation,
+        Screen.Settings
     )
 
     val navBackStackEntry = navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry.value?.destination?.route
 
-    // Hide on floor plan blueprint or settings
+    // Hide on full-screen blueprint
     if (currentRoute?.startsWith("floor_plan") == true) return
 
-    Box(
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 12.dp),
-        contentAlignment = Alignment.Center
+            .background(SurfaceDark)
+            .navigationBarsPadding()
     ) {
+        HorizontalDivider(color = CardBorder.copy(alpha = 0.5f), thickness = 1.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(60.dp)
-                .clip(RoundedCornerShape(30.dp))
-                .background(SurfaceDark.copy(alpha = 0.98f))
-                .padding(horizontal = 8.dp),
+                .height(62.dp)
+                .padding(horizontal = 6.dp),
             horizontalArrangement = Arrangement.SpaceAround,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -56,39 +59,60 @@ fun BottomNavBar(
                 val isSelected = when (screen) {
                     Screen.Dashboard -> currentRoute == Screen.Dashboard.route
                     Screen.Rooms -> currentRoute == Screen.Rooms.route || currentRoute?.startsWith("room_control") == true
-                    Screen.Devices -> currentRoute == Screen.Devices.route || currentRoute == Screen.Relays.route
+                    Screen.Devices -> currentRoute == Screen.Devices.route || currentRoute == Screen.Relays.route || currentRoute == Screen.Sensors.route || currentRoute?.startsWith("node_detail") == true
                     Screen.Automation -> currentRoute == Screen.Automation.route
+                    Screen.Settings -> currentRoute == Screen.Settings.route || currentRoute == Screen.Users.route || currentRoute == Screen.SystemNetwork.route || currentRoute == Screen.Breaker.route || currentRoute == Screen.EnergyAnalytics.route
                     else -> currentRoute == screen.route
                 }
 
                 Column(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(20.dp))
-                        .clickable {
-                            navController.navigate(screen.route) {
-                                popUpTo(navController.graph.findStartDestination().id) {
-                                    saveState = true
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            if (screen == Screen.Dashboard) {
+                                val popped = navController.popBackStack(Screen.Dashboard.route, inclusive = false)
+                                if (!popped) {
+                                    navController.navigate(Screen.Dashboard.route) {
+                                        launchSingleTop = true
+                                    }
                                 }
-                                launchSingleTop = true
-                                restoreState = true
+                            } else {
+                                navController.navigate(screen.route) {
+                                    popUpTo(Screen.Dashboard.route) {
+                                        inclusive = false
+                                    }
+                                    launchSingleTop = true
+                                }
                             }
                         }
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                        .padding(vertical = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
-                    Icon(
-                        imageVector = screen.icon,
-                        contentDescription = screen.title,
-                        tint = if (isSelected) BrandBlue else TextMuted,
-                        modifier = Modifier.size(22.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isSelected) BrandBlue.copy(alpha = 0.18f) else Color.Transparent)
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = screen.icon,
+                            contentDescription = screen.title,
+                            tint = if (isSelected) BrandBlueLight else TextMuted,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = screen.title,
-                        color = if (isSelected) BrandBlue else TextMuted,
-                        fontSize = 11.sp,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                        color = if (isSelected) BrandBlueLight else TextMuted,
+                        fontSize = 10.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
                     )
                 }
             }

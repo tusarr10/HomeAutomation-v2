@@ -4,7 +4,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.smarthome.app.SmartHomeApplication
 import com.smarthome.app.data.model.*
+import com.smarthome.app.data.repository.AlertPreferences
+import com.smarthome.app.data.repository.AlertThresholds
 import com.smarthome.app.data.repository.SmartHomeRepository
+import com.smarthome.app.notifications.PowerNodeAlert
+import com.smarthome.app.service.SmartHomeMonitorService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -16,7 +20,6 @@ class HomeViewModel(
     private val repository: SmartHomeRepository = SmartHomeApplication.instance.smartHomeRepository
 ) : ViewModel() {
 
-    // Pure live server state - zero dummy data
     val bootstrapState: StateFlow<BootstrapResponse> = repository.bootstrapState
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BootstrapResponse())
 
@@ -25,6 +28,9 @@ class HomeViewModel(
 
     val energyHistoryState: StateFlow<EnergyHistoryResponse> = repository.energyHistoryState
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), EnergyHistoryResponse())
+
+    val usersState: StateFlow<List<UserRecordModel>> = repository.usersState
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val connectionProfile: StateFlow<ConnectionProfile> = repository.connectionProfile
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ConnectionProfile())
@@ -35,32 +41,57 @@ class HomeViewModel(
     val isSseConnected: StateFlow<Boolean> = repository.isSseConnected
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
-    // UI Search & Filter States
+    val alertsHistory: StateFlow<List<PowerNodeAlert>> = repository.alertsHistory
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val unreadAlertCount: StateFlow<Int> = repository.unreadAlertCount
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    val notificationsEnabled: StateFlow<Boolean> = repository.notificationsEnabledFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+
+    val backgroundMonitorEnabled: StateFlow<Boolean> = repository.backgroundMonitorEnabledFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+
+    val alertPreferences: StateFlow<AlertPreferences> = repository.alertPreferencesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AlertPreferences())
+
+    val alertThresholds: StateFlow<AlertThresholds> = repository.alertThresholdsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AlertThresholds())
+
+    val hierarchySyncBanner: StateFlow<String?> = repository.hierarchySyncBanner
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
     private val _deviceFilter = MutableStateFlow("All")
     val deviceFilter: StateFlow<String> = _deviceFilter.asStateFlow()
+
+    private val _deviceRoomFilter = MutableStateFlow("All Rooms")
+    val deviceRoomFilter: StateFlow<String> = _deviceRoomFilter.asStateFlow()
 
     private val _deviceSearchQuery = MutableStateFlow("")
     val deviceSearchQuery: StateFlow<String> = _deviceSearchQuery.asStateFlow()
 
+    private val _nodeActionResult = MutableStateFlow<String?>(null)
+    val nodeActionResult: StateFlow<String?> = _nodeActionResult.asStateFlow()
+
+    private val _nodeLogs = MutableStateFlow<List<NodeLogEntry>>(emptyList())
+    val nodeLogs: StateFlow<List<NodeLogEntry>> = _nodeLogs.asStateFlow()
+
     fun setDeviceFilter(filter: String) { _deviceFilter.value = filter }
+    fun setDeviceRoomFilter(room: String) { _deviceRoomFilter.value = room }
     fun setDeviceSearchQuery(query: String) { _deviceSearchQuery.value = query }
+    fun clearNodeActionResult() { _nodeActionResult.value = null }
 
     fun toggleRelay(nodeId: String, channelId: Int) {
-        viewModelScope.launch {
-            repository.toggleRelay(nodeId, channelId)
-        }
+        viewModelScope.launch { repository.toggleRelay(nodeId, channelId) }
     }
 
     fun batchRoom(room: String, state: Boolean) {
-        viewModelScope.launch {
-            repository.batchRoomRelays(room, state)
-        }
+        viewModelScope.launch { repository.batchRoomRelays(room, state) }
     }
 
     fun setAllRelaysState(state: Boolean) {
-        viewModelScope.launch {
-            repository.setAllRelays(state)
-        }
+        viewModelScope.launch { repository.setAllRelays(state) }
     }
 
     fun triggerQuickScene(sceneName: String) {
@@ -68,47 +99,204 @@ class HomeViewModel(
             when (sceneName.lowercase()) {
                 "all on" -> repository.setAllRelays(true)
                 "all off" -> repository.setAllRelays(false)
-                "home" -> {
-                    // Turn on main living room lights
-                    repository.batchRoomRelays("Living Room", true)
-                }
-                "away" -> {
-                    // Turn off all relays
-                    repository.setAllRelays(false)
-                }
+                "home" -> repository.batchRoomRelays("Living Room", true)
+                "away" -> repository.setAllRelays(false)
             }
         }
     }
 
     fun switchBreaker(state: Boolean) {
-        viewModelScope.launch {
-            repository.switchBreaker(state)
-        }
+        viewModelScope.launch { repository.switchBreaker(state) }
+    }
+
+    fun controlBreakerDp(dp: Int, value: Any) {
+        viewModelScope.launch { repository.controlBreakerDp(dp, value) }
+    }
+
+    fun refreshBreaker() {
+        viewModelScope.launch { repository.refreshBreakerDetails() }
     }
 
     fun toggleAutomation(id: String) {
-        viewModelScope.launch {
-            repository.toggleAutomation(id)
-        }
+        viewModelScope.launch { repository.toggleAutomation(id) }
+    }
+
+    fun createAutomation(name: String, trigger: String, condition: String, action: String) {
+        viewModelScope.launch { repository.createAutomation(name, trigger, condition, action) }
+    }
+
+    fun deleteAutomation(id: String) {
+        viewModelScope.launch { repository.deleteAutomation(id) }
     }
 
     fun refreshEnergyHistory(range: String) {
+        viewModelScope.launch { repository.refreshEnergyHistory(range) }
+    }
+
+    fun refreshUsers() {
+        viewModelScope.launch { repository.refreshUsers() }
+    }
+
+    fun batchPingNodes() {
+        viewModelScope.launch { repository.batchPingNodes() }
+    }
+
+    fun saveNodeConfiguration(
+        nodeId: String,
+        name: String,
+        ip: String,
+        homeId: Int,
+        roomId: Int,
+        roomName: String,
+        authUser: String,
+        authPass: String
+    ) {
         viewModelScope.launch {
-            repository.refreshEnergyHistory(range)
+            _nodeActionResult.value = "Saving configuration..."
+            _nodeActionResult.value = repository.saveNodeConfig(nodeId, name, ip, homeId, roomId, roomName, authUser, authPass)
         }
+    }
+
+    fun pingNode(nodeId: String) {
+        viewModelScope.launch {
+            _nodeActionResult.value = "Pinging $nodeId..."
+            _nodeActionResult.value = repository.pingSingleNode(nodeId)
+        }
+    }
+
+    fun syncNodePins(nodeId: String) {
+        viewModelScope.launch {
+            _nodeActionResult.value = "Syncing pins..."
+            _nodeActionResult.value = repository.syncSingleNodePins(nodeId)
+        }
+    }
+
+    fun togglePairNode(nodeId: String, currentlyPaired: Boolean) {
+        viewModelScope.launch {
+            _nodeActionResult.value = repository.togglePairNode(nodeId, currentlyPaired)
+        }
+    }
+
+    fun rebootNode(nodeId: String) {
+        viewModelScope.launch {
+            _nodeActionResult.value = repository.rebootSingleNode(nodeId)
+        }
+    }
+
+    fun loadNodeLogs(nodeId: String) {
+        viewModelScope.launch {
+            _nodeLogs.value = repository.fetchNodeLogs(nodeId)
+        }
+    }
+
+    fun scanNodeI2c(nodeId: String) {
+        viewModelScope.launch {
+            _nodeActionResult.value = "Scanning I2C bus..."
+            _nodeActionResult.value = repository.scanNodeI2c(nodeId)
+        }
+    }
+
+    fun provisionNodeI2c(nodeId: String) {
+        viewModelScope.launch {
+            _nodeActionResult.value = "Provisioning PCF8574 channels..."
+            _nodeActionResult.value = repository.provisionNodeI2c(nodeId)
+        }
+    }
+
+    fun assignRelayToRoom(roomId: Int, nodeId: String, channelId: Int, targetRoom: String) {
+        viewModelScope.launch {
+            repository.assignRelayChannelRoom(roomId, nodeId, channelId, targetRoom)
+            _nodeActionResult.value = "Channel $channelId assigned to $targetRoom"
+        }
+    }
+
+    fun createHome(name: String, address: String) {
+        viewModelScope.launch {
+            repository.createHome(name, address)
+        }
+    }
+
+    fun updateHome(homeId: Int, name: String, address: String) {
+        viewModelScope.launch {
+            repository.updateHome(homeId, name, address)
+        }
+    }
+
+    fun deleteHome(homeId: Int) {
+        viewModelScope.launch {
+            repository.deleteHome(homeId)
+        }
+    }
+
+    fun createRoom(homeId: Int, name: String, floor: String, icon: String = "room") {
+        viewModelScope.launch {
+            repository.createRoom(homeId, name, floor, icon)
+        }
+    }
+
+    fun updateRoom(roomId: Int, homeId: Int, name: String, floor: String, icon: String = "room") {
+        viewModelScope.launch {
+            repository.updateRoom(roomId, homeId, name, floor, icon)
+        }
+    }
+
+    fun deleteRoom(roomId: Int) {
+        viewModelScope.launch {
+            repository.deleteRoom(roomId)
+        }
+    }
+
+    fun assignChannelsToRoom(roomId: Int, targetRoom: String, assignments: List<RelayAssignmentItem>) {
+        viewModelScope.launch {
+            repository.assignChannelsToRoom(roomId, targetRoom, assignments)
+        }
+    }
+
+    fun dismissSyncBanner() {
+        repository.dismissSyncBanner()
     }
 
     fun refresh() {
-        viewModelScope.launch {
-            repository.refreshBootstrap()
-            repository.refreshAutomations()
-            repository.refreshEnergyHistory("24h")
-        }
+        viewModelScope.launch { repository.refreshAll() }
     }
 
     fun reconnect() {
+        viewModelScope.launch { repository.evaluateAndConnect() }
+    }
+
+    fun markAlertsRead() {
+        repository.markAlertsRead()
+    }
+
+    fun deleteAlert(alertId: String) {
+        repository.deleteAlert(alertId)
+    }
+
+    fun clearAlerts() {
+        repository.clearAlerts()
+    }
+
+    fun sendTestAlert() {
+        repository.sendTestAlert()
+    }
+
+    fun setNotificationsEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.setNotificationsEnabled(enabled) }
+    }
+
+    fun setBackgroundMonitorEnabled(enabled: Boolean) {
         viewModelScope.launch {
-            repository.evaluateAndConnect()
+            repository.setBackgroundMonitorEnabled(enabled)
+            val app = SmartHomeApplication.instance
+            if (enabled) SmartHomeMonitorService.start(app) else SmartHomeMonitorService.stop(app)
         }
+    }
+
+    fun saveAlertPreferences(prefs: AlertPreferences) {
+        viewModelScope.launch { repository.saveAlertPreferences(prefs) }
+    }
+
+    fun saveAlertThresholds(thresholds: AlertThresholds) {
+        viewModelScope.launch { repository.saveAlertThresholds(thresholds) }
     }
 }

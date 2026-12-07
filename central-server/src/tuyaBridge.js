@@ -28,10 +28,25 @@ class TuyaBreakerBridge {
     this.serialLogs = [];
     this.serialCounter = 0;
 
+    // Transition tracking for fault, offline/power-loss, and power-restored alerts
+    this.alertBaselineSet = false;
+    this.prevBreakerOnline = false;
+    this.prevSwitchState = false;
+    this.prevVoltage = 0;
+    this.prevHasAlarm = false;
+    this.prevFaults = {};
+    this.prevWarns = {};
+    this.voltageOutageActive = false;
+
     // Attach reference to nodeManager
     if (this.nodeManager) {
       this.nodeManager.tuyaBridge = this;
     }
+  }
+
+  isBreakerOnline() {
+    if (this.alertBaselineSet) return Boolean(this.prevBreakerOnline);
+    return Boolean(this.lastReading?.online);
   }
 
   start() {
@@ -124,9 +139,8 @@ class TuyaBreakerBridge {
       }
     } catch (err) {
       this.failedAttempts++;
-      if (this.failedAttempts >= 4) {
-        // Mark node offline if repeatedly unreachable
-        this.db.setNodeOnline(this.nodeId, false);
+      if (this.failedAttempts >= 3) {
+        this.handlePortalOffline(err.message);
       }
       if (this.failedAttempts % 10 === 0) {
         this.ensurePollerServiceRunning();
@@ -134,6 +148,225 @@ class TuyaBreakerBridge {
     } finally {
       this.isPolling = false;
     }
+  }
+
+  handlePortalOffline(reason = 'Portal unreachable') {
+    const devName = this.lastConfig?.device_name || 'Wi-Fi Smart Circuit Breaker';
+    const ip = this.lastConfig?.ip_address || this.defaultIp;
+    this.db.setNodeOnline(this.nodeId, false);
+    this.evaluateBreakerAlerts({
+      isLive: false,
+      decoded: this.lastReading?.decoded || {},
+      dps: this.lastReading?.dps || {},
+      ip,
+      deviceName: devName,
+      reason
+    });
+    if (this.nodeManager && typeof this.nodeManager.broadcast === 'function') {
+      this.nodeManager.broadcast('node_status', {
+        node_id: this.nodeId,
+        nodeId: this.nodeId,
+        is_online: false,
+        isOnline: false,
+        status: 'Offline',
+        name: devName
+      });
+    }
+  }
+
+  decodeFaultMap(decoded = {}, dps = {}) {
+    const faultMap = { ...(decoded.faults || {}) };
+    const faultRaw = Number(dps['26'] !== undefined ? dps['26'] : (decoded.fault_raw || 0));
+    const bits = [
+      'leakage_alarm',
+      'overcurrent_alarm',
+      'overvoltage_alarm',
+      'undervoltage_alarm',
+      'credit_alarm',
+      'high_temp_alarm',
+      'unbalance_alarm',
+      'phase_loss_alarm',
+      'reverse_phase_alarm',
+      'overpower_alarm',
+      'overload_alarm',
+      'relay_failure_alarm'
+    ];
+    if (Number.isFinite(faultRaw) && faultRaw > 0) {
+      bits.forEach((key, idx) => {
+        if ((faultRaw & (1 << idx)) !== 0) faultMap[key] = true;
+      });
+    }
+    return { faultMap, faultRaw };
+  }
+
+  evaluateBreakerAlerts({ isLive, decoded = {}, dps = {}, ip = '', deviceName = 'Wi-Fi Smart Circuit Breaker', reason = '' }) {
+    if (!this.nodeManager) return;
+
+    const faultLabels = {
+      leakage_alarm: 'Earth Leakage Trip',
+      overcurrent_alarm: 'Overcurrent / Overload',
+      overvoltage_alarm: 'Over-Voltage Fault',
+      undervoltage_alarm: 'Under-Voltage Fault',
+      credit_alarm: 'Prepaid Credit Alarm',
+      high_temp_alarm: 'High Temperature Overheat',
+      unbalance_alarm: 'Phase Unbalance Fault',
+      phase_loss_alarm: 'Phase Loss Fault',
+      reverse_phase_alarm: 'Reverse Phase Fault',
+      overpower_alarm: 'Over-Power Fault',
+      overload_alarm: 'Overload Alarm',
+      relay_failure_alarm: 'Relay Hardware Failure'
+    };
+
+    const { faultMap, faultRaw } = this.decodeFaultMap(decoded, dps);
+    const hasAlarm = Boolean(decoded.has_alarm) || faultRaw > 0 || Object.values(faultMap).some(Boolean);
+    const switchState = Boolean(decoded.switch_state);
+    const voltage = Number(decoded.voltage_v) || 0;
+    const currentA = Number(decoded.current_a) || 0;
+    const powerW = Number(decoded.power_w) || 0;
+    const leakageMa = Number(decoded.leakage_current_ma) || 0;
+    const leakageLimit = Number(decoded.leakage_threshold_ma) || 30;
+    const tempC = Number(decoded.temperature_c) || 0;
+    const currentLimit = Number(decoded.overcurrent_limit_a) || 63;
+    const noticeRaw = Number(dps['126'] !== undefined ? dps['126'] : (decoded.notice_display_raw || 0));
+
+    // Build active warning map
+    const warns = {};
+    if (!isLive) {
+      warns.offline = `${deviceName} (${ip}) is offline / unreachable${reason ? ` (${reason})` : ''} — hardware fault or mains power loss suspected.`;
+    } else {
+      if (voltage > 265) warns.high_voltage = `High mains voltage detected: ${voltage.toFixed(1)} V (nominal 230 V)`;
+      else if (voltage >= 50 && voltage < 185) warns.low_voltage = `Low mains voltage / brownout: ${voltage.toFixed(1)} V (nominal 230 V)`;
+      if (leakageMa > 0) warns.leakage = `Residual earth leakage draw: ${leakageMa.toFixed(0)} mA (limit ${leakageLimit} mA)`;
+      if (tempC >= 65) warns.high_temp = `Elevated internal breaker temperature: ${tempC.toFixed(0)}°C`;
+      if (currentLimit > 0 && currentA >= currentLimit * 0.85) warns.high_current = `Load current near trip limit: ${currentA.toFixed(2)} A / ${currentLimit} A`;
+      if (Boolean(decoded.outage_power_notice) || (noticeRaw & 1) !== 0) warns.outage_notice = 'Power outage notice flag active (DP 126 bit 0)';
+      if (Boolean(decoded.arrearage_notice) || (noticeRaw & 2) !== 0) warns.arrearage_notice = 'Prepaid arrearage notice active (DP 126 bit 1)';
+      if (Boolean(decoded.insufficient_notice) || (noticeRaw & 4) !== 0) warns.insufficient_notice = 'Insufficient prepaid energy balance notice (DP 126 bit 2)';
+    }
+
+    if (!this.alertBaselineSet) {
+      this.alertBaselineSet = true;
+      this.prevBreakerOnline = isLive;
+      this.prevSwitchState = switchState;
+      this.prevVoltage = voltage;
+      this.prevHasAlarm = hasAlarm;
+      this.prevFaults = faultMap;
+      this.prevWarns = warns;
+      return;
+    }
+
+    // 1. Breaker Offline -> Fault or Power Loss
+    if (this.prevBreakerOnline && !isLive) {
+      const msg = warns.offline;
+      this.db.logSystemEvent(this.nodeId, 'BREAKER_OFFLINE', 'ERROR', msg);
+      this.nodeManager.broadcastNotification(
+        '🔴 Breaker Offline — Fault or Power Loss',
+        msg,
+        'ERROR',
+        'POWER',
+        { nodeId: this.nodeId, ip, isOnline: false, suspectedPowerLoss: true }
+      );
+    } else if (!this.prevBreakerOnline && isLive) {
+      // 2. Breaker Back Online -> Power Restored
+      this.voltageOutageActive = false;
+      const msg = `${deviceName} is back online (${voltage.toFixed(1)} V • Breaker ${switchState ? 'ON' : 'OFF'}). Power/LAN connectivity restored.`;
+      this.db.logSystemEvent(this.nodeId, 'BREAKER_POWER_RESTORED', 'INFO', msg);
+      this.nodeManager.broadcastNotification(
+        '✅ Power Restored — Circuit Breaker Online',
+        msg,
+        'SUCCESS',
+        'POWER',
+        { nodeId: this.nodeId, ip, isOnline: true, voltage, switchState }
+      );
+    }
+
+    // 3. Mains Voltage Outage while breaker stays reachable
+    if (isLive) {
+      if (!this.voltageOutageActive && this.prevVoltage >= 80 && voltage < 50) {
+        this.voltageOutageActive = true;
+        const msg = `Mains voltage dropped to ${voltage.toFixed(1)} V on ${deviceName} — power loss detected.`;
+        this.db.logSystemEvent(this.nodeId, 'BREAKER_POWER_LOSS', 'ERROR', msg);
+        this.nodeManager.broadcastNotification(
+          '🚨 Mains Power Loss Detected',
+          msg,
+          'ERROR',
+          'POWER',
+          { nodeId: this.nodeId, voltage, powerLoss: true }
+        );
+      } else if (this.voltageOutageActive && voltage >= 80) {
+        this.voltageOutageActive = false;
+        const msg = `Mains voltage returned to ${voltage.toFixed(1)} V on ${deviceName}.`;
+        this.db.logSystemEvent(this.nodeId, 'BREAKER_POWER_RESTORED', 'INFO', msg);
+        this.nodeManager.broadcastNotification(
+          '✅ Mains Power Restored',
+          msg,
+          'SUCCESS',
+          'POWER',
+          { nodeId: this.nodeId, voltage, powerRestored: true }
+        );
+      }
+    } else {
+      this.voltageOutageActive = false;
+    }
+
+    // 4. Hardware Faults (DP 26)
+    const newlyTriggeredFaults = Object.keys(faultMap)
+      .filter((k) => faultMap[k] && !this.prevFaults[k])
+      .map((k) => faultLabels[k] || k);
+
+    if (newlyTriggeredFaults.length > 0) {
+      const msg = `Smart Breaker fault(s) active (DP 26 = 0x${faultRaw.toString(16).toUpperCase()}): ${newlyTriggeredFaults.join(', ')}`;
+      this.db.logSystemEvent(this.nodeId, 'BREAKER_ALARM', 'ERROR', msg);
+      this.nodeManager.broadcastNotification(
+        '🚨 Circuit Breaker Fault Alarm',
+        msg,
+        'ERROR',
+        'BREAKER',
+        { nodeId: this.nodeId, faultRaw, faults: newlyTriggeredFaults }
+      );
+    } else if (this.prevHasAlarm && !hasAlarm) {
+      const msg = 'All circuit breaker hardware safety alarms cleared (DP 26 = 0).';
+      this.db.logSystemEvent(this.nodeId, 'BREAKER_RECOVERED', 'INFO', msg);
+      this.nodeManager.broadcastNotification(
+        '✅ Breaker Alarms Cleared',
+        msg,
+        'SUCCESS',
+        'BREAKER',
+        { nodeId: this.nodeId }
+      );
+    }
+
+    // 5. Contact Switch Trip / Recovery (only compare switch changes across consecutive online readings)
+    if (this.prevBreakerOnline && isLive && this.prevSwitchState !== switchState) {
+      if (!switchState) {
+        const msg = `Main Circuit Breaker TRIPPED / OPENED (V=${voltage.toFixed(1)}V, I=${currentA.toFixed(2)}A, P=${powerW.toFixed(0)}W)`;
+        this.db.logSystemEvent(this.nodeId, 'BREAKER_TRIP', 'WARNING', msg);
+        this.nodeManager.broadcastNotification('⚡ Breaker Tripped / Opened', msg, 'WARNING', 'BREAKER', { nodeId: this.nodeId, switchState: false });
+      } else {
+        const msg = 'Main Circuit Breaker CLOSED (Energized)';
+        this.db.logSystemEvent(this.nodeId, 'BREAKER_SWITCH', 'INFO', msg);
+        this.nodeManager.broadcastNotification('⚡ Breaker Closed', msg, 'SUCCESS', 'BREAKER', { nodeId: this.nodeId, switchState: true });
+      }
+    }
+
+    // 6. Power / Safety Warnings (excluding offline which is already handled above)
+    for (const [k, msg] of Object.entries(warns)) {
+      if (k === 'offline' || this.prevWarns[k]) continue;
+      const isCritLeak = k === 'leakage' && leakageLimit > 0 && leakageMa > leakageLimit;
+      const sev = isCritLeak ? 'ERROR' : 'WARNING';
+      const title = isCritLeak ? '🚨 Earth Leakage Exceeded Limit' : '⚠️ Power / Breaker Warning';
+      this.db.logSystemEvent(this.nodeId, 'BREAKER_WARNING', sev, msg);
+      this.nodeManager.broadcastNotification(title, msg, sev, 'POWER', { nodeId: this.nodeId, warningKey: k });
+    }
+
+    this.prevBreakerOnline = isLive;
+    if (isLive) {
+      this.prevSwitchState = switchState;
+      if (voltage > 0) this.prevVoltage = voltage;
+    }
+    this.prevHasAlarm = hasAlarm;
+    this.prevFaults = faultMap;
+    this.prevWarns = warns;
   }
 
   async syncToFleet(statusData) {
@@ -183,6 +416,19 @@ class TuyaBreakerBridge {
       this.db.touchNode(this.nodeId);
     } else {
       this.db.setNodeOnline(this.nodeId, false);
+    }
+
+    this.evaluateBreakerAlerts({ isLive, decoded, dps, ip, deviceName });
+
+    if (this.nodeManager && typeof this.nodeManager.broadcast === 'function') {
+      this.nodeManager.broadcast('node_status', {
+        node_id: this.nodeId,
+        nodeId: this.nodeId,
+        is_online: isLive,
+        isOnline: isLive,
+        status: isLive ? 'Online' : 'Offline',
+        name: deviceName
+      });
     }
 
     // 2. Upsert Sensors into sensors table

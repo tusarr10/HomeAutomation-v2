@@ -19,17 +19,18 @@ import (
 )
 
 type CentralSyncer struct {
-	mu              sync.RWMutex
-	cfg             *config.Config
-	sm              *state.StateManager
-	spool           *queue.EventSpool
-	cachePath       string
-	httpClient      *http.Client
-	isCentralAlive  bool
-	lastPingEpoch   int64
-	activePortalURL string
-	tuyaClient      *tuya.Client
-	database        *db.DB
+	mu               sync.RWMutex
+	cfg              *config.Config
+	sm               *state.StateManager
+	spool            *queue.EventSpool
+	cachePath        string
+	httpClient       *http.Client
+	isCentralAlive   bool
+	lastPingEpoch    int64
+	activePortalURL  string
+	tuyaClient       *tuya.Client
+	database         *db.DB
+	breakerFailCount int
 }
 
 func (s *CentralSyncer) SetDB(d *db.DB) {
@@ -57,6 +58,11 @@ func NewCentralSyncer(cfg *config.Config, sm *state.StateManager, spool *queue.E
 		cachePath: cachePath,
 		httpClient: &http.Client{
 			Timeout: time.Duration(cfg.Central.TimeoutMS) * time.Millisecond,
+			Transport: &http.Transport{
+				MaxIdleConns:        10,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     30 * time.Second,
+			},
 		},
 		activePortalURL: portalURL,
 		tuyaClient:      tc,
@@ -105,9 +111,11 @@ func (s *CentralSyncer) healthCheckLoop() {
 	ticker := time.NewTicker(interval)
 	s.checkHealth()
 
+	tick := 0
 	for range ticker.C {
+		tick++
 		s.checkHealth()
-		if s.IsCentralOnline() {
+		if s.IsCentralOnline() && tick%3 == 0 {
 			s.pushLiveStateSnapshot()
 		}
 	}
@@ -310,30 +318,18 @@ func (s *CentralSyncer) pushLiveStateSnapshot() {
 		return
 	}
 
-	var nodesList []interface{}
-	s.mu.RLock()
-	d := s.database
-	s.mu.RUnlock()
-
-	if d != nil {
-		if dbNodes, err := d.GetAllNodes(); err == nil && len(dbNodes) > 0 {
-			for _, dn := range dbNodes {
-				nodesList = append(nodesList, map[string]interface{}{
-					"nodeId":    dn.NodeID,
-					"node_id":   dn.NodeID,
-					"name":      dn.Name,
-					"ip":        dn.IPAddress,
-					"isOnline":  dn.IsOnline,
-					"is_online": dn.IsOnline,
-					"channels":  dn.Channels,
-				})
-			}
-		}
-	}
-	if len(nodesList) == 0 {
-		for _, n := range s.sm.GetAllNodes() {
-			nodesList = append(nodesList, n)
-		}
+	smNodes := s.sm.GetAllNodes()
+	nodesList := make([]interface{}, 0, len(smNodes))
+	for _, n := range smNodes {
+		nodesList = append(nodesList, map[string]interface{}{
+			"nodeId":    n.NodeID,
+			"node_id":   n.NodeID,
+			"name":      n.NodeName,
+			"ip":        n.IP,
+			"isOnline":  n.IsOnline,
+			"is_online": n.IsOnline,
+			"channels":  n.Channels,
+		})
 	}
 
 	breaker := s.sm.GetBreaker()
@@ -467,6 +463,9 @@ func (s *CentralSyncer) pollBreaker() {
 	if tc != nil {
 		data, err := tc.QueryStatus()
 		if err == nil {
+			s.mu.Lock()
+			s.breakerFailCount = 0
+			s.mu.Unlock()
 			s.sm.UpdateBreaker(data)
 			return
 		}
@@ -526,6 +525,21 @@ func (s *CentralSyncer) pollBreaker() {
 	}
 
 	if rawData == nil {
+		s.mu.Lock()
+		s.breakerFailCount++
+		fails := s.breakerFailCount
+		s.mu.Unlock()
+
+		// After 2 consecutive unreachable polls (~6s), mark breaker offline so fault/power-loss alerts fire.
+		if fails >= 2 {
+			cur := s.sm.GetBreaker()
+			if cur.Reading.Online {
+				cur.Reading.Online = false
+				cur.Reading.Source = "unreachable"
+				cur.Reading.Timestamp = time.Now().Format("2006-01-02 15:04:05")
+				s.sm.UpdateBreaker(cur)
+			}
+		}
 		return
 	}
 
@@ -549,6 +563,11 @@ func (s *CentralSyncer) pollBreaker() {
 		bd.Config.IPAddress = s.cfg.Breaker.DirectIP
 	}
 
+	if bd.Reading.Online {
+		s.mu.Lock()
+		s.breakerFailCount = 0
+		s.mu.Unlock()
+	}
 	s.sm.UpdateBreaker(bd)
 }
 

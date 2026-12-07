@@ -541,6 +541,8 @@ function createV1Router(nodeManager, db) {
       }
 
       const updated = db.updateRoom(roomId, req.body);
+      nodeManager.broadcast('room_updated', { action: 'updated', room: updated });
+      nodeManager.broadcast('fleet_update', { reason: 'room_updated', roomId });
       res.json({ success: true, room: updated });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -561,6 +563,8 @@ function createV1Router(nodeManager, db) {
       }
 
       db.deleteRoom(roomId);
+      nodeManager.broadcast('room_updated', { action: 'deleted', roomId });
+      nodeManager.broadcast('fleet_update', { reason: 'room_deleted', roomId });
       res.json({ success: true, message: 'Room deleted successfully' });
     } catch (err) {
       // Handles assigned nodes rejection cleanly
@@ -620,6 +624,8 @@ function createV1Router(nodeManager, db) {
         }
       }
 
+      nodeManager.broadcast('room_updated', { action: 'devices_assigned', roomId, nodeId });
+      nodeManager.broadcast('fleet_update', { reason: 'room_assign_devices', roomId, nodeId });
       res.json({ success: true, message: `Devices successfully assigned to room '${room.name}'` });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -722,6 +728,8 @@ function createV1Router(nodeManager, db) {
         node = db.assignNodeToRoom(nodeId, homeId, Number(rawRoomId));
       }
 
+      nodeManager.broadcast('node_updated', { nodeId, homeId, roomId: rawRoomId });
+      nodeManager.broadcast('fleet_update', { reason: 'node_assigned', nodeId, homeId, roomId: rawRoomId });
       res.json({ success: true, node, message: `Node '${nodeId}' assigned successfully` });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -746,6 +754,8 @@ function createV1Router(nodeManager, db) {
       }
 
       const node = db.moveNode(nodeId, homeId, roomId);
+      nodeManager.broadcast('node_updated', { nodeId, homeId, roomId });
+      nodeManager.broadcast('fleet_update', { reason: 'node_moved', nodeId, homeId, roomId });
       res.json({ success: true, node, message: `Node '${nodeId}' moved successfully` });
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
@@ -1276,6 +1286,8 @@ function createV1Router(nodeManager, db) {
       is_online: updated.is_online,
       status: updated.status
     });
+    nodeManager.broadcast('node_updated', { nodeId, name: updated.name, room: updated.room });
+    nodeManager.broadcast('fleet_update', { reason: 'node_settings_updated', nodeId });
 
     res.json({
       success: true,
@@ -2699,13 +2711,16 @@ function createV1Router(nodeManager, db) {
   // === SMART CIRCUIT BREAKER (TUYA LAN) ===
   // ==========================================
 
-  router.get('/breaker/status', authenticateUser(db), (req, res) => {
+  const getBreakerStatusHandler = (req, res) => {
     if (!nodeManager.tuyaBridge) {
       return res.status(503).json({ success: false, error: 'Tuya Breaker Bridge not active' });
     }
     const status = nodeManager.tuyaBridge.getStatus();
     res.json({ success: true, ...status });
-  });
+  };
+
+  router.get('/breaker', authenticateUser(db), getBreakerStatusHandler);
+  router.get('/breaker/status', authenticateUser(db), getBreakerStatusHandler);
 
   router.post('/breaker/toggle', requirePermission(db, 'devices:control'), async (req, res) => {
     if (!nodeManager.tuyaBridge) {
@@ -2871,6 +2886,183 @@ function createV1Router(nodeManager, db) {
     } catch (err) {
       res.status(400).json({ success: false, error: err.message });
     }
+  });
+
+  // =========================================================================
+  // 📱 MOBILE APP & REAL-TIME SSE PUSH ENDPOINTS
+  // =========================================================================
+
+  router.post('/mobile/login', (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || '';
+    const rateLimitError = checkLoginRateLimit(clientIp);
+    if (rateLimitError) {
+      return res.status(429).json({ success: false, error: rateLimitError });
+    }
+
+    const username = (req.body?.username || '').trim();
+    const password = req.body?.password || '';
+    if (!username || !password) {
+      return res.status(400).json({ success: false, error: 'Username and password are required' });
+    }
+
+    const user = db.getUserByUsername(username);
+    if (!user || !user.is_active || !verifyPassword(password, user.password_hash)) {
+      recordFailedLogin(clientIp);
+      return res.status(401).json({ success: false, error: 'Invalid mobile credentials' });
+    }
+
+    resetFailedLogins(clientIp);
+    const session = db.createSession(user.id, clientIp, req.headers['user-agent'] || 'AndroidApp');
+    const roles = db.getUserRoles(user.id);
+    db.logAudit('MOBILE_LOGIN', 'System', `Mobile client signed in as '${user.username}'`);
+    res.setHeader('Set-Cookie', `session=${session.token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`);
+
+    res.json({
+      success: true,
+      token: session.token,
+      user: {
+        id: String(user.id),
+        username: user.username,
+        role: roles[0] || 'mobile_admin'
+      },
+      server: {
+        name: 'SmartHome Central Fleet Server',
+        version: 'v1.6.0',
+        centralOnline: true
+      }
+    });
+  });
+
+  router.get('/mobile/status', (req, res) => {
+    res.json({
+      online: true,
+      server: 'SmartHome Central Fleet Server',
+      uptimeSec: Math.floor(process.uptime()),
+      centralOnline: true
+    });
+  });
+
+  router.get('/mobile/bootstrap', authenticateUser(db), (req, res) => {
+    const nodes = db.getNodes().map((n) => ({
+      nodeId: n.node_id,
+      node_id: n.node_id,
+      name: n.name,
+      node_name: n.name,
+      ip: n.ip_address || '',
+      ip_address: n.ip_address || '',
+      mac: n.mac_address || '',
+      rssi: Number(n.rssi) || 0,
+      isOnline: Boolean(n.is_online),
+      is_online: Boolean(n.is_online),
+      freeHeap: Number(n.free_heap) || 0,
+      uptimeSec: Number(n.uptime_sec) || 0,
+      firmwareVersion: n.firmware_version || '',
+      hardware_type: n.hardware_type || '',
+      room: n.room || '',
+      room_name: n.room_name || n.room || '',
+      room_id: Number(n.room_id) || 0,
+      home_id: Number(n.home_id) || 0,
+      home_name: n.home_name || '',
+      is_paired: Boolean(n.is_paired),
+      relays_count: Number(n.relays_count) || 0
+    }));
+    const breakerStatus = nodeManager.tuyaBridge ? nodeManager.tuyaBridge.getStatus() : {};
+    const reading = breakerStatus.reading || {};
+    const decoded = reading.decoded || {};
+
+    res.json({
+      success: true,
+      serverTime: Math.floor(Date.now() / 1000),
+      centralOnline: true,
+      homes: db.getHomes ? db.getHomes() : [],
+      rooms: db.getRooms ? db.getRooms() : [],
+      nodes,
+      relays: db.getRelays(),
+      sensors: db.getSensors ? db.getSensors() : [],
+      breaker: {
+        online: Boolean(reading.online),
+        switchState: Boolean(decoded.switch_state),
+        voltageV: Number(decoded.voltage_v) || 0,
+        currentA: Number(decoded.current_a) || 0,
+        powerW: Number(decoded.power_w) || 0,
+        leakageMA: Number(decoded.leakage_current_ma) || 0,
+        frequencyHz: Number(decoded.frequency_hz) || 50.0,
+        totalKWh: Number(decoded.total_energy_kwh) || 0
+      }
+    });
+  });
+
+  router.get('/mobile/stream', authenticateUser(db), (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+    res.write(`event: connected\ndata: ${JSON.stringify({ status: 'connected', centralOnline: true })}\n\n`);
+    nodeManager.addSseClient(res);
+
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(keepAlive);
+      }
+    }, 15000);
+    req.on('close', () => clearInterval(keepAlive));
+  });
+
+  router.post('/mobile/relays/:nodeId/:channelId/toggle', requirePermission(db, 'devices:control'), async (req, res) => {
+    try {
+      const { nodeId, channelId } = req.params;
+      const chId = Number(channelId) || 1;
+      const hasExplicitState = req.body && req.body.state !== undefined && req.body.state !== null;
+      const cmd = hasExplicitState
+        ? { action: 'setState', channelId: chId, state: Boolean(req.body.state) }
+        : { action: 'toggle', channelId: chId };
+      const result = await nodeManager.dispatchCommand(nodeId, cmd, req.user);
+      const updated = db.getRelay ? db.getRelay(nodeId, chId) : null;
+      res.json({
+        success: Boolean(result?.success),
+        nodeId,
+        channelId: chId,
+        state: updated ? Boolean(updated.current_state) : Boolean(cmd.state),
+        command: result
+      });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  router.post('/mobile/relays/:nodeId/:channelId/state', requirePermission(db, 'devices:control'), async (req, res) => {
+    try {
+      const { nodeId, channelId } = req.params;
+      const chId = Number(channelId) || 1;
+      const targetState = Boolean(req.body?.state);
+      const result = await nodeManager.dispatchCommand(nodeId, { action: 'setState', channelId: chId, state: targetState }, req.user);
+      res.json({
+        success: Boolean(result?.success),
+        nodeId,
+        channelId: chId,
+        state: targetState,
+        command: result
+      });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  router.post('/mobile/breaker/switch', requirePermission(db, 'devices:control'), async (req, res) => {
+    if (!nodeManager.tuyaBridge) {
+      return res.status(503).json({ success: false, error: 'Tuya Breaker Bridge not active' });
+    }
+    const targetState = Boolean(req.body?.state);
+    const result = await nodeManager.tuyaBridge.toggleSwitch(targetState);
+    res.json({
+      success: Boolean(result?.success),
+      switchState: targetState,
+      ...result
+    });
   });
 
   return router;

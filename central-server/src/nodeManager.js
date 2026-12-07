@@ -88,7 +88,10 @@ class NodeManager {
     const notif = this.db.addNotification(title, message, severity, category);
     this.broadcast('notification', {
       ...notif,
-      category,
+      severity: notif.severity || severity,
+      category: notif.category || category,
+      timestamp: notif.timestamp || new Date().toISOString(),
+      created_at: notif.timestamp || new Date().toISOString(),
       metadata
     });
     return notif;
@@ -99,15 +102,23 @@ class NodeManager {
     this.offlineInterval = setInterval(() => {
       const nowEpoch = Date.now() / 1000;
       const nodes = this.db.getNodes();
+      const breakerOffline = Boolean(this.tuyaBridge && !this.tuyaBridge.isBreakerOnline());
 
       for (const node of nodes) {
         if (!node.is_online) continue;
+        // Let TuyaBreakerBridge manage offline/fault/power-loss alerts for the smart breaker node
+        if (this.tuyaBridge && (node.node_id === this.tuyaBridge.nodeId || (node.hardware_type && node.hardware_type.includes('Tuya')))) {
+          continue;
+        }
         const lastSeen = node.last_seen_epoch || 0;
         if (nowEpoch - lastSeen > timeoutSec) {
           this.db.setNodeOnline(node.node_id, false);
           this.onlineNodesCache.delete(node.node_id);
-          this.db.logAudit('NODE_OFFLINE', node.node_id, `Node '${node.name}' (${node.ip_address}) missed heartbeats and is now OFFLINE`);
-          this.db.logSystemEvent(node.node_id, 'HEARTBEAT', 'WARNING', `Node ${node.name} timed out (> ${timeoutSec}s)`);
+          const causeHint = breakerOffline
+            ? 'Smart Circuit Breaker is also offline — possible mains power loss!'
+            : 'Check Wi-Fi connectivity or device power.';
+          this.db.logAudit('NODE_OFFLINE', node.node_id, `Node '${node.name}' (${node.ip_address}) missed heartbeats and is now OFFLINE. ${causeHint}`);
+          this.db.logSystemEvent(node.node_id, 'NODE_OFFLINE', breakerOffline ? 'ERROR' : 'WARNING', `Node ${node.name} timed out (> ${timeoutSec}s). ${causeHint}`);
           this.broadcast('node_status', {
             node_id: node.node_id,
             nodeId: node.node_id,
@@ -117,11 +128,11 @@ class NodeManager {
             name: node.name
           });
           this.broadcastNotification(
-            'Node Offline',
-            `Node '${node.name}' (${node.ip_address || node.node_id}) timed out and went OFFLINE.`,
-            'WARNING',
+            '🔴 Node Offline',
+            `Node '${node.name}' (${node.ip_address || node.node_id}) timed out and went OFFLINE. ${causeHint}`,
+            breakerOffline ? 'ERROR' : 'WARNING',
             'NODE',
-            { nodeId: node.node_id, isOnline: false }
+            { nodeId: node.node_id, ip: node.ip_address, isOnline: false, breakerOffline }
           );
         }
       }
@@ -445,7 +456,7 @@ class NodeManager {
 
     if (!wasOnline) {
       this.db.logAudit('NODE_ONLINE', nodeId, `Node '${nodeName}' (${data.ip}) connected via ${protocol}`);
-      this.db.logSystemEvent(nodeId, protocol, 'INFO', `Node '${nodeName}' came ONLINE via ${protocol}`);
+      this.db.logSystemEvent(nodeId, 'NODE_ONLINE', 'INFO', `Node '${nodeName}' came ONLINE via ${protocol}`);
       this.broadcast('node_status', {
         node_id: nodeId,
         nodeId: nodeId,
@@ -455,8 +466,8 @@ class NodeManager {
         name: nodeName
       });
       this.broadcastNotification(
-        'Node Online',
-        `Node '${nodeName}' (${data.ip}) is now ONLINE.`,
+        '🟢 Node Back Online',
+        `Node '${nodeName}' (${data.ip}) reconnected and is back ONLINE.`,
         'SUCCESS',
         'NODE',
         { nodeId, ip: data.ip, isOnline: true }

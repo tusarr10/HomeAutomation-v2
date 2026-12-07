@@ -60,7 +60,7 @@ fun RelayTile(
         label = "scale"
     )
 
-    val iconVector: ImageVector = when (relay.icon?.lowercase() ?: relay.deviceType?.lowercase()) {
+    val iconVector: ImageVector = when (relay.deviceType.lowercase()) {
         "fan" -> Icons.Default.ModeFanOff
         "ac", "air_conditioner" -> Icons.Default.AcUnit
         "tv", "television" -> Icons.Default.Tv

@@ -121,6 +121,11 @@
         <span class="nav-icon">📋</span>
         <span>Logs & Events</span>
       </li>
+      <li class="nav-item" data-view="notifications">
+        <span class="nav-icon">🔔</span>
+        <span>Notifications</span>
+        <span id="nav-notif-badge" class="status-badge badge-offline" style="display: none; font-size: 9px; padding: 1px 5px; margin-left: auto;">0</span>
+      </li>
       <li class="nav-item" data-view="network">
         <span class="nav-icon">🌐</span>
         <span>System</span>
@@ -202,7 +207,7 @@
         </div>
 
         <!-- Notifications Bell -->
-        <div class="topbar-notif-btn" onclick="switchView('events')" title="Live Fleet Notifications" style="cursor: pointer; position: relative; padding: 6px 10px; border-radius: 8px; background: #0f172a; border: 1px solid rgba(255,255,255,0.08); display: flex; align-items: center; justify-content: center;">
+        <div class="topbar-notif-btn" onclick="switchView('notifications')" title="Live Fleet Notifications" style="cursor: pointer; position: relative; padding: 6px 10px; border-radius: 8px; background: #0f172a; border: 1px solid rgba(255,255,255,0.08); display: flex; align-items: center; justify-content: center;">
           <span style="font-size: 15px;">🔔</span>
           <span id="topbar-notif-count" class="badge-count" style="position: absolute; top: -3px; right: -3px; width: 8px; height: 8px; padding: 0; border-radius: 50%; background: #ef4444; border: 1.5px solid #0f172a; display: block;"></span>
         </div>

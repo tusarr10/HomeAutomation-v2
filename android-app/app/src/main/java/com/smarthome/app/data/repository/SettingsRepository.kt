@@ -4,16 +4,45 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
+import com.smarthome.app.data.model.BootstrapResponse
 import com.smarthome.app.data.model.ConnectionMode
 import com.smarthome.app.data.model.ConnectionProfile
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.IOException
 
 val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "smarthome_settings")
 
+@Serializable
+data class AlertPreferences(
+    val notifyCriticalFaults: Boolean = true,
+    val notifyBreakerPowerLoss: Boolean = true,
+    val notifyPowerRestored: Boolean = true,
+    val notifyNodeOffline: Boolean = true,
+    val notifyRoutineWarnings: Boolean = true
+)
+
+@Serializable
+data class AlertThresholds(
+    val highVoltageV: Double = 265.0,
+    val lowVoltageV: Double = 185.0,
+    val leakageWarnMa: Double = 15.0,
+    val highTempC: Double = 65.0
+)
+
 class SettingsRepository(private val context: Context) {
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        encodeDefaults = true
+        coerceInputValues = true
+    }
 
     private object PreferencesKeys {
         val LOCAL_HOST = stringPreferencesKey("local_host")
@@ -22,6 +51,95 @@ class SettingsRepository(private val context: Context) {
         val REMOTE_URL = stringPreferencesKey("remote_url")
         val AUTH_TOKEN = stringPreferencesKey("auth_token")
         val CONNECTION_MODE = stringPreferencesKey("connection_mode")
+        val NOTIFICATIONS_ENABLED = booleanPreferencesKey("notifications_enabled")
+        val BACKGROUND_MONITOR_ENABLED = booleanPreferencesKey("background_monitor_enabled")
+        val ALERT_PREFERENCES_JSON = stringPreferencesKey("alert_preferences_json")
+        val ALERT_THRESHOLDS_JSON = stringPreferencesKey("alert_thresholds_json")
+        val CACHED_BOOTSTRAP_JSON = stringPreferencesKey("cached_bootstrap_json")
+        val CACHED_ALERTS_JSON = stringPreferencesKey("cached_alerts_json")
+    }
+
+    val notificationsEnabledFlow: Flow<Boolean> = context.dataStore.data
+        .catch { exception ->
+            if (exception is IOException) emit(emptyPreferences()) else throw exception
+        }
+        .map { preferences ->
+            preferences[PreferencesKeys.NOTIFICATIONS_ENABLED] ?: true
+        }
+
+    val backgroundMonitorEnabledFlow: Flow<Boolean> = context.dataStore.data
+        .catch { exception ->
+            if (exception is IOException) emit(emptyPreferences()) else throw exception
+        }
+        .map { preferences ->
+            preferences[PreferencesKeys.BACKGROUND_MONITOR_ENABLED] ?: true
+        }
+
+    suspend fun setNotificationsEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.NOTIFICATIONS_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setBackgroundMonitorEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.BACKGROUND_MONITOR_ENABLED] = enabled
+        }
+    }
+
+    val alertPreferencesFlow: Flow<AlertPreferences> = context.dataStore.data
+        .catch { exception ->
+            if (exception is IOException) emit(emptyPreferences()) else throw exception
+        }
+        .map { preferences ->
+            val raw = preferences[PreferencesKeys.ALERT_PREFERENCES_JSON]
+            if (raw.isNullOrBlank()) AlertPreferences()
+            else runCatching { json.decodeFromString<AlertPreferences>(raw) }.getOrDefault(AlertPreferences())
+        }
+
+    suspend fun saveAlertPreferences(prefs: AlertPreferences) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.ALERT_PREFERENCES_JSON] = json.encodeToString(prefs)
+        }
+    }
+
+    val alertThresholdsFlow: Flow<AlertThresholds> = context.dataStore.data
+        .catch { exception ->
+            if (exception is IOException) emit(emptyPreferences()) else throw exception
+        }
+        .map { preferences ->
+            val raw = preferences[PreferencesKeys.ALERT_THRESHOLDS_JSON]
+            if (raw.isNullOrBlank()) AlertThresholds()
+            else runCatching { json.decodeFromString<AlertThresholds>(raw) }.getOrDefault(AlertThresholds())
+        }
+
+    suspend fun saveAlertThresholds(thresholds: AlertThresholds) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.ALERT_THRESHOLDS_JSON] = json.encodeToString(thresholds)
+        }
+    }
+
+    suspend fun loadCachedBootstrap(): BootstrapResponse? {
+        val raw = runCatching { context.dataStore.data.first()[PreferencesKeys.CACHED_BOOTSTRAP_JSON] }.getOrNull()
+        if (raw.isNullOrBlank()) return null
+        return runCatching { json.decodeFromString<BootstrapResponse>(raw) }.getOrNull()
+    }
+
+    suspend fun saveCachedBootstrap(bootstrap: BootstrapResponse) {
+        if (bootstrap.nodes.isEmpty() && bootstrap.rooms.isEmpty() && bootstrap.relays.isEmpty()) return
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.CACHED_BOOTSTRAP_JSON] = json.encodeToString(bootstrap)
+        }
+    }
+
+    suspend fun loadCachedAlertsJson(): String? {
+        return runCatching { context.dataStore.data.first()[PreferencesKeys.CACHED_ALERTS_JSON] }.getOrNull()
+    }
+
+    suspend fun saveCachedAlertsJson(alertsJson: String) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.CACHED_ALERTS_JSON] = alertsJson
+        }
     }
 
     val connectionProfileFlow: Flow<ConnectionProfile> = context.dataStore.data

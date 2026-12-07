@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.smarthome.app.data.model.RelayModel
 import com.smarthome.app.ui.components.GlassCard
 import com.smarthome.app.ui.theme.*
 import com.smarthome.app.viewmodel.HomeViewModel
@@ -35,26 +36,41 @@ fun RelaysActuatorsScreen(
     val haptic = LocalHapticFeedback.current
 
     val allRelays = bootstrap.relays
+    val allNodes = bootstrap.nodes
+    val allRooms = bootstrap.rooms
 
-    // Get unique device nodes
-    val deviceNames = remember(allRelays, bootstrap.nodes) {
-        val fromNodes = bootstrap.nodes.map { it.name.ifBlank { it.nodeId } }
-        val fromRelays = allRelays.map { it.nodeName ?: it.nodeId }
-        val merged = (fromNodes + fromRelays).distinct().filter { it.isNotBlank() }
-        if (merged.isEmpty()) listOf("All Devices") else merged
+    // Filter options for By Device
+    val deviceOptions = remember(allRelays, allNodes) {
+        val nodePairs = allNodes
+            .filterNot { it.resolvedName.contains("Breaker", true) }
+            .map { it.resolvedNodeId to "${it.resolvedIp.ifBlank { it.resolvedName }} (${it.resolvedRoom})" }
+        val relayNodes = allRelays.map { it.nodeId to (it.nodeName ?: it.nodeId) }
+        val merged = (nodePairs + relayNodes).distinctBy { it.first }
+        listOf("" to "All Nodes") + merged
     }
 
-    var selectedDevice by remember(deviceNames) { mutableStateOf(deviceNames.firstOrNull() ?: "All Devices") }
+    // Filter options for By Room
+    val roomOptions = remember(allRelays, allRooms) {
+        val fromRooms = allRooms.map { it.name }
+        val fromRelays = allRelays.map { it.room }.filter { it.isNotBlank() }
+        listOf("All Rooms") + (fromRooms + fromRelays).distinct()
+    }
 
-    // Filter relays based on tab
-    val displayedRelays = remember(allRelays, selectedTab, selectedDevice) {
+    // Filter options for By Type
+    val typeOptions = remember(allRelays) {
+        listOf("All Types") + allRelays.map { it.function?.ifBlank { "Light" } ?: "Light" }.distinct()
+    }
+
+    var selectedNodeId by remember { mutableStateOf("") }
+    var selectedRoomFilter by remember { mutableStateOf("All Rooms") }
+    var selectedTypeFilter by remember { mutableStateOf("All Types") }
+    var channelToReassign by remember { mutableStateOf<RelayModel?>(null) }
+
+    val displayedRelays = remember(allRelays, selectedTab, selectedNodeId, selectedRoomFilter, selectedTypeFilter) {
         when (selectedTab) {
-            "By Device" -> {
-                if (selectedDevice == "All Devices") allRelays
-                else allRelays.filter { (it.nodeName ?: it.nodeId).equals(selectedDevice, ignoreCase = true) }
-            }
-            "By Room" -> allRelays.sortedBy { it.room }
-            "By Type" -> allRelays.sortedBy { it.deviceType }
+            "By Device" -> if (selectedNodeId.isBlank()) allRelays else allRelays.filter { it.nodeId == selectedNodeId }
+            "By Room" -> if (selectedRoomFilter == "All Rooms") allRelays else allRelays.filter { it.room.equals(selectedRoomFilter, true) }
+            "By Type" -> if (selectedTypeFilter == "All Types") allRelays else allRelays.filter { (it.function ?: "Light").equals(selectedTypeFilter, true) }
             else -> allRelays
         }
     }
@@ -65,7 +81,7 @@ fun RelaysActuatorsScreen(
             .background(BgDark)
             .padding(horizontal = 16.dp)
     ) {
-        // 1. Top Header with back arrow
+        // 1. Top Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -73,11 +89,7 @@ fun RelaysActuatorsScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onNavigateBack) {
-                Icon(
-                    imageVector = Icons.Default.ArrowBack,
-                    contentDescription = "Back",
-                    tint = TextPrimary
-                )
+                Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = TextPrimary)
             }
             Spacer(modifier = Modifier.width(8.dp))
             Text(
@@ -119,34 +131,30 @@ fun RelaysActuatorsScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
-        // 3. Device Selector Row (when By Device is active)
-        if (selectedTab == "By Device" && deviceNames.size > 1) {
-            LazyRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(deviceNames) { dev ->
-                    val isSel = dev == selectedDevice
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (isSel) BrandBlue else SurfaceDark)
-                            .clickable { selectedDevice = dev }
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
-                    ) {
-                        Text(
-                            text = dev,
-                            fontSize = 12.sp,
-                            color = if (isSel) Color.White else TextSecondary,
-                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium
-                        )
-                    }
+        // 3. Dynamic Filter Row (Node picker / Room picker / Type picker)
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            when (selectedTab) {
+                "By Device" -> items(deviceOptions) { (nid, label) ->
+                    val isSel = nid == selectedNodeId
+                    FilterPill(label = label, selected = isSel) { selectedNodeId = nid }
+                }
+                "By Room" -> items(roomOptions) { rm ->
+                    val isSel = rm == selectedRoomFilter
+                    FilterPill(label = rm, selected = isSel) { selectedRoomFilter = rm }
+                }
+                else -> items(typeOptions) { tp ->
+                    val isSel = tp == selectedTypeFilter
+                    FilterPill(label = tp, selected = isSel) { selectedTypeFilter = tp }
                 }
             }
-            Spacer(modifier = Modifier.height(14.dp))
         }
+
+        Spacer(modifier = Modifier.height(14.dp))
 
         // 4. Channels Header
         Row(
@@ -161,8 +169,8 @@ fun RelaysActuatorsScreen(
                 color = TextPrimary
             )
             Text(
-                text = "${displayedRelays.count { it.state }} Active",
-                fontSize = 12.sp,
+                text = "${displayedRelays.count { it.state }} Active • Tap room to reassign",
+                fontSize = 11.sp,
                 color = BrandGreen,
                 fontWeight = FontWeight.SemiBold
             )
@@ -178,33 +186,13 @@ fun RelaysActuatorsScreen(
                     .weight(1f),
                 contentAlignment = Alignment.Center
             ) {
-                GlassCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(24.dp)
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ToggleOff,
-                            contentDescription = null,
-                            tint = TextMuted,
-                            modifier = Modifier.size(38.dp)
-                        )
+                GlassCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(24.dp)) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.ToggleOff, contentDescription = null, tint = TextMuted, modifier = Modifier.size(38.dp))
                         Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = "No Relays Found",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TextPrimary
-                        )
+                        Text("No Relays Match Filter", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
                         Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Ensure ESP nodes are registered and channels are synchronized.",
-                            fontSize = 12.sp,
-                            color = TextSecondary
-                        )
+                        Text("Try selecting 'All Nodes' or 'All Rooms'.", fontSize = 12.sp, color = TextSecondary)
                     }
                 }
             }
@@ -214,7 +202,7 @@ fun RelaysActuatorsScreen(
                     .weight(1f)
                     .fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(bottom = 16.dp)
+                contentPadding = PaddingValues(bottom = 12.dp)
             ) {
                 items(displayedRelays, key = { "${it.nodeId}_${it.channelId}" }) { relay ->
                     GlassCard(
@@ -230,7 +218,8 @@ fun RelaysActuatorsScreen(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.weight(1f)
                             ) {
                                 Box(
                                     modifier = Modifier
@@ -254,11 +243,31 @@ fun RelaysActuatorsScreen(
                                         fontWeight = FontWeight.SemiBold,
                                         color = TextPrimary
                                     )
-                                    Text(
-                                        text = "GPIO ${relay.gpioPin} • ${relay.room} • ${relay.nodeName ?: relay.nodeId}",
-                                        fontSize = 12.sp,
-                                        color = TextMuted
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "GPIO ${relay.gpioPin} • ${relay.nodeIp ?: relay.nodeName ?: relay.nodeId}",
+                                            fontSize = 11.sp,
+                                            color = TextMuted
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(BrandBlue.copy(alpha = 0.16f))
+                                            .clickable { channelToReassign = relay }
+                                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = "Room: ${relay.room}",
+                                            fontSize = 10.sp,
+                                            color = BrandBlueLight,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
                                 }
                             }
 
@@ -285,26 +294,23 @@ fun RelaysActuatorsScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 14.dp),
+                .padding(vertical = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Button(
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    viewModel.setAllRelaysState(true)
+                    if (selectedTab == "By Room" && selectedRoomFilter != "All Rooms") {
+                        viewModel.batchRoom(selectedRoomFilter, true)
+                    } else {
+                        viewModel.setAllRelaysState(true)
+                    }
                 },
-                modifier = Modifier
-                    .weight(1f)
-                    .height(48.dp),
+                modifier = Modifier.weight(1f).height(46.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = BrandGreen.copy(alpha = 0.2f))
             ) {
-                Icon(
-                    imageVector = Icons.Default.PlayArrow,
-                    contentDescription = null,
-                    tint = BrandGreen,
-                    modifier = Modifier.size(18.dp)
-                )
+                Icon(Icons.Default.PlayArrow, contentDescription = null, tint = BrandGreen, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("Test All ON", color = BrandGreen, fontWeight = FontWeight.Bold, fontSize = 13.sp)
             }
@@ -312,23 +318,75 @@ fun RelaysActuatorsScreen(
             Button(
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    viewModel.setAllRelaysState(false)
+                    if (selectedTab == "By Room" && selectedRoomFilter != "All Rooms") {
+                        viewModel.batchRoom(selectedRoomFilter, false)
+                    } else {
+                        viewModel.setAllRelaysState(false)
+                    }
                 },
-                modifier = Modifier
-                    .weight(1f)
-                    .height(48.dp),
+                modifier = Modifier.weight(1f).height(46.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = BrandRed.copy(alpha = 0.2f))
             ) {
-                Icon(
-                    imageVector = Icons.Default.Stop,
-                    contentDescription = null,
-                    tint = BrandRed,
-                    modifier = Modifier.size(18.dp)
-                )
+                Icon(Icons.Default.Stop, contentDescription = null, tint = BrandRed, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("Test All OFF", color = BrandRed, fontWeight = FontWeight.Bold, fontSize = 13.sp)
             }
         }
+    }
+
+    channelToReassign?.let { relay ->
+        AlertDialog(
+            onDismissRequest = { channelToReassign = null },
+            containerColor = CardDark,
+            title = { Text("Assign ${relay.name} to Room", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    allRooms.forEach { room ->
+                        val rId = room.id.toIntOrNull() ?: 1
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (room.name.equals(relay.room, true)) BrandGreenGlow else SurfaceDark)
+                                .clickable {
+                                    viewModel.assignRelayToRoom(rId, relay.nodeId, relay.channelId, room.name)
+                                    channelToReassign = null
+                                }
+                                .padding(12.dp)
+                        ) {
+                            Text("${room.name} (${room.floor ?: "Ground"})", color = TextPrimary, fontSize = 14.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { channelToReassign = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun FilterPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) BrandBlue else SurfaceDark)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp)
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            color = if (selected) Color.White else TextSecondary,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+        )
     }
 }

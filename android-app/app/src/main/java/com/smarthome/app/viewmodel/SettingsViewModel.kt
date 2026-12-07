@@ -7,10 +7,12 @@ import com.smarthome.app.data.model.ConnectionMode
 import com.smarthome.app.data.model.ConnectionProfile
 import com.smarthome.app.data.repository.SettingsRepository
 import com.smarthome.app.data.repository.SmartHomeRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class SettingsViewModel(
     private val settingsRepository: SettingsRepository = SmartHomeApplication.instance.settingsRepository,
@@ -62,26 +64,45 @@ class SettingsViewModel(
     fun setRemoteUrl(value: String) { _remoteUrl.value = value }
     fun setAuthToken(value: String) { _authToken.value = value }
     fun setConnectionMode(mode: ConnectionMode) { _connectionMode.value = mode }
+    fun clearTestResult() { _testResult.value = null }
 
     fun testConnection() {
         viewModelScope.launch {
             _isTesting.value = true
             _testResult.value = null
 
-            val testUrl = if (_useTlsLocal.value) "https://${_localHost.value}:9443" else "http://${_localHost.value}:${_localPort.value}"
-            val (localOk, localLat) = smartHomeRepository.networkClient.pingUrl(testUrl)
+            val host = _localHost.value.trim()
+            val port = _localPort.value.trim().toIntOrNull() ?: 9200
+            val remote = _remoteUrl.value.trim()
+            val testUrl = if (_useTlsLocal.value) "https://$host:9443" else "http://$host:$port"
 
-            if (localOk) {
-                _testResult.value = "Success! Connected to $testUrl (${localLat}ms)"
-            } else if (_remoteUrl.value.isNotBlank()) {
-                val (remoteOk, remoteLat) = smartHomeRepository.networkClient.pingUrl(_remoteUrl.value)
-                if (remoteOk) {
-                    _testResult.value = "Success! Connected to remote ${_remoteUrl.value} (${remoteLat}ms)"
+            _testResult.value = withContext(Dispatchers.IO) {
+                if (_connectionMode.value == ConnectionMode.REMOTE_ONLY) {
+                    if (remote.isBlank()) {
+                        "Failed: Remote Web URL is empty."
+                    } else {
+                        val (remoteOk, remoteLat) = smartHomeRepository.networkClient.pingUrl(remote)
+                        if (remoteOk) {
+                            "Success! Connected to $remote (${remoteLat}ms)"
+                        } else {
+                            "Failed: Could not reach $remote. Check URL or internet."
+                        }
+                    }
                 } else {
-                    _testResult.value = "Failed: Could not reach $testUrl or ${_remoteUrl.value}"
+                    val (localOk, localLat) = smartHomeRepository.networkClient.pingUrl(testUrl)
+                    if (localOk) {
+                        "Success! Connected to $testUrl (${localLat}ms)"
+                    } else if (_connectionMode.value == ConnectionMode.AUTO && remote.isNotBlank()) {
+                        val (remoteOk, remoteLat) = smartHomeRepository.networkClient.pingUrl(remote)
+                        if (remoteOk) {
+                            "Success! Connected to remote $remote (${remoteLat}ms)"
+                        } else {
+                            "Failed: Could not reach $testUrl or $remote"
+                        }
+                    } else {
+                        "Failed: Could not reach $testUrl. Check IP, Wi-Fi or router."
+                    }
                 }
-            } else {
-                _testResult.value = "Failed: Could not reach $testUrl. Check IP, Wi-Fi or router."
             }
             _isTesting.value = false
         }

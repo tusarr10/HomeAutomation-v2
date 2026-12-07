@@ -1,7 +1,45 @@
 package com.smarthome.app.data.model
 
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+
+object FlexibleStringSerializer : KSerializer<String> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("FlexibleString", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: String) = encoder.encodeString(value)
+    override fun deserialize(decoder: Decoder): String {
+        val jsonDecoder = decoder as? JsonDecoder ?: return decoder.decodeString()
+        val element = jsonDecoder.decodeJsonElement()
+        return if (element is JsonPrimitive) element.content else element.toString()
+    }
+}
+
+object FlexibleBooleanSerializer : KSerializer<Boolean> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("FlexibleBoolean", PrimitiveKind.BOOLEAN)
+    override fun serialize(encoder: Encoder, value: Boolean) = encoder.encodeBoolean(value)
+    override fun deserialize(decoder: Decoder): Boolean {
+        val jsonDecoder = decoder as? JsonDecoder ?: return decoder.decodeBoolean()
+        val element = jsonDecoder.decodeJsonElement()
+        if (element is JsonPrimitive) {
+            element.booleanOrNull?.let { return it }
+            element.intOrNull?.let { return it != 0 }
+            element.doubleOrNull?.let { return it != 0.0 }
+            val c = element.content.trim().lowercase()
+            return c == "true" || c == "1" || c == "on" || c == "yes"
+        }
+        return false
+    }
+}
 
 @Serializable
 data class MobileLoginRequest(
@@ -20,6 +58,7 @@ data class MobileLoginResponse(
 
 @Serializable
 data class UserInfo(
+    @Serializable(with = FlexibleStringSerializer::class)
     val id: String? = null,
     val username: String = "Admin",
     val role: String = "mobile_admin"
@@ -58,64 +97,127 @@ data class BootstrapResponse(
 
 @Serializable
 data class HomeModel(
+    @Serializable(with = FlexibleStringSerializer::class)
     val id: String = "",
-    val name: String = "Home",
+    val name: String = "Primary Residence",
+    val description: String? = null,
+    val timezone: String? = null,
     val address: String? = null,
+    @SerialName("rooms_count") val roomsCount: Int = 0,
+    @SerialName("nodes_count") val nodesCount: Int = 0,
+    @Serializable(with = FlexibleStringSerializer::class)
     @SerialName("created_at") val createdAt: String? = null
 )
 
 @Serializable
 data class RoomModel(
+    @Serializable(with = FlexibleStringSerializer::class)
     val id: String = "",
+    @Serializable(with = FlexibleStringSerializer::class)
     @SerialName("home_id") val homeId: String? = null,
+    @SerialName("home_name") val homeName: String? = null,
     val name: String = "",
     val floor: String? = "Ground Floor",
     val icon: String? = null,
+    @SerialName("nodes_count") val nodesCount: Int = 0,
+    @SerialName("relays_count") val relaysCount: Int = 0,
+    @Serializable(with = FlexibleStringSerializer::class)
     @SerialName("created_at") val createdAt: String? = null
 )
 
 @Serializable
 data class NodeModel(
     @SerialName("nodeId") val nodeId: String = "",
+    @SerialName("node_id") val nodeIdSnake: String = "",
     val name: String = "",
+    @SerialName("node_name") val nodeNameAlt: String = "",
     val ip: String = "",
+    @SerialName("ip_address") val ipAddressAlt: String = "",
+    val mac: String = "",
+    @SerialName("mac_address") val macAddressAlt: String = "",
     val rssi: Int = 0,
+    @Serializable(with = FlexibleBooleanSerializer::class)
     val isOnline: Boolean = false,
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("is_online") val isOnlineSnake: Boolean = false,
     val freeHeap: Long = 0,
-    val firmwareVersion: String? = null
-)
+    @SerialName("free_heap") val freeHeapSnake: Long = 0,
+    val uptimeSec: Long = 0,
+    @SerialName("uptime_sec") val uptimeSecSnake: Long = 0,
+    val firmwareVersion: String? = null,
+    @SerialName("firmware_version") val firmwareVersionSnake: String? = null,
+    @SerialName("hardware_type") val hardwareType: String? = null,
+    @SerialName("mcu_type") val mcuType: String? = null,
+    val room: String? = null,
+    @SerialName("room_name") val roomName: String? = null,
+    @SerialName("room_id") val roomId: Int = 0,
+    @SerialName("home_id") val homeId: Int = 0,
+    @SerialName("home_name") val homeName: String? = null,
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("is_paired") val isPaired: Boolean = false,
+    @SerialName("relays_count") val relaysCount: Int = 0,
+    @SerialName("flash_capacity") val flashCapacity: Long = 0,
+    @SerialName("device_group") val deviceGroup: String? = null,
+    @SerialName("auth_username") val authUsername: String? = null,
+    @SerialName("auth_password") val authPassword: String? = null,
+    @SerialName("last_seen_str") val lastSeenStr: String? = null
+) {
+    val resolvedNodeId: String get() = nodeId.ifBlank { nodeIdSnake }
+    val resolvedName: String get() = name.ifBlank { nodeNameAlt.ifBlank { resolvedNodeId } }
+    val resolvedIp: String get() = ip.ifBlank { ipAddressAlt }
+    val resolvedMac: String get() = mac.ifBlank { macAddressAlt }
+    val resolvedOnline: Boolean get() = isOnline || isOnlineSnake
+    val resolvedHeap: Long get() = if (freeHeap > 0) freeHeap else freeHeapSnake
+    val resolvedUptime: Long get() = if (uptimeSec > 0) uptimeSec else uptimeSecSnake
+    val resolvedFirmware: String get() = firmwareVersion?.takeIf { it.isNotBlank() } ?: firmwareVersionSnake ?: "1.0"
+    val resolvedRoom: String get() = room?.takeIf { it.isNotBlank() } ?: roomName?.takeIf { it.isNotBlank() } ?: "Unassigned"
+    val resolvedHome: String get() = homeName?.takeIf { it.isNotBlank() } ?: "Primary Residence"
+}
 
 @Serializable
 data class RelayModel(
+    @Serializable(with = FlexibleStringSerializer::class)
     val id: String = "",
     @SerialName("nodeId") val nodeId: String = "",
+    @SerialName("node_id") val nodeIdSnake: String = "",
     @SerialName("node_name") val nodeName: String? = null,
     @SerialName("channelId") val channelId: Int = 0,
+    @SerialName("channel_id") val channelIdSnake: Int = 0,
     val pin: Int = 0,
     val name: String = "Relay",
     val room: String = "General",
+    @SerialName("home_name") val homeName: String? = null,
     val function: String? = "Light",
+    @Serializable(with = FlexibleBooleanSerializer::class)
     val state: Boolean = false,
     @SerialName("current_state") val currentState: Int = 0,
+    @Serializable(with = FlexibleBooleanSerializer::class)
     @SerialName("node_online") val nodeOnline: Boolean = false,
     @SerialName("node_ip") val nodeIp: String? = null
 ) {
-    val gpioPin: Int get() = if (pin > 0) pin else channelId
+    val resolvedNodeId: String get() = nodeId.ifBlank { nodeIdSnake }
+    val resolvedChannelId: Int get() = if (channelId > 0) channelId else channelIdSnake
+    val gpioPin: Int get() = if (pin > 0) pin else resolvedChannelId
     val deviceType: String get() = function?.lowercase() ?: "light"
 }
 
 @Serializable
 data class SensorModel(
+    @Serializable(with = FlexibleStringSerializer::class)
     val id: String = "",
     @SerialName("nodeId") val nodeId: String = "",
     @SerialName("node_name") val nodeName: String? = null,
     val type: String = "sensor",
+    @SerialName("sensor_type") val sensorType: String? = null,
     val name: String = "Sensor",
     val room: String = "General",
+    @Serializable(with = FlexibleStringSerializer::class)
     val value: String = "0",
     val unit: String = "",
     @SerialName("updated_at") val updatedAt: String? = null
-)
+) {
+    val resolvedType: String get() = sensorType?.takeIf { it.isNotBlank() } ?: type
+}
 
 @Serializable
 data class BreakerModel(
@@ -135,8 +237,21 @@ data class BreakerModel(
     val frequency: Double = 50.0,
     @SerialName("temperatureC") val temperatureC: Double = 0.0,
     val temperature: Double = 0.0,
-    val autoCountdownMinutes: Int = 0,
-    val maintenanceLocked: Boolean = false,
+    val ipAddress: String = "192.168.1.25",
+    val deviceName: String = "Wi-Fi Smart Circuit Breaker (Main)",
+    val overcurrentLimitA: Double = 63.0,
+    val overvoltageThreshold: Double = 265.0,
+    val leakageThresholdMa: Double = 30.0,
+    val highTempThresholdC: Double = 70.0,
+    val powerFactor: Double = 0.0,
+    val apparentPowerVa: Double = 0.0,
+    val autoRecloseEnabled: Boolean = false,
+    val autoRecloseDelayS: Double = 30.0,
+    val powerOnBehavior: String = "on",
+    val modelStr: String = "",
+    val faults: Map<String, Boolean> = emptyMap(),
+    val childLock: Boolean = false,
+    val hasAlarm: Boolean = false,
     val lastUpdated: Long = 0
 ) {
     val displayVoltage: Double get() = if (voltageV > 0) voltageV else voltage
@@ -149,22 +264,96 @@ data class BreakerModel(
 }
 
 @Serializable
+data class BreakerFullResponse(
+    val success: Boolean = false,
+    val nodeId: String = "",
+    val macAddress: String = "",
+    val config: BreakerConfigDto? = null,
+    val reading: BreakerReadingDto? = null,
+    val energySummary: EnergySummaryModel? = null
+)
+
+@Serializable
+data class BreakerConfigDto(
+    @SerialName("device_name") val deviceName: String = "Wi-Fi Smart Circuit Breaker",
+    @SerialName("device_id") val deviceId: String = "",
+    @SerialName("ip_address") val ipAddress: String = "",
+    @SerialName("mac_address") val macAddress: String = ""
+)
+
+@Serializable
+data class BreakerReadingDto(
+    val online: Boolean = false,
+    val source: String = "",
+    val timestamp: String = "",
+    val decoded: BreakerDecodedDto? = null
+)
+
+@Serializable
+data class BreakerDecodedDto(
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("switch_state") val switchState: Boolean = false,
+    @SerialName("voltage_v") val voltageV: Double = 0.0,
+    @SerialName("current_a") val currentA: Double = 0.0,
+    @SerialName("power_w") val powerW: Double = 0.0,
+    @SerialName("power_kw") val powerKw: Double = 0.0,
+    @SerialName("frequency_hz") val frequencyHz: Double = 50.0,
+    @SerialName("temperature_c") val temperatureC: Double = 0.0,
+    @SerialName("total_energy_kwh") val totalEnergyKwh: Double = 0.0,
+    @SerialName("leakage_current_ma") val leakageCurrentMa: Double = 0.0,
+    @SerialName("overcurrent_limit_a") val overcurrentLimitA: Double = 63.0,
+    @SerialName("overvoltage_threshold") val overvoltageThreshold: Double = 265.0,
+    @SerialName("leakage_threshold_ma") val leakageThresholdMa: Double = 30.0,
+    @SerialName("high_temp_threshold_c") val highTempThresholdC: Double = 70.0,
+    @SerialName("power_factor") val powerFactor: Double = 0.0,
+    @SerialName("apparent_power_va") val apparentPowerVa: Double = 0.0,
+    @SerialName("auto_reclose_delay_s") val autoRecloseDelayS: Double = 30.0,
+    @SerialName("power_on_behavior") val powerOnBehavior: String = "on",
+    @SerialName("model_str") val modelStr: String = "",
+    val faults: Map<String, Boolean> = emptyMap(),
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("auto_reclose_enabled") val autoRecloseEnabled: Boolean = false,
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("child_lock") val childLock: Boolean = false,
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("has_alarm") val hasAlarm: Boolean = false
+)
+
+@Serializable
 data class AutomationModel(
+    @Serializable(with = FlexibleStringSerializer::class)
     val id: String = "",
     val name: String = "",
+    val description: String = "",
     val trigger: String = "",
+    @SerialName("trigger_type") val triggerType: String = "",
     val condition: String = "",
+    @SerialName("condition_logic") val conditionLogic: String = "",
     val action: String = "",
+    @Serializable(with = FlexibleBooleanSerializer::class)
     val enabled: Boolean = true,
+    @SerialName("execution_count") val executionCount: Int = 0,
+    @Serializable(with = FlexibleStringSerializer::class)
     @SerialName("created_at") val createdAt: String? = null
 ) {
+    val resolvedTrigger: String get() = triggerType.ifBlank { trigger }
     val triggerDescription: String
-        get() = if (condition.isNotBlank()) condition else trigger
+        get() = description.ifBlank { condition.ifBlank { resolvedTrigger } }
 }
+
+@Serializable
+data class CreateAutomationRequest(
+    val name: String,
+    val trigger: String = "time",
+    val condition: String = "",
+    val action: String = "",
+    val enabled: Boolean = true
+)
 
 @Serializable
 data class AutomationToggleResponse(
     val success: Boolean = false,
+    @Serializable(with = FlexibleBooleanSerializer::class)
     val enabled: Boolean = false
 )
 
@@ -229,6 +418,54 @@ data class EnergySettingsModel(
 )
 
 @Serializable
+data class UsersListResponse(
+    val success: Boolean = false,
+    val users: List<UserRecordModel> = emptyList()
+)
+
+@Serializable
+data class UserRecordModel(
+    @Serializable(with = FlexibleStringSerializer::class)
+    val id: String = "",
+    val username: String = "",
+    @SerialName("full_name") val fullName: String = "",
+    val email: String = "",
+    val role: String = "",
+    val roles: List<String> = emptyList(),
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("is_active") val isActive: Boolean = true,
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("is_superuser") val isSuperuser: Boolean = false
+) {
+    val displayName: String get() = fullName.ifBlank { username }
+    val displayRole: String
+        get() = when {
+            isSuperuser || role.equals("SUPER_ADMIN", true) || roles.contains("super_admin") -> "Administrator"
+            role.isNotBlank() -> role
+            roles.isNotEmpty() -> roles.first().replaceFirstChar { it.uppercase() }
+            else -> "User"
+        }
+}
+
+@Serializable
+data class BatchRoomRequest(
+    val room: String,
+    val state: Boolean
+)
+
+@Serializable
+data class BatchHomeRequest(
+    val homeId: Int = 1,
+    val state: Boolean
+)
+
+@Serializable
+data class BreakerDpRequest(
+    val dp: Int,
+    val value: kotlinx.serialization.json.JsonElement
+)
+
+@Serializable
 data class RelayToggleRequest(
     val state: Boolean? = null
 )
@@ -251,10 +488,13 @@ data class BreakerSwitchRequest(
 @Serializable
 data class BreakerSwitchResponse(
     val success: Boolean = false,
+    val switchState: Boolean = false,
     val state: Boolean = false,
     val message: String? = null,
     val error: String? = null
-)
+) {
+    val resolvedState: Boolean get() = switchState || state
+}
 
 @Serializable
 data class GenericSuccessResponse(
@@ -262,3 +502,93 @@ data class GenericSuccessResponse(
     val message: String? = null,
     val error: String? = null
 )
+
+@Serializable
+data class HomesListResponse(
+    val success: Boolean = false,
+    val homes: List<HomeModel> = emptyList()
+)
+
+@Serializable
+data class RoomsListResponse(
+    val success: Boolean = false,
+    val rooms: List<RoomModel> = emptyList()
+)
+
+@Serializable
+data class CreateHomeRequest(
+    val name: String,
+    val address: String = ""
+)
+
+@Serializable
+data class CreateRoomRequest(
+    @SerialName("home_id") val homeId: Int = 1,
+    val name: String,
+    val floor: String = "Ground",
+    val icon: String = "room"
+)
+
+@Serializable
+data class AssignNodeRequest(
+    val homeId: Int = 1,
+    val roomId: Int = 1,
+    val targetRoom: String = "",
+    val isCommon: Boolean = false
+)
+
+@Serializable
+data class UpdateNodeSettingsRequest(
+    val name: String,
+    val ip: String = "",
+    val room: String = "",
+    @SerialName("home_id") val homeId: Int = 1,
+    @SerialName("room_id") val roomId: Int = 1,
+    @SerialName("auth_username") val authUsername: String = "admin",
+    @SerialName("auth_password") val authPassword: String = "admin"
+)
+
+@Serializable
+data class RelayAssignmentItem(
+    val nodeId: String,
+    val channelId: Int,
+    val assigned: Boolean = true,
+    val targetRoom: String
+)
+
+@Serializable
+data class AssignRoomDevicesRequest(
+    val nodeId: String = "",
+    val targetRoom: String = "",
+    val relayAssignments: List<RelayAssignmentItem> = emptyList()
+)
+
+@Serializable
+data class NodeActionResponse(
+    val success: Boolean = false,
+    val status: String? = null,
+    val message: String? = null,
+    val error: String? = null,
+    val count: Int = 0
+)
+
+@Serializable
+data class NodeLogEntry(
+    val uptimeMs: Long = 0,
+    val msg: String = ""
+)
+
+@Serializable
+data class I2cScanResponse(
+    val count: Int = 0,
+    val devices: List<kotlinx.serialization.json.JsonElement> = emptyList()
+)
+
+@Serializable
+data class UnreadCountResponse(
+    val count: Int = 0,
+    val unread: Int = 0,
+    val unreadCount: Int = 0
+) {
+    val resolvedCount: Int get() = if (unreadCount > 0) unreadCount else if (unread > 0) unread else count
+}

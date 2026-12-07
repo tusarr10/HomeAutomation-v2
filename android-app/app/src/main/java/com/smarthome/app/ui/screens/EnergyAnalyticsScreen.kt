@@ -33,9 +33,8 @@ fun EnergyAnalyticsScreen(
 ) {
     val energyHistory by viewModel.energyHistoryState.collectAsState()
     val bootstrap by viewModel.bootstrapState.collectAsState()
-    var selectedRange by remember { mutableStateOf("24 Hours") } // 24 Hours, 7 Days, 30 Days
+    var selectedRange by remember { mutableStateOf("24 Hours") }
 
-    // Trigger real API fetch when tab changes
     LaunchedEffect(selectedRange) {
         val rangeParam = when (selectedRange) {
             "7 Days" -> "7d"
@@ -48,18 +47,21 @@ fun EnergyAnalyticsScreen(
     val summary = energyHistory.summary
     val historySlots = energyHistory.history
 
-    // Live metrics from server
     val todayKwh = summary?.today?.displayKwh ?: summary?.last24h?.displayKwh ?: bootstrap.breaker.displayEnergy
     val yesterdayKwh = summary?.yesterday?.displayKwh ?: 0.0
     val monthKwh = summary?.thisMonth?.kwh ?: 0.0
     val estBill = summary?.thisMonth?.projectedCost ?: summary?.today?.cost ?: 0.0
     val currency = summary?.settings?.currency ?: "₹"
 
+    val deltaPct: Double? = if (yesterdayKwh > 0.01) {
+        ((todayKwh - yesterdayKwh) / yesterdayKwh) * 100.0
+    } else null
+
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(BgDark)
-            .padding(16.dp)
+            .padding(horizontal = 16.dp)
     ) {
         // 1. Top Header
         Row(
@@ -69,17 +71,11 @@ fun EnergyAnalyticsScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onNavigateBack) {
-                    Icon(
-                        imageVector = Icons.Default.ArrowBack,
-                        contentDescription = "Back",
-                        tint = TextPrimary
-                    )
+                    Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = TextPrimary)
                 }
+                Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = "Energy Analytics",
                     style = MaterialTheme.typography.headlineMedium,
@@ -88,16 +84,17 @@ fun EnergyAnalyticsScreen(
                 )
             }
 
-            IconButton(onClick = { viewModel.refreshEnergyHistory("24h") }) {
-                Icon(
-                    imageVector = Icons.Default.Refresh,
-                    contentDescription = "Refresh",
-                    tint = TextSecondary
-                )
+            IconButton(onClick = {
+                val r = when (selectedRange) {
+                    "7 Days" -> "7d"
+                    "30 Days" -> "30d"
+                    else -> "24h"
+                }
+                viewModel.refreshEnergyHistory(r)
+            }) {
+                Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = TextSecondary)
             }
         }
-
-        Spacer(modifier = Modifier.height(8.dp))
 
         // 2. Time Range Selector: [ 24 Hours | 7 Days | 30 Days ]
         Row(
@@ -130,13 +127,13 @@ fun EnergyAnalyticsScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(16.dp))
 
         // 3. Hero Metric Card
         GlassCard(
             modifier = Modifier.fillMaxWidth(),
             backgroundColor = CardDark.copy(alpha = 0.95f),
-            borderColor = CardBorder.copy(alpha = 0.4f),
+            borderColor = CardBorder.copy(alpha = 0.5f),
             contentPadding = PaddingValues(18.dp)
         ) {
             Row(
@@ -159,32 +156,48 @@ fun EnergyAnalyticsScreen(
                     )
                 }
 
-                // Live status badge
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(BrandGreen.copy(alpha = 0.2f))
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        text = "LIVE TELEMETRY",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = BrandGreen,
-                        letterSpacing = 0.5.sp
-                    )
+                if (deltaPct != null) {
+                    val isSaving = deltaPct <= 0
+                    val badgeColor = if (isSaving) BrandGreen else BrandAmber
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(badgeColor.copy(alpha = 0.18f))
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "${if (isSaving) "▼" else "▲"} %.0f%%".format(kotlin.math.abs(deltaPct)),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = badgeColor
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(BrandGreenGlow)
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "LIVE",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BrandGreen
+                        )
+                    }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(18.dp))
+        Spacer(modifier = Modifier.height(16.dp))
 
-        // 4. Smooth Curved Spline Line Chart (Canvas) from Real Server History Slots
+        // 4. Smooth Curved Spline Line Chart with Y-Axis Scale
         GlassCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            backgroundColor = SurfaceDark.copy(alpha = 0.9f),
+            backgroundColor = SurfaceDark.copy(alpha = 0.92f),
             contentPadding = PaddingValues(16.dp)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
@@ -204,25 +217,39 @@ fun EnergyAnalyticsScreen(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Background power integration is running on the router.",
+                                text = "Background power integration is running on the edge server.",
                                 fontSize = 11.sp,
                                 color = TextMuted
                             )
                         }
                     }
                 } else {
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
+                    val maxKwhVal = historySlots.maxOfOrNull { it.kwh.toFloat() }?.coerceAtLeast(0.5f) ?: 1.0f
+                    val maxY = maxKwhVal * 1.2f
+
+                    Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        // Left Y-Axis Labels
+                        Column(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .padding(end = 8.dp, top = 6.dp, bottom = 6.dp),
+                            verticalArrangement = Arrangement.SpaceBetween,
+                            horizontalAlignment = Alignment.End
+                        ) {
+                            Text("%.1f".format(maxY), fontSize = 10.sp, color = TextMuted)
+                            Text("%.1f".format(maxY * 0.66f), fontSize = 10.sp, color = TextMuted)
+                            Text("%.1f".format(maxY * 0.33f), fontSize = 10.sp, color = TextMuted)
+                            Text("0.0", fontSize = 10.sp, color = TextMuted)
+                        }
+
+                        // Chart Canvas
+                        Canvas(modifier = Modifier.weight(1f).fillMaxHeight()) {
                             val w = size.width
                             val h = size.height
 
-                            val maxKwhVal = historySlots.maxOfOrNull { it.kwh.toFloat() }?.coerceAtLeast(1.0f) ?: 1.0f
-                            val maxY = maxKwhVal * 1.25f
-
-                            // Draw Horizontal Grid lines
-                            val gridCount = 5
+                            val gridCount = 4
                             for (i in 0..gridCount) {
-                                val y = (i.toFloat() / gridCount) * (h - 20.dp.toPx()) + 10.dp.toPx()
+                                val y = (i.toFloat() / gridCount) * (h - 16.dp.toPx()) + 8.dp.toPx()
                                 drawLine(
                                     color = CardBorder.copy(alpha = 0.25f),
                                     start = Offset(0f, y),
@@ -231,12 +258,11 @@ fun EnergyAnalyticsScreen(
                                 )
                             }
 
-                            // Generate smooth cubic bezier curve
                             val points = historySlots.mapIndexed { index, pt ->
                                 val x = if (historySlots.size > 1) {
                                     (index.toFloat() / (historySlots.size - 1)) * w
                                 } else w / 2
-                                val y = h - (pt.kwh.toFloat() / maxY) * (h - 20.dp.toPx()) - 10.dp.toPx()
+                                val y = h - (pt.kwh.toFloat() / maxY) * (h - 16.dp.toPx()) - 8.dp.toPx()
                                 Offset(x, y)
                             }
 
@@ -259,7 +285,6 @@ fun EnergyAnalyticsScreen(
                                 fillPath.lineTo(points.last().x, h)
                                 fillPath.close()
 
-                                // Draw gradient fill
                                 drawPath(
                                     path = fillPath,
                                     brush = Brush.verticalGradient(
@@ -267,35 +292,25 @@ fun EnergyAnalyticsScreen(
                                     )
                                 )
 
-                                // Draw line
                                 drawPath(
                                     path = path,
                                     color = BrandCyan,
                                     style = Stroke(width = 3.dp.toPx())
                                 )
 
-                                // Draw point dots
                                 points.forEach { pt ->
-                                    drawCircle(
-                                        color = BgDark,
-                                        radius = 4.dp.toPx(),
-                                        center = pt
-                                    )
-                                    drawCircle(
-                                        color = BrandCyan,
-                                        radius = 2.5.dp.toPx(),
-                                        center = pt
-                                    )
+                                    drawCircle(color = BgDark, radius = 4.dp.toPx(), center = pt)
+                                    drawCircle(color = BrandCyan, radius = 2.5.dp.toPx(), center = pt)
                                 }
                             }
                         }
                     }
 
-                    // X-Axis Labels from Server
+                    // X-Axis Labels
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 10.dp),
+                            .padding(start = 28.dp, top = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         val labelsToShow = when {
@@ -310,18 +325,14 @@ fun EnergyAnalyticsScreen(
                         }
 
                         labelsToShow.forEach { label ->
-                            Text(
-                                text = label,
-                                fontSize = 10.sp,
-                                color = TextMuted
-                            )
+                            Text(text = label, fontSize = 10.sp, color = TextMuted)
                         }
                     }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         // 5. Bottom 3 Real Summary Cards
         Row(
@@ -348,6 +359,36 @@ fun EnergyAnalyticsScreen(
             )
         }
 
-        Spacer(modifier = Modifier.height(80.dp))
+        Spacer(modifier = Modifier.height(18.dp))
+    }
+}
+
+@Composable
+fun AnalyticsSmallCard(
+    title: String,
+    value: String,
+    highlightColor: Color = TextPrimary,
+    modifier: Modifier = Modifier
+) {
+    GlassCard(
+        modifier = modifier,
+        backgroundColor = SurfaceDark.copy(alpha = 0.9f),
+        contentPadding = PaddingValues(12.dp)
+    ) {
+        Column {
+            Text(
+                text = title,
+                fontSize = 11.sp,
+                color = TextMuted,
+                fontWeight = FontWeight.Medium
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = value,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                color = highlightColor
+            )
+        }
     }
 }

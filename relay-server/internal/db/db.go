@@ -29,14 +29,15 @@ func Open(dbPath string) (*DB, error) {
 		return nil, fmt.Errorf("failed to create db directory: %w", err)
 	}
 
-	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=cache_size(-2000)&_pragma=foreign_keys(ON)", dbPath)
+	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-1000)&_pragma=wal_autocheckpoint(200)&_pragma=temp_store(FILE)&_pragma=foreign_keys(ON)", dbPath)
 	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 	}
 
-	conn.SetMaxOpenConns(10)
-	conn.SetMaxIdleConns(5)
+	conn.SetMaxOpenConns(2)
+	conn.SetMaxIdleConns(1)
+	conn.SetConnMaxLifetime(5 * time.Minute)
 
 	db := &DB{
 		DB:   conn,
@@ -52,7 +53,23 @@ func Open(dbPath string) (*DB, error) {
 		log.Printf("[DB] Warning: seeding defaults: %v", err)
 	}
 
+	db.startMaintenanceLoop()
+
 	return db, nil
+}
+
+// startMaintenanceLoop periodically checkpoints SQLite WAL and prunes aged telemetry so DB/RAM stay compact on OpenWrt.
+func (db *DB) startMaintenanceLoop() {
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			db.mu.Lock()
+			_, _ = db.Exec("DELETE FROM telemetry_logs WHERE epoch > 0 AND epoch < ?", float64(time.Now().Add(-72*time.Hour).Unix()))
+			db.mu.Unlock()
+			_, _ = db.Exec("PRAGMA wal_checkpoint(PASSIVE)")
+		}
+	}()
 }
 
 func (db *DB) initSchema() error {
@@ -372,6 +389,9 @@ func (db *DB) initSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_energy_history_time ON energy_history(timestamp);
 	CREATE INDEX IF NOT EXISTS idx_energy_history_node ON energy_history(node_id);
 	CREATE INDEX IF NOT EXISTS idx_energy_history_node_time ON energy_history(node_id, timestamp);
+	CREATE INDEX IF NOT EXISTS idx_telemetry_logs_epoch ON telemetry_logs(epoch);
+	CREATE INDEX IF NOT EXISTS idx_telemetry_logs_node ON telemetry_logs(node_id);
+	CREATE INDEX IF NOT EXISTS idx_system_events_time ON system_events(timestamp);
 
 	CREATE TABLE IF NOT EXISTS energy_settings (
 		key TEXT PRIMARY KEY,

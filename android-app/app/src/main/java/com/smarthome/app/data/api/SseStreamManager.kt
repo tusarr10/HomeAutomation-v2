@@ -1,13 +1,9 @@
 package com.smarthome.app.data.api
 
 import android.util.Log
-import com.smarthome.app.data.model.BreakerTelemetryEvent
-import com.smarthome.app.data.model.NodeStatusEvent
-import com.smarthome.app.data.model.PinUpdateEvent
-import com.smarthome.app.data.model.SensorTelemetryEvent
+import com.smarthome.app.data.model.*
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.Json
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.sse.EventSource
@@ -19,37 +15,45 @@ class SseStreamManager(private val networkClient: NetworkClient) {
 
     private val tag = "SseStreamManager"
     private var eventSource: EventSource? = null
+    @Volatile
     private var isRunning = false
+    private var reconnectJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     var onPinUpdate: ((PinUpdateEvent) -> Unit)? = null
     var onNodeStatus: ((NodeStatusEvent) -> Unit)? = null
     var onBreakerTelemetry: ((BreakerTelemetryEvent) -> Unit)? = null
+    var onTelemetryUpdate: ((TelemetryUpdateEvent) -> Unit)? = null
+    var onRelaySync: ((RelaySyncEvent) -> Unit)? = null
     var onSensorTelemetry: ((SensorTelemetryEvent) -> Unit)? = null
+    var onServerNotification: ((ServerNotificationEvent) -> Unit)? = null
+    var onHierarchyUpdated: ((String) -> Unit)? = null
     var onConnectionChanged: ((Boolean) -> Unit)? = null
 
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
+        coerceInputValues = true
     }
 
-    private val sseClient: OkHttpClient = networkClient.okHttpClient.newBuilder()
-        .readTimeout(0, TimeUnit.MILLISECONDS) // Indefinite read for SSE stream
-        .build()
-
+    @Synchronized
     fun start() {
         if (isRunning) return
         isRunning = true
         connect()
     }
 
+    @Synchronized
     fun stop() {
         isRunning = false
+        reconnectJob?.cancel()
+        reconnectJob = null
         eventSource?.cancel()
         eventSource = null
         onConnectionChanged?.invoke(false)
     }
 
+    @Synchronized
     fun restart() {
         stop()
         start()
@@ -57,11 +61,14 @@ class SseStreamManager(private val networkClient: NetworkClient) {
 
     private fun connect() {
         if (!isRunning) return
+        eventSource?.cancel()
+        eventSource = null
 
         val streamUrl = "${networkClient.getBaseUrl()}/api/v1/mobile/stream"
         val requestBuilder = Request.Builder()
             .url(streamUrl)
             .header("Accept", "text/event-stream")
+            .header("Cache-Control", "no-cache")
 
         val token = networkClient.getToken()
         if (token.isNotBlank()) {
@@ -70,7 +77,7 @@ class SseStreamManager(private val networkClient: NetworkClient) {
         }
 
         val request = requestBuilder.build()
-        val factory = EventSources.createFactory(sseClient)
+        val factory = EventSources.createFactory(networkClient.sseOkHttpClient)
 
         eventSource = factory.newEventSource(request, object : EventSourceListener() {
             override fun onOpen(eventSource: EventSource, response: Response) {
@@ -82,7 +89,10 @@ class SseStreamManager(private val networkClient: NetworkClient) {
                 scope.launch {
                     try {
                         when (type) {
-                            "pin_update" -> {
+                            "connected" -> {
+                                onConnectionChanged?.invoke(true)
+                            }
+                            "pin_update", "relay_state_confirmed" -> {
                                 val event = json.decodeFromString<PinUpdateEvent>(data)
                                 onPinUpdate?.invoke(event)
                             }
@@ -90,16 +100,33 @@ class SseStreamManager(private val networkClient: NetworkClient) {
                                 val event = json.decodeFromString<NodeStatusEvent>(data)
                                 onNodeStatus?.invoke(event)
                             }
-                            "breaker_telemetry" -> {
+                            "breaker_telemetry", "breaker_update" -> {
                                 val event = json.decodeFromString<BreakerTelemetryEvent>(data)
                                 onBreakerTelemetry?.invoke(event)
                             }
-                            "sensor_update" -> {
+                            "telemetry_update" -> {
+                                val event = json.decodeFromString<TelemetryUpdateEvent>(data)
+                                onTelemetryUpdate?.invoke(event)
+                            }
+                            "relay_sync" -> {
+                                val event = json.decodeFromString<RelaySyncEvent>(data)
+                                onRelaySync?.invoke(event)
+                            }
+                            "sensor_update", "sensor_event" -> {
                                 val event = json.decodeFromString<SensorTelemetryEvent>(data)
                                 onSensorTelemetry?.invoke(event)
                             }
+                            "notification" -> {
+                                val event = json.decodeFromString<ServerNotificationEvent>(data)
+                                onServerNotification?.invoke(event)
+                            }
+                            "fleet_update", "config_updated", "config_synced",
+                            "node_updated", "node_added", "node_deleted", "node_restored",
+                            "room_updated", "home_updated" -> {
+                                onHierarchyUpdated?.invoke(type ?: "fleet_update")
+                            }
                             else -> {
-                                Log.v(tag, "Unhandled SSE event type: $type, data: $data")
+                                Log.v(tag, "SSE event [$type]: $data")
                             }
                         }
                     } catch (e: Exception) {
@@ -124,7 +151,8 @@ class SseStreamManager(private val networkClient: NetworkClient) {
 
     private fun scheduleReconnect() {
         if (!isRunning) return
-        scope.launch {
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
             delay(3000)
             if (isRunning) {
                 Log.d(tag, "Attempting SSE reconnection...")

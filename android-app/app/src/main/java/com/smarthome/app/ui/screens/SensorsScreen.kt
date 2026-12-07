@@ -8,9 +8,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
+import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -28,6 +26,7 @@ import com.smarthome.app.viewmodel.HomeViewModel
 @Composable
 fun SensorsScreen(
     viewModel: HomeViewModel,
+    onNavigateBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val bootstrap by viewModel.bootstrapState.collectAsState()
@@ -38,29 +37,43 @@ fun SensorsScreen(
         modifier = modifier
             .fillMaxSize()
             .background(BgDark)
-            .padding(16.dp),
+            .padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
-        contentPadding = PaddingValues(bottom = 90.dp)
+        contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp)
     ) {
         item {
-            Text(
-                text = "Sensors & Telemetry",
-                style = MaterialTheme.typography.headlineMedium,
-                color = TextPrimary
-            )
-            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onNavigateBack) {
+                        Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = TextPrimary)
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Sensors & Telemetry",
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary
+                    )
+                }
+                IconButton(onClick = { viewModel.refresh() }) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = TextSecondary)
+                }
+            }
         }
 
-        // Fleet Nodes Summary
         item {
             Text(
-                text = "Fleet Node Hardware (${nodes.count { it.isOnline }}/${nodes.size} Online)",
+                text = "Fleet Node Hardware (${nodes.count { it.resolvedOnline }}/${nodes.size} Online)",
                 style = MaterialTheme.typography.titleMedium,
                 color = TextSecondary
             )
         }
 
-        items(nodes, key = { it.nodeId }) { node ->
+        items(nodes, key = { it.resolvedNodeId }) { node ->
             GlassCard(
                 modifier = Modifier.fillMaxWidth(),
                 contentPadding = PaddingValues(14.dp)
@@ -72,23 +85,24 @@ fun SensorsScreen(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
                         Box(
                             modifier = Modifier
                                 .size(10.dp)
                                 .clip(CircleShape)
-                                .background(if (node.isOnline) BrandGreen else BrandRed)
+                                .background(if (node.resolvedOnline) BrandGreen else BrandRed)
                         )
                         Column {
                             Text(
-                                text = node.name.ifBlank { node.nodeId },
+                                text = node.resolvedName,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = TextPrimary
                             )
                             Text(
-                                text = "IP: ${node.ip} • Free Heap: ${node.freeHeap / 1024} KB",
+                                text = "${node.resolvedIp} • ${node.resolvedRoom} • Heap: ${node.resolvedHeap / 1024} KB",
                                 fontSize = 12.sp,
                                 color = TextSecondary
                             )
@@ -113,9 +127,9 @@ fun SensorsScreen(
         }
 
         item {
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Sensors & Environmental Inputs",
+                text = "Live Sensors (${sensors.size})",
                 style = MaterialTheme.typography.titleMedium,
                 color = TextSecondary
             )
@@ -147,11 +161,11 @@ fun SensorsScreen(
                 }
             }
         } else {
-            items(sensors, key = { it.id.ifBlank { "${it.nodeId}_${it.type}" } }) { sensor ->
-                val sensorIcon: ImageVector = when (sensor.type.lowercase()) {
-                    "motion", "pir" -> Icons.Default.DirectionsRun
-                    "door", "window" -> Icons.Default.MeetingRoom
-                    "ac_voltage", "voltage" -> Icons.Default.ElectricMeter
+            items(sensors, key = { it.id.ifBlank { "${it.nodeId}_${it.resolvedType}" } }) { sensor ->
+                val sensorIcon: ImageVector = when (sensor.resolvedType.lowercase()) {
+                    "motion", "pir", "pir_motion" -> Icons.Default.DirectionsRun
+                    "door", "window", "door_sensor" -> Icons.Default.MeetingRoom
+                    "ac_voltage", "voltage", "ac_rms", "adc" -> Icons.Default.ElectricMeter
                     else -> Icons.Default.Sensors
                 }
 
@@ -166,7 +180,8 @@ fun SensorsScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Box(
                                 modifier = Modifier
@@ -178,7 +193,7 @@ fun SensorsScreen(
                                 Icon(
                                     imageVector = sensorIcon,
                                     contentDescription = null,
-                                    tint = BrandBlue,
+                                    tint = BrandBlueLight,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
@@ -190,7 +205,7 @@ fun SensorsScreen(
                                     color = TextPrimary
                                 )
                                 Text(
-                                    text = "${sensor.room} • ${sensor.nodeId}",
+                                    text = "${sensor.room} • ${sensor.nodeName ?: sensor.nodeId}",
                                     fontSize = 12.sp,
                                     color = TextSecondary
                                 )
@@ -198,7 +213,7 @@ fun SensorsScreen(
                         }
 
                         Text(
-                            text = "${sensor.value} ${sensor.unit}",
+                            text = "${sensor.value} ${sensor.unit}".trim(),
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
                             color = BrandGreen

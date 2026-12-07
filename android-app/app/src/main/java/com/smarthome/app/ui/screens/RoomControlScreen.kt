@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,17 +34,15 @@ fun RoomControlScreen(
     roomName: String,
     viewModel: HomeViewModel,
     onNavigateBack: () -> Unit,
+    onNavigateToNodeDetail: (String) -> Unit,
     onNavigateToFloorPlan: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val bootstrap by viewModel.bootstrapState.collectAsState()
     val haptic = LocalHapticFeedback.current
 
-    // Real relays filtered for this room
-    val roomRelays = bootstrap.relays.filter {
-        it.room.equals(roomName, ignoreCase = true)
-    }
-
+    val roomRelays = bootstrap.relays.filter { it.room.equals(roomName, ignoreCase = true) }
+    val roomNodes = bootstrap.nodes.filter { it.resolvedRoom.equals(roomName, ignoreCase = true) }
     val activeCount = roomRelays.count { it.state }
 
     LazyColumn(
@@ -52,9 +51,9 @@ fun RoomControlScreen(
             .background(BgDark)
             .padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
-        contentPadding = PaddingValues(top = 16.dp, bottom = 90.dp)
+        contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp)
     ) {
-        // 1. Top Header with Back, Room Title & Edit
+        // 1. Top Header
         item {
             Row(
                 modifier = Modifier
@@ -68,11 +67,7 @@ fun RoomControlScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     IconButton(onClick = onNavigateBack) {
-                        Icon(
-                            imageVector = Icons.Default.ArrowBack,
-                            contentDescription = "Back",
-                            tint = TextPrimary
-                        )
+                        Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = TextPrimary)
                     }
 
                     Column {
@@ -83,38 +78,25 @@ fun RoomControlScreen(
                             color = TextPrimary
                         )
                         Text(
-                            text = "${roomRelays.size} Connected Devices",
+                            text = "${roomNodes.size} Assigned Nodes • ${roomRelays.size} Relays",
                             fontSize = 12.sp,
                             color = TextSecondary
                         )
                     }
                 }
-
-                IconButton(onClick = {}) {
-                    Icon(
-                        imageVector = Icons.Default.Edit,
-                        contentDescription = "Edit",
-                        tint = TextSecondary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
             }
         }
 
-        // 2. Realistic Hero Room Interior Banner
+        // 2. Hero Room Banner
         item {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(150.dp)
+                    .height(140.dp)
                     .clip(RoundedCornerShape(24.dp))
                     .background(
                         Brush.horizontalGradient(
-                            listOf(
-                                Color(0xFF1E293B),
-                                Color(0xFF0F172A),
-                                Color(0xFF1A1F2C)
-                            )
+                            listOf(Color(0xFF1E293B), Color(0xFF0F172A), Color(0xFF1A1F2C))
                         )
                     )
             ) {
@@ -146,32 +128,26 @@ fun RoomControlScreen(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "$activeCount of ${roomRelays.size} Active",
+                            text = "$activeCount of ${roomRelays.size} Relays Active",
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
                             color = TextPrimary
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Real-time edge control",
+                            text = "Tap any node below to configure",
                             fontSize = 12.sp,
                             color = TextSecondary
                         )
                     }
 
-                    // Floor Plan Button on Banner
                     Button(
                         onClick = { onNavigateToFloorPlan(roomName) },
                         colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
                         shape = RoundedCornerShape(14.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Layers,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp)
-                        )
+                        Icon(Icons.Default.Layers, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("2D Map", fontSize = 12.sp, color = Color.White, fontWeight = FontWeight.Bold)
                     }
@@ -179,7 +155,64 @@ fun RoomControlScreen(
             }
         }
 
-        // 3. Devices Subheader with All ON / All OFF buttons
+        // 3. Assigned Hardware Nodes in this Room (Tappable to Configure!)
+        if (roomNodes.isNotEmpty()) {
+            item {
+                Text(
+                    text = "Assigned Hardware Nodes (${roomNodes.size})",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextSecondary
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    items(roomNodes, key = { it.resolvedNodeId }) { node ->
+                        GlassCard(
+                            modifier = Modifier
+                                .width(205.dp)
+                                .clickable { onNavigateToNodeDetail(node.resolvedNodeId) },
+                            borderColor = if (node.resolvedOnline) BrandGreen.copy(alpha = 0.45f) else CardBorder.copy(alpha = 0.4f),
+                            backgroundColor = SurfaceDark,
+                            contentPadding = PaddingValues(12.dp)
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = node.resolvedName,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TextPrimary,
+                                        maxLines = 1
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(if (node.resolvedOnline) BrandGreen else TextMuted)
+                                    )
+                                }
+                                Text(
+                                    text = node.resolvedIp.ifBlank { node.resolvedNodeId },
+                                    fontSize = 11.sp,
+                                    color = BrandCyan
+                                )
+                                Text(
+                                    text = "Tap to configure node →",
+                                    fontSize = 10.sp,
+                                    color = BrandBlueLight
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Relays Subheader with All ON / All OFF
         item {
             Row(
                 modifier = Modifier
@@ -189,7 +222,7 @@ fun RoomControlScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Devices (${roomRelays.size})",
+                    text = "Appliances & Relays (${roomRelays.size})",
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     color = TextPrimary
@@ -207,12 +240,7 @@ fun RoomControlScreen(
                                 }
                                 .padding(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            Text(
-                                text = "All ON",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = BrandGreen
-                            )
+                            Text("All ON", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = BrandGreen)
                         }
 
                         Box(
@@ -225,12 +253,7 @@ fun RoomControlScreen(
                                 }
                                 .padding(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            Text(
-                                text = "All OFF",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = BrandRed
-                            )
+                            Text("All OFF", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = BrandRed)
                         }
                     }
                 }
@@ -239,30 +262,14 @@ fun RoomControlScreen(
 
         if (roomRelays.isEmpty()) {
             item {
-                GlassCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(24.dp)
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ToggleOff,
-                            contentDescription = null,
-                            tint = TextMuted,
-                            modifier = Modifier.size(36.dp)
-                        )
+                GlassCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(24.dp)) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.ToggleOff, contentDescription = null, tint = TextMuted, modifier = Modifier.size(36.dp))
                         Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = "No Relays Assigned to $roomName",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TextPrimary
-                        )
+                        Text("No Relays Assigned to $roomName", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Assign relay channels to this room in the web dashboard or database.",
+                            text = "Tap any assigned node above or open Devices → Configure to assign relay channels to $roomName.",
                             fontSize = 12.sp,
                             color = TextSecondary
                         )
@@ -270,7 +277,6 @@ fun RoomControlScreen(
                 }
             }
         } else {
-            // 4. List of Real Server Appliances in this room
             items(roomRelays, key = { "${it.nodeId}_${it.channelId}" }) { relay ->
                 val iconVector: ImageVector = when (relay.deviceType.lowercase()) {
                     "fan" -> Icons.Default.ModeFanOff
@@ -293,7 +299,8 @@ fun RoomControlScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Box(
                                 modifier = Modifier
@@ -311,15 +318,10 @@ fun RoomControlScreen(
                             }
 
                             Column {
-                                Text(
-                                    text = relay.name,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = TextPrimary
-                                )
+                                Text(relay.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = "GPIO ${relay.gpioPin} • ${relay.nodeName ?: relay.nodeId}",
+                                    text = "GPIO ${relay.gpioPin} • ${relay.nodeIp ?: relay.nodeName ?: relay.nodeId}",
                                     fontSize = 12.sp,
                                     color = TextMuted
                                 )

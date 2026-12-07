@@ -91,16 +91,19 @@ func getClientIP(r *http.Request) string {
 }
 
 type Router struct {
-	cfg       *config.Config
-	sm        *state.StateManager
-	auth      *auth.Authenticator
-	hub       *websocket.Hub
-	syncer    *syncer.CentralSyncer
-	spool     *queue.EventSpool
-	database  *db.DB
-	limiter   *IPRateLimiter
-	startTime time.Time
-	webDir    string
+	cfg        *config.Config
+	sm         *state.StateManager
+	auth       *auth.Authenticator
+	hub        *websocket.Hub
+	syncer     *syncer.CentralSyncer
+	spool      *queue.EventSpool
+	database   *db.DB
+	limiter    *IPRateLimiter
+	startTime  time.Time
+	webDir     string
+	sseMu      sync.RWMutex
+	sseClients map[chan string]struct{}
+	pollHTTP   *http.Client
 }
 
 func NewRouter(
@@ -114,17 +117,49 @@ func NewRouter(
 	database *db.DB,
 ) *Router {
 	rt := &Router{
-		cfg:       cfg,
-		sm:        sm,
-		auth:      auth,
-		hub:       hub,
-		syncer:    syncer,
-		spool:     spool,
-		database:  database,
-		limiter:   NewIPRateLimiter(10, 1*time.Minute), // 10 attempts per minute
-		startTime: time.Now(),
-		webDir:    webDir,
+		cfg:        cfg,
+		sm:         sm,
+		auth:       auth,
+		hub:        hub,
+		syncer:     syncer,
+		spool:      spool,
+		database:   database,
+		limiter:    NewIPRateLimiter(10, 1*time.Minute), // 10 attempts per minute
+		startTime:  time.Now(),
+		webDir:     webDir,
+		sseClients: make(map[chan string]struct{}),
+		pollHTTP: &http.Client{
+			Timeout: 2500 * time.Millisecond,
+			Transport: &http.Transport{
+				MaxIdleConns:        16,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     20 * time.Second,
+			},
+		},
 	}
+
+	// Single shared SSE listener so JSON serialization runs once per event and zero bytes when idle.
+	sm.AddListener(func(eventType string, data interface{}) {
+		rt.sseMu.RLock()
+		n := len(rt.sseClients)
+		rt.sseMu.RUnlock()
+		if n == 0 {
+			return
+		}
+		b, err := json.Marshal(data)
+		if err != nil {
+			return
+		}
+		msg := "event: " + eventType + "\ndata: " + string(b) + "\n\n"
+		rt.sseMu.RLock()
+		for ch := range rt.sseClients {
+			select {
+			case ch <- msg:
+			default:
+			}
+		}
+		rt.sseMu.RUnlock()
+	})
 
 	// Start background energy consumption sampler
 	if database != nil {
@@ -247,14 +282,20 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 	if path == "/api/v1/health" && r.Method == http.MethodGet {
 		var m runtime.MemStats
 		runtime.ReadMemStats(&m)
+		rt.sseMu.RLock()
+		sseCount := len(rt.sseClients)
+		rt.sseMu.RUnlock()
 
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"status":    "healthy",
 			"uptimeSec": int64(time.Since(rt.startTime).Seconds()),
 			"memory": map[string]interface{}{
-				"allocMb":    fmt.Sprintf("%.2f MB", float64(m.Alloc)/1024/1024),
-				"sysMb":      fmt.Sprintf("%.2f MB", float64(m.Sys)/1024/1024),
-				"goroutines": runtime.NumGoroutine(),
+				"allocMb":     fmt.Sprintf("%.2f MB", float64(m.Alloc)/1024/1024),
+				"heapInuseMb": fmt.Sprintf("%.2f MB", float64(m.HeapInuse)/1024/1024),
+				"sysMb":       fmt.Sprintf("%.2f MB", float64(m.Sys)/1024/1024),
+				"goroutines":  runtime.NumGoroutine(),
+				"sseClients":  sseCount,
+				"wsClients":   rt.hub.ClientCount(),
 			},
 			"centralOnline": rt.syncer.IsCentralOnline(),
 		})
@@ -471,16 +512,78 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 	if path == "/api/v1/mobile/bootstrap" && r.Method == http.MethodGet {
 		allNodes := rt.sm.GetAllNodes()
-		nodeSummaries := make([]map[string]interface{}, 0, len(allNodes))
+		liveByID := make(map[string]*state.Node, len(allNodes))
 		for _, n := range allNodes {
-			nodeSummaries = append(nodeSummaries, map[string]interface{}{
-				"nodeId":   n.NodeID,
-				"name":     n.NodeName,
-				"ip":       n.IP,
-				"rssi":     n.RSSI,
-				"isOnline": n.IsOnline,
-				"freeHeap": n.FreeHeap,
-			})
+			liveByID[n.NodeID] = n
+		}
+
+		var nodesPayload interface{}
+		if rt.database != nil {
+			if dbNodes, err := rt.database.GetAllNodes(); err == nil && len(dbNodes) > 0 {
+				for i := range dbNodes {
+					if ln, ok := liveByID[dbNodes[i].NodeID]; ok {
+						dbNodes[i].IsOnline = ln.IsOnline
+						dbNodes[i].IsOnlineCamel = ln.IsOnline
+						if ln.IsOnline {
+							dbNodes[i].Status = "Online"
+						} else {
+							dbNodes[i].Status = "Offline"
+						}
+						if ln.RSSI != 0 {
+							dbNodes[i].RSSI = ln.RSSI
+						}
+						if ln.FreeHeap > 0 {
+							dbNodes[i].FreeHeap = ln.FreeHeap
+							dbNodes[i].Heap = ln.FreeHeap
+						}
+						if ln.UptimeSec > 0 {
+							dbNodes[i].UptimeSec = ln.UptimeSec
+							dbNodes[i].Uptime = ln.UptimeSec
+						}
+					}
+				}
+				nodesPayload = dbNodes
+			}
+		}
+		if nodesPayload == nil {
+			nodeSummaries := make([]map[string]interface{}, 0, len(allNodes))
+			for _, n := range allNodes {
+				item := map[string]interface{}{
+					"nodeId":          n.NodeID,
+					"name":            n.NodeName,
+					"ip":              n.IP,
+					"mac":             n.MAC,
+					"rssi":            n.RSSI,
+					"isOnline":        n.IsOnline,
+					"freeHeap":        n.FreeHeap,
+					"uptimeSec":       n.UptimeSec,
+					"firmwareVersion": n.FirmwareVersion,
+					"room":            n.Room,
+					"room_name":       n.Room,
+				}
+				if n.RoomID != nil {
+					item["room_id"] = *n.RoomID
+				}
+				if n.HomeID != nil {
+					item["home_id"] = *n.HomeID
+				}
+				nodeSummaries = append(nodeSummaries, item)
+			}
+			nodesPayload = nodeSummaries
+		}
+
+		var homesPayload interface{} = rt.sm.GetHomes()
+		if rt.database != nil {
+			if dbHomes, err := rt.database.GetAllHomes(); err == nil && len(dbHomes) > 0 {
+				homesPayload = dbHomes
+			}
+		}
+
+		var roomsPayload interface{} = rt.sm.GetRooms("")
+		if rt.database != nil {
+			if dbRooms, err := rt.database.GetRoomsByHome(0); err == nil {
+				roomsPayload = dbRooms
+			}
 		}
 
 		breaker := rt.sm.GetBreaker()
@@ -489,9 +592,9 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 			"success":       true,
 			"serverTime":    time.Now().Unix(),
 			"centralOnline": rt.syncer.IsCentralOnline(),
-			"homes":         rt.sm.GetHomes(),
-			"rooms":         rt.sm.GetRooms(""),
-			"nodes":         nodeSummaries,
+			"homes":         homesPayload,
+			"rooms":         roomsPayload,
+			"nodes":         nodesPayload,
 			"relays":        rt.sm.GetAllRelays("", "", nil),
 			"sensors":       rt.sm.GetAllSensors(),
 			"breaker": map[string]interface{}{
@@ -606,16 +709,14 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 
 		eventChan := make(chan string, 16)
-		listener := func(eventType string, data interface{}) {
-			b, err := json.Marshal(data)
-			if err == nil {
-				select {
-				case eventChan <- fmt.Sprintf("event: %s\ndata: %s\n\n", eventType, string(b)):
-				default:
-				}
-			}
-		}
-		rt.sm.AddListener(listener)
+		rt.sseMu.Lock()
+		rt.sseClients[eventChan] = struct{}{}
+		rt.sseMu.Unlock()
+		defer func() {
+			rt.sseMu.Lock()
+			delete(rt.sseClients, eventChan)
+			rt.sseMu.Unlock()
+		}()
 
 		fmt.Fprintf(w, "event: connected\ndata: {\"status\":\"connected\",\"centralOnline\":%v}\n\n", rt.syncer.IsCentralOnline())
 		flusher.Flush()
@@ -693,20 +794,20 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		rooms := rt.sm.GetRooms("")
 		allRelays := rt.sm.GetAllRelays("", "", nil)
 		type RoomAggregate struct {
-			ID      string                   `json:"id"`
-			HomeID  string                   `json:"home_id"`
-			Name    string                   `json:"name"`
-			Icon    string                   `json:"icon"`
-			Relays  []map[string]interface{} `json:"relays"`
-			Sensors []state.Sensor           `json:"sensors"`
+			ID      string               `json:"id"`
+			HomeID  string               `json:"home_id"`
+			Name    string               `json:"name"`
+			Icon    string               `json:"icon"`
+			Relays  []state.RelaySummary `json:"relays"`
+			Sensors []state.Sensor       `json:"sensors"`
 		}
 
 		result := make([]RoomAggregate, 0, len(rooms))
 		for _, rm := range rooms {
-			var rRelays []map[string]interface{}
-			for _, r := range allRelays {
-				if rRoom, ok := r["room"].(string); ok && rRoom == rm.Name {
-					rRelays = append(rRelays, r)
+			var rRelays []state.RelaySummary
+			for _, rel := range allRelays {
+				if rel.Room == rm.Name {
+					rRelays = append(rRelays, rel)
 				}
 			}
 			result = append(result, RoomAggregate{
@@ -1087,13 +1188,14 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 	if (path == "/api/v1/relays/sync" || path == "/api/relays/sync") && r.Method == http.MethodPost {
 		total, synced := rt.PollAllNodes()
+		relays := rt.sm.GetAllRelays("", "", nil)
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"status":      "ok",
 			"success":     true,
 			"syncedNodes": synced,
 			"totalNodes":  total,
-			"relaysCount": len(rt.sm.GetAllRelays("", "", nil)),
-			"relays":      rt.sm.GetAllRelays("", "", nil),
+			"relaysCount": len(relays),
+			"relays":      relays,
 			"message":     fmt.Sprintf("Synchronized %d online hardware node(s) from hardware", synced),
 		})
 		return
@@ -1815,6 +1917,8 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		if rt.syncer != nil {
 			_ = rt.sm.SaveConfigCache(filepath.Join(rt.cfg.Storage.DataDir, "config_cache.json"))
 		}
+		rt.sm.EmitLiveEvent("room_updated", map[string]interface{}{"action": "devices_assigned", "roomId": roomID, "nodeId": req.NodeID})
+		rt.sm.EmitLiveEvent("fleet_update", map[string]interface{}{"reason": "room_assign_devices", "roomId": roomID, "nodeId": req.NodeID})
 		sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": "Devices successfully assigned"})
 		return
 	}
@@ -2051,6 +2155,8 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		if rt.syncer != nil {
 			_ = rt.sm.SaveConfigCache(filepath.Join(rt.cfg.Storage.DataDir, "config_cache.json"))
 		}
+		rt.sm.EmitLiveEvent("node_added", map[string]interface{}{"nodeId": registeredID, "name": req.Name, "room": req.Room})
+		rt.sm.EmitLiveEvent("fleet_update", map[string]interface{}{"reason": "node_added", "nodeId": registeredID, "room": req.Room})
 
 		msg := fmt.Sprintf("Device '%s' successfully added to fleet", req.Name)
 		if probedSuccessfully {
@@ -2341,6 +2447,7 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 
+				rt.sm.EmitLiveEvent("fleet_update", map[string]interface{}{"reason": "pins_synced", "nodeId": nodeID})
 				sendJSON(w, http.StatusOK, map[string]interface{}{
 					"status":   "ok",
 					"success":  true,
@@ -2387,6 +2494,9 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				ok := rt.sm.DeleteRelay(nodeID, chID)
+				if ok {
+					rt.sm.EmitLiveEvent("fleet_update", map[string]interface{}{"reason": "pin_deleted", "nodeId": nodeID, "channelId": chID})
+				}
 				sendJSON(w, http.StatusOK, map[string]interface{}{
 					"status":  "ok",
 					"success": ok,
@@ -3363,7 +3473,10 @@ func (rt *Router) PollSingleNode(node *state.Node) error {
 		return errors.New("invalid or empty node IP")
 	}
 
-	client := &http.Client{Timeout: 2500 * time.Millisecond}
+	client := rt.pollHTTP
+	if client == nil {
+		client = &http.Client{Timeout: 2500 * time.Millisecond}
+	}
 	u, p := rt.getNodeAuth(node)
 
 	type httpResult struct {

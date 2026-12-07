@@ -23,6 +23,7 @@ async function loadNotifications() {
 
     // Apply filter
     const filtered = notifs.filter(n => {
+      if (currentNotifFilter === 'breaker') return n.category === 'BREAKER' || n.category === 'POWER' || (n.title && /breaker|power|leakage|voltage|fault|alarm/i.test(n.title));
       if (currentNotifFilter === 'pins') return n.category === 'PIN' || (n.title && n.title.includes('Pin'));
       if (currentNotifFilter === 'nodes') return n.category === 'NODE' || (n.title && n.title.includes('Node') && !n.title.includes('Reboot'));
       if (currentNotifFilter === 'restarts') return n.category === 'RESTART' || (n.title && (n.title.includes('Reboot') || n.title.includes('Restart')));
@@ -35,7 +36,7 @@ async function loadNotifications() {
         <div>
           <h2 style="font-size: 18px; font-weight: 600;">Fleet Notifications & Status Alerts</h2>
           <div style="font-size: 13px; color: var(--text-secondary); margin-top: 2px;">
-            Showing ${filtered.length} of ${notifs.length} events (Pin ON/OFF, Node Status, Restarts)
+            Showing ${filtered.length} of ${notifs.length} events (Breaker Faults & Power Loss, Pin ON/OFF, Node Status)
           </div>
         </div>
         <div style="display: flex; gap: 10px;">
@@ -46,6 +47,7 @@ async function loadNotifications() {
 
       <div class="filter-pills">
         <button class="filter-btn ${currentNotifFilter === 'all' ? 'active' : ''}" onclick="setNotifFilter('all')">All Alerts (${notifs.length})</button>
+        <button class="filter-btn ${currentNotifFilter === 'breaker' ? 'active' : ''}" onclick="setNotifFilter('breaker')">🚨 Breaker / Power</button>
         <button class="filter-btn ${currentNotifFilter === 'pins' ? 'active' : ''}" onclick="setNotifFilter('pins')">⚡ Pin Status</button>
         <button class="filter-btn ${currentNotifFilter === 'nodes' ? 'active' : ''}" onclick="setNotifFilter('nodes')">🟢 Node Online/Offline</button>
         <button class="filter-btn ${currentNotifFilter === 'restarts' ? 'active' : ''}" onclick="setNotifFilter('restarts')">🔄 Node Restarts</button>
@@ -57,17 +59,25 @@ async function loadNotifications() {
         ${filtered.map(n => {
           let icon = '🔔';
           let borderClass = 'toast-info';
-          if (n.category === 'PIN' || (n.title && n.title.includes('Pin'))) {
+          const sevUpper = (n.severity || 'INFO').toUpperCase();
+          if (n.category === 'BREAKER' || n.category === 'POWER' || (n.title && /breaker|power|leakage|voltage|fault|alarm/i.test(n.title))) {
+            icon = sevUpper === 'ERROR' ? '🚨' : (sevUpper === 'SUCCESS' ? '⚡' : '⚠️');
+            borderClass = sevUpper === 'ERROR' ? 'toast-danger' : (sevUpper === 'SUCCESS' ? 'toast-success' : 'toast-warning');
+          } else if (n.category === 'PIN' || (n.title && n.title.includes('Pin'))) {
             icon = n.title.includes('ON') ? '⚡' : '⚪';
             borderClass = n.title.includes('ON') ? 'toast-success' : 'toast-info';
           } else if (n.category === 'NODE' || (n.title && n.title.includes('Node'))) {
             icon = n.title.includes('Online') ? '🟢' : '🔴';
-            borderClass = n.title.includes('Online') ? 'toast-success' : 'toast-danger';
+            borderClass = n.title.includes('Online') ? 'toast-success' : (sevUpper === 'ERROR' ? 'toast-danger' : 'toast-warning');
           } else if (n.category === 'RESTART' || (n.title && (n.title.includes('Reboot') || n.title.includes('Restart')))) {
             icon = '🔄';
             borderClass = 'toast-warning';
+          } else if (sevUpper === 'SUCCESS') {
+            icon = '✅';
+            borderClass = 'toast-success';
           }
           const borderColor = borderClass === 'toast-success' ? 'var(--accent-green)' : borderClass === 'toast-danger' ? 'var(--accent-red)' : borderClass === 'toast-warning' ? 'var(--accent-amber)' : 'var(--accent-blue)';
+          const tsRaw = n.timestamp || n.createdAt;
           return `
             <div class="node-card" style="border-left: 4px solid ${borderColor};">
               <div class="card-header">
@@ -77,12 +87,12 @@ async function loadNotifications() {
                 </div>
                 <div style="display: flex; align-items: center; gap: 6px;">
                   <span class="status-badge ${borderClass === 'toast-success' ? 'badge-online' : borderClass === 'toast-danger' ? 'badge-offline' : 'badge-sync'}">${escapeHtml(n.severity || 'INFO')}</span>
-                  <button onclick="dismissNotification(${n.id})" title="Delete" style="background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 16px; padding: 2px 6px;">&times;</button>
+                  <button onclick="dismissNotification('${escapeHtml(String(n.id))}')" title="Delete" style="background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 16px; padding: 2px 6px;">&times;</button>
                 </div>
               </div>
               <p style="font-size: 13.5px; color: var(--text-secondary); margin: 10px 0; line-height: 1.5;">${escapeHtml(n.message)}</p>
               <div style="font-size: 11px; color: var(--text-muted); display: flex; justify-content: space-between;">
-                <span>${n.timestamp ? new Date(n.timestamp).toLocaleString() : 'Just now'}</span>
+                <span>${tsRaw ? new Date(tsRaw).toLocaleString() : 'Just now'}</span>
                 <span>Category: <strong>${escapeHtml(n.category || 'SYSTEM')}</strong></span>
               </div>
             </div>

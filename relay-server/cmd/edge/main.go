@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 	"time"
 	_ "time/tzdata"
@@ -25,6 +26,10 @@ import (
 )
 
 func main() {
+	// Embedded OpenWrt RAM guardrails: run GC earlier and return freed heap aggressively under 36 MiB soft cap.
+	debug.SetGCPercent(40)
+	debug.SetMemoryLimit(36 * 1024 * 1024)
+
 	// Initialize local timezone (embedded tzdata ensures Asia/Kolkata / IST works on OpenWrt without host zoneinfo)
 	loc, err := time.LoadLocation("Asia/Kolkata")
 	if err == nil {
@@ -107,8 +112,10 @@ func main() {
 	httpRouter.StartHardwarePoller()
 
 	httpServer := &http.Server{
-		Addr:    cfg.Server.HTTPListen,
-		Handler: httpRouter,
+		Addr:              cfg.Server.HTTPListen,
+		Handler:           httpRouter,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       30 * time.Second,
 	}
 
 	go func() {
@@ -122,8 +129,10 @@ func main() {
 	if cfg.Server.HTTPSListen != "" && cfg.Server.TLSCertFile != "" && cfg.Server.TLSKeyFile != "" {
 		if _, errCert := os.Stat(cfg.Server.TLSCertFile); errCert == nil {
 			httpsServer := &http.Server{
-				Addr:    cfg.Server.HTTPSListen,
-				Handler: httpRouter,
+				Addr:              cfg.Server.HTTPSListen,
+				Handler:           httpRouter,
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       30 * time.Second,
 			}
 			go func() {
 				log.Printf("[HTTPS API] Listening on https://%s (TLS Active)", cfg.Server.HTTPSListen)

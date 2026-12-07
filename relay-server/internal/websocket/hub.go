@@ -71,13 +71,25 @@ func (h *Hub) run() {
 	}
 }
 
+func (h *Hub) ClientCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.clients)
+}
+
 func (h *Hub) BroadcastEvent(eventType string, data interface{}) {
+	if h.ClientCount() == 0 {
+		return
+	}
 	payload, err := json.Marshal(map[string]interface{}{
 		"type": eventType,
 		"data": data,
 	})
 	if err == nil {
-		h.broadcast <- payload
+		select {
+		case h.broadcast <- payload:
+		default:
+		}
 	}
 }
 

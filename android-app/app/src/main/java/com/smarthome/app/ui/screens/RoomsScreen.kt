@@ -3,10 +3,11 @@ package com.smarthome.app.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -19,6 +20,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.smarthome.app.data.model.HomeModel
+import com.smarthome.app.data.model.RelayAssignmentItem
 import com.smarthome.app.data.model.RoomModel
 import com.smarthome.app.ui.components.GlassCard
 import com.smarthome.app.ui.theme.*
@@ -32,55 +35,94 @@ fun RoomsScreen(
     modifier: Modifier = Modifier
 ) {
     val bootstrap by viewModel.bootstrapState.collectAsState()
+    val syncBanner by viewModel.hierarchySyncBanner.collectAsState()
     var selectedTab by remember { mutableStateOf("Rooms") }
+    var showCreateDialog by remember { mutableStateOf(false) }
+
+    var editingRoom by remember { mutableStateOf<RoomModel?>(null) }
+    var deletingRoom by remember { mutableStateOf<RoomModel?>(null) }
+    var assignChannelsRoom by remember { mutableStateOf<RoomModel?>(null) }
+    var editingHome by remember { mutableStateOf<HomeModel?>(null) }
+    var deletingHome by remember { mutableStateOf<HomeModel?>(null) }
+
+    var newName by remember { mutableStateOf("") }
+    var newFloorOrAddr by remember { mutableStateOf("") }
 
     val allRelays = bootstrap.relays
+    val allHomes = bootstrap.homes
+    val allNodes = bootstrap.nodes
 
-    // Dynamically derive rooms from server rooms list OR unique rooms from server relays
-    val roomsList: List<RoomModel> = remember(bootstrap.rooms, allRelays) {
-        if (bootstrap.rooms.isNotEmpty()) {
-            bootstrap.rooms
-        } else {
-            allRelays.map { it.room }.filter { it.isNotBlank() }.distinct().mapIndexed { index, roomName ->
+    val roomsList: List<RoomModel> = remember(bootstrap.rooms, allRelays, allNodes) {
+        val baseRooms = bootstrap.rooms.toMutableList()
+        val existingNames = baseRooms.map { it.name.lowercase() }.toMutableSet()
+        val extraRoomNames = (allRelays.map { it.room } + allNodes.map { it.resolvedRoom })
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it != "Unassigned" && !existingNames.contains(it.lowercase()) }
+            .distinct()
+
+        extraRoomNames.forEachIndexed { idx, rName ->
+            existingNames.add(rName.lowercase())
+            baseRooms.add(
                 RoomModel(
-                    id = "derived_$index",
-                    name = roomName,
-                    floor = "Ground Floor",
-                    icon = "room",
-                    deviceCount = allRelays.count { it.room.equals(roomName, ignoreCase = true) }
+                    id = "extra_$idx",
+                    name = rName,
+                    floor = if (rName.equals("Mains", true)) "Main DB" else "Zone",
+                    icon = if (rName.equals("Mains", true)) "bolt" else "room"
                 )
-            }
+            )
         }
+        baseRooms
     }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(BgDark)
-            .padding(16.dp)
+            .padding(horizontal = 16.dp)
     ) {
-        // 1. Header with back arrow and title
+        // 1. Header with back arrow, title, and + Add Home/Room button
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onNavigateBack) {
-                Icon(
-                    imageVector = Icons.Default.ArrowBack,
-                    contentDescription = "Back",
-                    tint = TextPrimary
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onNavigateBack) {
+                    Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = TextPrimary)
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Rooms & Homes",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
                 )
             }
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = "Rooms & Homes",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold,
-                color = TextPrimary
-            )
-        }
 
-        Spacer(modifier = Modifier.height(16.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(BrandBlue)
+                    .clickable {
+                        newName = ""
+                        newFloorOrAddr = if (selectedTab == "Homes") "" else "Ground"
+                        showCreateDialog = true
+                    }
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(Icons.Default.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = if (selectedTab == "Homes") "Add Home" else "Add Room",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
 
         // 2. Segmented Toggle [ Homes | Rooms ]
         Row(
@@ -101,10 +143,7 @@ fun RoomsScreen(
                     .clickable { selectedTab = "Homes" },
                 contentAlignment = Alignment.Center
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Icon(
                         imageVector = Icons.Default.Home,
                         contentDescription = null,
@@ -112,7 +151,7 @@ fun RoomsScreen(
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = "Homes",
+                        text = "Homes (${allHomes.size})",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = if (selectedTab == "Homes") Color.White else TextMuted
@@ -129,10 +168,7 @@ fun RoomsScreen(
                     .clickable { selectedTab = "Rooms" },
                 contentAlignment = Alignment.Center
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Icon(
                         imageVector = Icons.Default.MeetingRoom,
                         contentDescription = null,
@@ -149,75 +185,168 @@ fun RoomsScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
-        if (roomsList.isEmpty()) {
-            Box(
+        syncBanner?.let { banner ->
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
-                contentAlignment = Alignment.Center
+                    .padding(bottom = 10.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(BrandGreenGlow)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                GlassCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(24.dp)
+                Icon(Icons.Default.Sync, contentDescription = null, tint = BrandGreen, modifier = Modifier.size(16.dp))
+                Text(banner, fontSize = 12.sp, color = BrandGreen, fontWeight = FontWeight.Medium)
+            }
+        }
+
+        if (selectedTab == "Homes") {
+            if (allHomes.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    GlassCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(24.dp)) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Default.Home, contentDescription = null, tint = TextMuted, modifier = Modifier.size(40.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text("No Homes Registered", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                            Text("Tap '+ Add Home' above to create one.", fontSize = 12.sp, color = TextSecondary)
+                        }
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(bottom = 24.dp)
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.MeetingRoom,
-                            contentDescription = null,
-                            tint = TextMuted,
-                            modifier = Modifier.size(44.dp)
-                        )
+                    items(allHomes, key = { it.id.ifBlank { it.name } }) { home ->
+                        val hId = home.id.toIntOrNull() ?: 1
+                        val rCount = home.roomsCount.takeIf { it > 0 } ?: roomsList.size
+                        val nCount = home.nodesCount.takeIf { it > 0 } ?: allNodes.count { it.homeId == hId || it.homeId == 0 }
+
+                        GlassCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { selectedTab = "Rooms" },
+                            borderColor = BrandGreen.copy(alpha = 0.5f),
+                            backgroundColor = CardDark.copy(alpha = 0.95f),
+                            contentPadding = PaddingValues(16.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(BrandGreenGlow),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Default.Home, contentDescription = null, tint = BrandGreen, modifier = Modifier.size(24.dp))
+                                    }
+                                    Column {
+                                        Text(home.name, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                                        Text(
+                                            text = "$rCount rooms • $nCount nodes • ${home.timezone ?: "Local"}",
+                                            fontSize = 12.sp,
+                                            color = TextSecondary
+                                        )
+                                        if (!home.description.isNullOrBlank()) {
+                                            Text(home.description, fontSize = 11.sp, color = TextMuted)
+                                        }
+                                    }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    var homeMenuExpanded by remember { mutableStateOf(false) }
+                                    Box {
+                                        IconButton(onClick = { homeMenuExpanded = true }, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.MoreVert, contentDescription = "Home Actions", tint = TextSecondary, modifier = Modifier.size(18.dp))
+                                        }
+                                        DropdownMenu(
+                                            expanded = homeMenuExpanded,
+                                            onDismissRequest = { homeMenuExpanded = false }
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("Rename Home") },
+                                                onClick = {
+                                                    homeMenuExpanded = false
+                                                    newName = home.name
+                                                    newFloorOrAddr = home.address ?: ""
+                                                    editingHome = home
+                                                }
+                                            )
+                                            if (hId != 1) {
+                                                DropdownMenuItem(
+                                                    text = { Text("Delete Home", color = BrandRed) },
+                                                    onClick = {
+                                                        homeMenuExpanded = false
+                                                        deletingHome = home
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Icon(Icons.Default.ChevronRight, contentDescription = null, tint = TextMuted)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (roomsList.isEmpty()) {
+            Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                GlassCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(24.dp)) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.MeetingRoom, contentDescription = null, tint = TextMuted, modifier = Modifier.size(44.dp))
                         Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = "No Rooms Found",
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TextPrimary
-                        )
+                        Text("No Rooms Found", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
                         Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "No rooms or relays are registered on the server yet.",
-                            fontSize = 13.sp,
-                            color = TextSecondary
-                        )
+                        Text("Tap '+ Add Room' above to create a room.", fontSize = 13.sp, color = TextSecondary)
                     }
                 }
             }
         } else {
-            // 3. Grid of Live Server Room Cards
             LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
                 modifier = Modifier.fillMaxSize(),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
-                contentPadding = PaddingValues(bottom = 90.dp)
+                contentPadding = PaddingValues(bottom = 24.dp)
             ) {
                 items(roomsList) { room ->
-                    val deviceCount = allRelays.count { it.room.equals(room.name, ignoreCase = true) }
+                    val relaysInRoom = allRelays.count { it.room.equals(room.name, ignoreCase = true) }
                     val activeCount = allRelays.count { it.room.equals(room.name, ignoreCase = true) && it.state }
+                    val nodesInRoom = allNodes.count { it.resolvedRoom.equals(room.name, ignoreCase = true) }
+                        .takeIf { it > 0 } ?: room.nodesCount
 
-                    val (roomIcon, iconColor) = when (room.name.lowercase()) {
-                        "living room" -> Pair(Icons.Default.Weekend, BrandGreen)
-                        "bedroom" -> Pair(Icons.Default.Bed, Color(0xFFA855F7))
-                        "dining" -> Pair(Icons.Default.Restaurant, Color(0xFFEC4899))
-                        "kitchen" -> Pair(Icons.Default.SoupKitchen, BrandAmber)
-                        "veranda", "balcony" -> Pair(Icons.Default.Yard, BrandGreen)
-                        "utility", "hall" -> Pair(Icons.Default.Settings, BrandCyan)
-                        else -> Pair(Icons.Default.MeetingRoom, BrandBlue)
+                    val (roomIcon, iconColor) = when {
+                        room.name.contains("living", true) -> Pair(Icons.Default.Weekend, BrandGreen)
+                        room.name.contains("bed", true) -> Pair(Icons.Default.Bed, BrandPurple)
+                        room.name.contains("dining", true) -> Pair(Icons.Default.Restaurant, Color(0xFFEC4899))
+                        room.name.contains("kitchen", true) -> Pair(Icons.Default.SoupKitchen, BrandAmber)
+                        room.name.contains("veranda", true) || room.name.contains("balcony", true) -> Pair(Icons.Default.Yard, BrandGreen)
+                        room.name.contains("utility", true) || room.name.contains("hall", true) -> Pair(Icons.Default.Settings, BrandCyan)
+                        room.name.contains("mains", true) -> Pair(Icons.Default.Bolt, BrandAmber)
+                        room.name.contains("general", true) -> Pair(Icons.Default.GridView, BrandBlueLight)
+                        else -> Pair(Icons.Default.MeetingRoom, BrandBlueLight)
                     }
 
                     GlassCard(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(130.dp)
+                            .height(140.dp)
                             .clickable { onSelectRoom(room.name) },
-                        borderColor = if (activeCount > 0) BrandGreen.copy(alpha = 0.6f) else CardBorder.copy(alpha = 0.4f),
-                        backgroundColor = if (activeCount > 0) CardDark.copy(alpha = 0.95f) else SurfaceDark.copy(alpha = 0.8f),
+                        borderColor = if (activeCount > 0 || nodesInRoom > 0) BrandGreen.copy(alpha = 0.6f) else CardBorder.copy(alpha = 0.45f),
+                        backgroundColor = if (activeCount > 0) CardDark.copy(alpha = 0.96f) else SurfaceDark.copy(alpha = 0.85f),
                         contentPadding = PaddingValues(14.dp)
                     ) {
                         Column(
@@ -233,41 +362,77 @@ fun RoomsScreen(
                                     modifier = Modifier
                                         .size(38.dp)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(iconColor.copy(alpha = 0.15f)),
+                                        .background(iconColor.copy(alpha = 0.16f)),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Icon(
-                                        imageVector = roomIcon,
-                                        contentDescription = null,
-                                        tint = iconColor,
-                                        modifier = Modifier.size(22.dp)
-                                    )
+                                    Icon(imageVector = roomIcon, contentDescription = null, tint = iconColor, modifier = Modifier.size(22.dp))
                                 }
 
-                                if (activeCount > 0) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(BrandGreen.copy(alpha = 0.2f))
-                                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                                    ) {
-                                        Text("$activeCount ON", fontSize = 10.sp, color = BrandGreen, fontWeight = FontWeight.Bold)
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (activeCount > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(BrandGreenGlow)
+                                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                                        ) {
+                                            Text("$activeCount ON", fontSize = 10.sp, color = BrandGreen, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                    var roomMenuExpanded by remember { mutableStateOf(false) }
+                                    Box {
+                                        IconButton(
+                                            onClick = { roomMenuExpanded = true },
+                                            modifier = Modifier.size(26.dp)
+                                        ) {
+                                            Icon(Icons.Default.MoreVert, contentDescription = "Room Options", tint = TextSecondary, modifier = Modifier.size(16.dp))
+                                        }
+                                        DropdownMenu(
+                                            expanded = roomMenuExpanded,
+                                            onDismissRequest = { roomMenuExpanded = false }
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("Assign Channels") },
+                                                onClick = {
+                                                    roomMenuExpanded = false
+                                                    assignChannelsRoom = room
+                                                }
+                                            )
+                                            if (room.id.toIntOrNull() != null) {
+                                                DropdownMenuItem(
+                                                    text = { Text("Rename Room") },
+                                                    onClick = {
+                                                        roomMenuExpanded = false
+                                                        newName = room.name
+                                                        newFloorOrAddr = room.floor ?: "Ground"
+                                                        editingRoom = room
+                                                    }
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("Delete Room", color = BrandRed) },
+                                                    onClick = {
+                                                        roomMenuExpanded = false
+                                                        deletingRoom = room
+                                                    }
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
 
                             Column {
-                                Text(
-                                    text = room.name,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = TextPrimary
-                                )
+                                Text(room.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = "$deviceCount devices",
-                                    fontSize = 12.sp,
+                                    text = "$nodesInRoom nodes • $relaysInRoom relays",
+                                    fontSize = 11.sp,
                                     color = TextSecondary
+                                )
+                                Text(
+                                    text = room.floor ?: "Ground",
+                                    fontSize = 10.sp,
+                                    color = TextMuted
                                 )
                             }
                         }
@@ -275,5 +440,282 @@ fun RoomsScreen(
                 }
             }
         }
+    }
+
+    if (showCreateDialog) {
+        val isHomeMode = selectedTab == "Homes"
+        AlertDialog(
+            onDismissRequest = { showCreateDialog = false },
+            containerColor = CardDark,
+            title = {
+                Text(
+                    if (isHomeMode) "Create New Home" else "Create New Room",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = newName,
+                        onValueChange = { newName = it },
+                        label = { Text(if (isHomeMode) "Home Name" else "Room Name") },
+                        placeholder = { Text(if (isHomeMode) "e.g. Second Floor" else "e.g. Kitchen") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = newFloorOrAddr,
+                        onValueChange = { newFloorOrAddr = it },
+                        label = { Text(if (isHomeMode) "Address" else "Floor") },
+                        placeholder = { Text(if (isHomeMode) "e.g. City Center" else "Ground / First") },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (newName.isNotBlank()) {
+                            if (isHomeMode) {
+                                viewModel.createHome(newName.trim(), newFloorOrAddr.trim())
+                            } else {
+                                val firstHomeId = allHomes.firstOrNull()?.id?.toIntOrNull() ?: 1
+                                viewModel.createRoom(firstHomeId, newName.trim(), newFloorOrAddr.trim().ifBlank { "Ground" })
+                            }
+                            showCreateDialog = false
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandBlue)
+                ) {
+                    Text("Create", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCreateDialog = false }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
+        )
+    }
+
+    // Rename Room Dialog
+    editingRoom?.let { targetRoom ->
+        AlertDialog(
+            onDismissRequest = { editingRoom = null },
+            containerColor = CardDark,
+            title = { Text("Rename Room", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = newName,
+                        onValueChange = { newName = it },
+                        label = { Text("Room Name") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = newFloorOrAddr,
+                        onValueChange = { newFloorOrAddr = it },
+                        label = { Text("Floor") },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val rId = targetRoom.id.toIntOrNull()
+                        if (rId != null && newName.isNotBlank()) {
+                            val hId = targetRoom.homeId?.toIntOrNull()?.takeIf { it > 0 } ?: (allHomes.firstOrNull()?.id?.toIntOrNull() ?: 1)
+                            viewModel.updateRoom(rId, hId, newName.trim(), newFloorOrAddr.trim().ifBlank { "Ground" }, targetRoom.icon ?: "room")
+                        }
+                        editingRoom = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandBlue)
+                ) { Text("Save", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingRoom = null }) { Text("Cancel", color = TextSecondary) }
+            }
+        )
+    }
+
+    // Delete Room Confirmation
+    deletingRoom?.let { targetRoom ->
+        AlertDialog(
+            onDismissRequest = { deletingRoom = null },
+            containerColor = CardDark,
+            title = { Text("Delete Room?", color = BrandRed, fontWeight = FontWeight.Bold) },
+            text = { Text("Delete '${targetRoom.name}'? Relays inside will revert to General.", color = TextSecondary) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        targetRoom.id.toIntOrNull()?.let { viewModel.deleteRoom(it) }
+                        deletingRoom = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandRed)
+                ) { Text("Delete", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingRoom = null }) { Text("Cancel", color = TextSecondary) }
+            }
+        )
+    }
+
+    // Rename Home Dialog
+    editingHome?.let { targetHome ->
+        AlertDialog(
+            onDismissRequest = { editingHome = null },
+            containerColor = CardDark,
+            title = { Text("Edit Home", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = newName,
+                        onValueChange = { newName = it },
+                        label = { Text("Home Name") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = newFloorOrAddr,
+                        onValueChange = { newFloorOrAddr = it },
+                        label = { Text("Address / Location") },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val hId = targetHome.id.toIntOrNull() ?: 1
+                        if (newName.isNotBlank()) {
+                            viewModel.updateHome(hId, newName.trim(), newFloorOrAddr.trim())
+                        }
+                        editingHome = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandBlue)
+                ) { Text("Save", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingHome = null }) { Text("Cancel", color = TextSecondary) }
+            }
+        )
+    }
+
+    // Delete Home Confirmation
+    deletingHome?.let { targetHome ->
+        AlertDialog(
+            onDismissRequest = { deletingHome = null },
+            containerColor = CardDark,
+            title = { Text("Delete Home?", color = BrandRed, fontWeight = FontWeight.Bold) },
+            text = { Text("Delete '${targetHome.name}'?", color = TextSecondary) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        targetHome.id.toIntOrNull()?.let { viewModel.deleteHome(it) }
+                        deletingHome = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandRed)
+                ) { Text("Delete", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingHome = null }) { Text("Cancel", color = TextSecondary) }
+            }
+        )
+    }
+
+    // Channel-Level Room Reassignment Sheet / Dialog
+    assignChannelsRoom?.let { targetRoom ->
+        val selectedMap = remember(targetRoom.name, allRelays) {
+            mutableStateMapOf<String, Boolean>().apply {
+                allRelays.forEach { r ->
+                    val key = "${r.resolvedNodeId}:${r.resolvedChannelId}"
+                    put(key, r.room.equals(targetRoom.name, ignoreCase = true))
+                }
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { assignChannelsRoom = null },
+            containerColor = CardDark,
+            title = {
+                Column {
+                    Text("Assign Channels to ${targetRoom.name}", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text("Select relay channels that belong to this room", color = TextSecondary, fontSize = 11.sp)
+                }
+            },
+            text = {
+                if (allRelays.isEmpty()) {
+                    Text("No relay channels available.", color = TextMuted, fontSize = 12.sp)
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(allRelays, key = { "${it.resolvedNodeId}:${it.resolvedChannelId}" }) { relay ->
+                            val key = "${relay.resolvedNodeId}:${relay.resolvedChannelId}"
+                            val checked = selectedMap[key] == true
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(SurfaceDark)
+                                    .clickable { selectedMap[key] = !checked }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${relay.name} (Ch ${relay.resolvedChannelId})",
+                                        color = TextPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "${relay.resolvedNodeId} • Current: ${relay.room}",
+                                        color = TextSecondary,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { selectedMap[key] = it },
+                                    colors = CheckboxDefaults.colors(checkedColor = BrandGreen)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val rId = targetRoom.id.toIntOrNull() ?: 0
+                        val changed = allRelays.mapNotNull { relay ->
+                            val key = "${relay.resolvedNodeId}:${relay.resolvedChannelId}"
+                            val wasInRoom = relay.room.equals(targetRoom.name, ignoreCase = true)
+                            val nowInRoom = selectedMap[key] == true
+                            when {
+                                !wasInRoom && nowInRoom -> RelayAssignmentItem(
+                                    nodeId = relay.resolvedNodeId,
+                                    channelId = relay.resolvedChannelId,
+                                    assigned = true,
+                                    targetRoom = targetRoom.name
+                                )
+                                wasInRoom && !nowInRoom -> RelayAssignmentItem(
+                                    nodeId = relay.resolvedNodeId,
+                                    channelId = relay.resolvedChannelId,
+                                    assigned = false,
+                                    targetRoom = "General"
+                                )
+                                else -> null
+                            }
+                        }
+                        viewModel.assignChannelsToRoom(rId, targetRoom.name, changed)
+                        assignChannelsRoom = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)
+                ) { Text("Save Assignments", color = BgDark, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { assignChannelsRoom = null }) { Text("Cancel", color = TextSecondary) }
+            }
+        )
     }
 }
