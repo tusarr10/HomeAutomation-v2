@@ -1,6 +1,6 @@
 # SmartHome Production Release Bundle (`prod/`) 📦⚡
 
-Ready-to-deploy, verified production artifacts across all three tiers of the SmartHome automation system (**Central Server v1.6.0**, **Relay Server v1.2.0**, **Firmware v1.7.0**).
+Ready-to-deploy, verified production artifacts across all three tiers of the SmartHome automation system (**Central Server v1.6.0**, **Relay Server v1.2.0**, **Firmware v1.8.0**).
 
 ---
 
@@ -28,11 +28,11 @@ A3835EA224307C0BDB0132841DE86B363C607C04C5DC34C2860BF24BA0E2D388  smarthome-edge
 ### Node Firmware & LittleFS Binaries (`prod/node/`)
 
 - **NodeMCU 4MB Standard (`prod/node/esp8266_4m/`)**:
-  - `firmware-esp8266_4m-v1.7.0.bin`
-  - `littlefs-esp8266_4m-v1.7.0.bin`
+  - `firmware-esp8266_4m-v1.8.0.bin`
+  - `littlefs-esp8266_4m-v1.8.0.bin`
 - **NodeMCU 4MB with PCF8574 I2C Expander (`prod/node/nodemcu_pcf8574/`)**:
-  - `firmware-nodemcu_pcf8574-v1.7.0.bin`
-  - `littlefs-nodemcu_pcf8574-v1.7.0.bin`
+  - `firmware-nodemcu_pcf8574-v1.8.0.bin`
+  - `littlefs-nodemcu_pcf8574-v1.8.0.bin`
 
 ---
 

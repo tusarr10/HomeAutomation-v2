@@ -32,16 +32,62 @@ type NodeDiagInfo struct {
 	Channels        interface{}
 }
 
+// dataDir returns the configured storage data directory, defaulting to "data".
+func (rt *Router) dataDir() string {
+	if rt != nil && rt.cfg != nil && strings.TrimSpace(rt.cfg.Storage.DataDir) != "" {
+		return rt.cfg.Storage.DataDir
+	}
+	return "data"
+}
+
+// sanitizeFilenameSlug normalizes an identifier (hardware platform, version,
+// node ID) into a safe single-segment filename component without path separators
+// or traversal sequences.
+func sanitizeFilenameSlug(s string, allowDots bool) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	lastUnderscore := false
+	for _, r := range s {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+		isAllowedPunct := r == '-' || (allowDots && r == '.')
+		if isAlnum || isAllowedPunct {
+			b.WriteRune(r)
+			lastUnderscore = false
+		} else if !lastUnderscore {
+			b.WriteByte('_')
+			lastUnderscore = true
+		}
+	}
+	res := strings.Trim(b.String(), "_.")
+	for strings.Contains(res, "..") {
+		res = strings.ReplaceAll(res, "..", ".")
+	}
+	if res == "" {
+		return "unknown"
+	}
+	return res
+}
+
 // resolveFirmwarePath locates a firmware binary on disk across possible locations
-func resolveFirmwarePath(filePath, filename string) string {
-	candidates := []string{
-		filePath,
-		filepath.Join("data", "firmware", filepath.Base(filePath)),
-		filepath.Join("data", "firmware", filename),
-		filepath.Join("..", "central-server", "data", "firmware", filepath.Base(filePath)),
-		filepath.Join("..", "central-server", "data", "firmware", filename),
-		filepath.Join("central-server", "data", "firmware", filepath.Base(filePath)),
-		filepath.Join("central-server", "data", "firmware", filename),
+func (rt *Router) resolveFirmwarePath(filePath, filename string) string {
+	fwDir := filepath.Join(rt.dataDir(), "firmware")
+	candidates := []string{filePath}
+	if filePath != "" {
+		base := filepath.Base(filePath)
+		candidates = append(candidates,
+			filepath.Join(fwDir, base),
+			filepath.Join("data", "firmware", base),
+			filepath.Join("..", "central-server", "data", "firmware", base),
+			filepath.Join("central-server", "data", "firmware", base),
+		)
+	}
+	if filename != "" {
+		candidates = append(candidates,
+			filepath.Join(fwDir, filename),
+			filepath.Join("data", "firmware", filename),
+			filepath.Join("..", "central-server", "data", "firmware", filename),
+			filepath.Join("central-server", "data", "firmware", filename),
+		)
 	}
 	for _, c := range candidates {
 		if c == "" {
@@ -207,12 +253,16 @@ func (rt *Router) handleFirmwareUpload(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": "Failed to read binary data"})
 		return
 	}
+	if len(rawBytes) == 0 {
+		sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "Uploaded firmware binary file is empty"})
+		return
+	}
 
 	// 1. ESP8266 Magic Byte Verification (0xE9)
 	isEsp8266 := strings.Contains(strings.ToLower(hardwareType), "esp8266") ||
 		strings.Contains(strings.ToLower(hardwareType), "esp-01") ||
 		strings.Contains(strings.ToLower(hardwareType), "nodemcu")
-	if isEsp8266 && len(rawBytes) > 0 {
+	if isEsp8266 {
 		magicByte := rawBytes[0]
 		if magicByte != 0xE9 {
 			sendJSON(w, http.StatusBadRequest, map[string]interface{}{
@@ -229,12 +279,17 @@ func (rt *Router) handleFirmwareUpload(w http.ResponseWriter, r *http.Request) {
 	sha256Digest := sha256.Sum256(rawBytes)
 	sha256Str := hex.EncodeToString(sha256Digest[:])
 
-	// 3. Save to disk in data/firmware
-	fwDir := filepath.Join("data", "firmware")
-	_ = os.MkdirAll(fwDir, 0755)
+	// 3. Save to disk in <data_dir>/firmware
+	fwDir := filepath.Join(rt.dataDir(), "firmware")
+	if err := os.MkdirAll(fwDir, 0755); err != nil {
+		sendJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": "Failed to prepare firmware directory: " + err.Error()})
+		return
+	}
 
-	hwSlug := strings.ToLower(strings.ReplaceAll(hardwareType, " ", "_"))
-	safeFilename := fmt.Sprintf("firmware_%s_v%s_%d.bin", hwSlug, strings.TrimPrefix(version, "v"), time.Now().Unix())
+	hwSlug := sanitizeFilenameSlug(hardwareType, false)
+	cleanVer := strings.TrimPrefix(strings.TrimPrefix(version, "v"), "V")
+	verSlug := sanitizeFilenameSlug(cleanVer, true)
+	safeFilename := fmt.Sprintf("firmware_%s_v%s_%d.bin", hwSlug, verSlug, time.Now().Unix())
 	targetPath := filepath.Join(fwDir, safeFilename)
 
 	if err := os.WriteFile(targetPath, rawBytes, 0644); err != nil {
@@ -247,7 +302,7 @@ func (rt *Router) handleFirmwareUpload(w http.ResponseWriter, r *http.Request) {
 	if rt.database != nil {
 		record := db.FirmwareRecord{
 			Filename:       safeFilename,
-			Version:        strings.TrimPrefix(version, "v"),
+			Version:        cleanVer,
 			HardwareType:   hardwareType,
 			ReleaseChannel: releaseChannel,
 			Notes:          notes,
@@ -260,6 +315,7 @@ func (rt *Router) handleFirmwareUpload(w http.ResponseWriter, r *http.Request) {
 		var addErr error
 		newID, addErr = rt.database.AddFirmware(record)
 		if addErr != nil {
+			_ = os.Remove(targetPath)
 			sendJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": "Failed to register firmware in DB: " + addErr.Error()})
 			return
 		}
@@ -291,7 +347,7 @@ func (rt *Router) handleFirmwareDownload(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	resolvedPath := resolveFirmwarePath(fw.FilePath, fw.Filename)
+	resolvedPath := rt.resolveFirmwarePath(fw.FilePath, fw.Filename)
 	if resolvedPath == "" {
 		sendJSON(w, http.StatusNotFound, map[string]interface{}{"success": false, "error": "Firmware binary file not found on disk"})
 		return
@@ -310,7 +366,7 @@ func (rt *Router) handleFirmwareDelete(w http.ResponseWriter, r *http.Request, i
 	}
 	fw, _ := rt.database.GetFirmware(id)
 	if fw != nil {
-		resolvedPath := resolveFirmwarePath(fw.FilePath, fw.Filename)
+		resolvedPath := rt.resolveFirmwarePath(fw.FilePath, fw.Filename)
 		if resolvedPath != "" {
 			_ = os.Remove(resolvedPath)
 		}
@@ -494,7 +550,7 @@ func (rt *Router) handleOtaPreCheck(w http.ResponseWriter, r *http.Request) {
 	})
 
 	// Check 2: Binary Integrity & Magic Byte
-	resolvedPath := resolveFirmwarePath(fw.FilePath, fw.Filename)
+	resolvedPath := rt.resolveFirmwarePath(fw.FilePath, fw.Filename)
 	magicBytePass := true
 	if resolvedPath != "" {
 		f, err := os.Open(resolvedPath)
@@ -657,10 +713,12 @@ func (rt *Router) createNodeBackupHelper(nodeID, backupType string) (*db.NodeBac
 	nowStr := now.Format(time.RFC3339)
 	timestampSlug := strings.ReplaceAll(strings.ReplaceAll(nowStr, ":", "-"), ".", "-")
 
-	backupDir := filepath.Join("data", "backups")
-	_ = os.MkdirAll(backupDir, 0755)
+	backupDir := filepath.Join(rt.dataDir(), "backups")
+	if err := os.MkdirAll(backupDir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to prepare backup directory: %w", err)
+	}
 
-	filename := fmt.Sprintf("backup_%s_%s.json", nodeID, timestampSlug)
+	filename := fmt.Sprintf("backup_%s_%s.json", sanitizeFilenameSlug(nodeID, false), timestampSlug)
 	fullPath := filepath.Join(backupDir, filename)
 
 	snapshotData := map[string]interface{}{
@@ -681,7 +739,9 @@ func (rt *Router) createNodeBackupHelper(nodeID, backupType string) (*db.NodeBac
 	if err != nil {
 		return nil, err
 	}
-	_ = os.WriteFile(fullPath, contentBytes, 0644)
+	if err := os.WriteFile(fullPath, contentBytes, 0644); err != nil {
+		return nil, fmt.Errorf("failed to write backup file: %w", err)
+	}
 
 	record := db.NodeBackupRecord{
 		NodeID:          node.NodeID,
