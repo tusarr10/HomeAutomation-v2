@@ -53,6 +53,29 @@ example/data/
 .env.local
 .env.*.local
 
+# Android / Gradle build artifacts, DEX, APK & SDK config
+android-app/.gradle/
+android-app/**/.gradle/
+android-app/build/
+android-app/**/build/
+android-app/app/release/
+android-app/local.properties
+android-app/.cxx/
+android-app/**/.cxx/
+android-app/.idea/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.odex
+*.vdex
+*.class
+*.jks
+*.keystore
+
+# Local backups
+backups/
+
 # IDE, OS, and temporary files
 .vscode/
 .idea/

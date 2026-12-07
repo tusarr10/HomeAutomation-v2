@@ -1,0 +1,44 @@
+# Gradle & build outputs
+.gradle/
+**/.gradle/
+build/
+**/build/
+app/build/
+app/release/
+out/
+captures/
+
+# Built application files & ART/Dalvik bytecode
+*.apk
+*.ap_
+*.aab
+*.dex
+*.odex
+*.vdex
+*.art
+
+# Java / Kotlin compiled class & native C++ artifacts
+*.class
+.cxx/
+.externalNativeBuild/
+obj/
+*.o
+*.ko
+
+# Always preserve Gradle wrapper JAR
+!gradle/wrapper/gradle-wrapper.jar
+
+# Local configuration & SDK paths
+local.properties
+
+# Keystores & signing secrets
+*.jks
+*.keystore
+signing.properties
+
+# Android Studio / IntelliJ IDE state
+.idea/
+*.iml
+.navigation/
+*.hprof
+*.log
