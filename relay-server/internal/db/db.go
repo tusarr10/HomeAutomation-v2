@@ -411,6 +411,28 @@ func (db *DB) initSchema() error {
 		last_seen_epoch REAL,
 		last_seen_str TEXT
 	);
+
+	CREATE TABLE IF NOT EXISTS scheduled_tasks (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		title TEXT NOT NULL,
+		source_type TEXT DEFAULT 'MANUAL',
+		source_id INTEGER DEFAULT 0,
+		node_id TEXT NOT NULL,
+		channel_id INTEGER NOT NULL,
+		target_state INTEGER NOT NULL,
+		execute_at INTEGER NOT NULL,
+		delay_seconds INTEGER DEFAULT 0,
+		attempt INTEGER DEFAULT 0,
+		max_attempts INTEGER DEFAULT 2,
+		retry_delay_sec INTEGER DEFAULT 15,
+		status TEXT DEFAULT 'PENDING',
+		last_error TEXT DEFAULT '',
+		notify_on_fail INTEGER DEFAULT 1,
+		created_at TEXT,
+		updated_at TEXT,
+		completed_at TEXT DEFAULT ''
+	);
+	CREATE INDEX IF NOT EXISTS idx_tasks_due ON scheduled_tasks(status, execute_at);
 	`
 
 	_, err := db.Exec(schema)

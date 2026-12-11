@@ -26,6 +26,9 @@ class HomeViewModel(
     val automationsState: StateFlow<List<AutomationModel>> = repository.automationsState
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val tasksState: StateFlow<TasksListResponse> = repository.tasksState
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TasksListResponse())
+
     val energyHistoryState: StateFlow<EnergyHistoryResponse> = repository.energyHistoryState
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), EnergyHistoryResponse())
 
@@ -98,9 +101,32 @@ class HomeViewModel(
         viewModelScope.launch {
             when (sceneName.lowercase()) {
                 "all on" -> repository.setAllRelays(true)
-                "all off" -> repository.setAllRelays(false)
+                "all off", "leave", "away" -> repository.setAllRelays(false)
                 "home" -> repository.batchRoomRelays("Living Room", true)
-                "away" -> repository.setAllRelays(false)
+                "sleep" -> {
+                    val relays = bootstrapState.value.relays
+                    val actions = relays
+                        .filter { RelayCategory.classify(it) == RelayCategory.LIGHT }
+                        .map { RoomSceneAction(it.resolvedNodeId, it.resolvedChannelId, state = false) }
+                    if (actions.isNotEmpty()) {
+                        repository.executeRoomScene(RoomSceneModel(id = "quick_sleep", name = "Sleep Mode", icon = "moon", actions = actions))
+                    } else {
+                        repository.setAllRelays(false)
+                    }
+                }
+                "movie" -> {
+                    val relays = bootstrapState.value.relays
+                    val actions = relays.mapNotNull {
+                        when (RelayCategory.classify(it)) {
+                            RelayCategory.MEDIA -> RoomSceneAction(it.resolvedNodeId, it.resolvedChannelId, state = true)
+                            RelayCategory.LIGHT -> RoomSceneAction(it.resolvedNodeId, it.resolvedChannelId, state = false)
+                            else -> null
+                        }
+                    }
+                    if (actions.isNotEmpty()) {
+                        repository.executeRoomScene(RoomSceneModel(id = "quick_movie", name = "Movie Mode", icon = "tv", actions = actions))
+                    }
+                }
             }
         }
     }
@@ -127,6 +153,30 @@ class HomeViewModel(
 
     fun deleteAutomation(id: String) {
         viewModelScope.launch { repository.deleteAutomation(id) }
+    }
+
+    fun triggerAutomation(id: String) {
+        viewModelScope.launch { _nodeActionResult.value = repository.triggerAutomation(id) }
+    }
+
+    fun refreshTasks() {
+        viewModelScope.launch { repository.refreshTasks() }
+    }
+
+    fun createScheduledTask(request: CreateScheduledTaskRequest) {
+        viewModelScope.launch { _nodeActionResult.value = repository.createScheduledTask(request) }
+    }
+
+    fun runTaskNow(taskId: Long) {
+        viewModelScope.launch { _nodeActionResult.value = repository.runTaskNow(taskId) }
+    }
+
+    fun cancelScheduledTask(taskId: Long) {
+        viewModelScope.launch { _nodeActionResult.value = repository.cancelScheduledTask(taskId) }
+    }
+
+    fun clearCompletedTasks() {
+        viewModelScope.launch { _nodeActionResult.value = repository.clearCompletedTasks() }
     }
 
     fun refreshEnergyHistory(range: String) {
@@ -249,6 +299,31 @@ class HomeViewModel(
     fun assignChannelsToRoom(roomId: Int, targetRoom: String, assignments: List<RelayAssignmentItem>) {
         viewModelScope.launch {
             repository.assignChannelsToRoom(roomId, targetRoom, assignments)
+        }
+    }
+
+    fun saveRoomLayout(roomId: Int, roomName: String, layoutState: RoomLayoutState) {
+        viewModelScope.launch {
+            _nodeActionResult.value = repository.saveRoomLayout(roomId, roomName, layoutState)
+        }
+    }
+
+    fun executeRoomScene(scene: RoomSceneModel) {
+        viewModelScope.launch {
+            _nodeActionResult.value = repository.executeRoomScene(scene)
+        }
+    }
+
+    fun updateRelayAdvancedConfig(
+        nodeId: String,
+        channelId: Int,
+        name: String,
+        room: String,
+        function: String,
+        icon: String
+    ) {
+        viewModelScope.launch {
+            _nodeActionResult.value = repository.updateRelayAdvancedConfig(nodeId, channelId, name, room, function, icon)
         }
     }
 

@@ -419,16 +419,23 @@ class OtaService {
       const footer = Buffer.from(`\r\n--${boundary}--\r\n`);
       const totalLength = header.length + fileBuffer.length + footer.length;
 
+      const lowerName = String(filename || '').toLowerCase();
+      const uploadType = (lowerName.includes('littlefs') || lowerName.includes('spiffs') || lowerName.includes('fs.bin')) ? 'fs' : 'firmware';
+      const reqHeaders = {
+        'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        'Content-Length': totalLength,
+        'Connection': 'close',
+        'User-Agent': 'SmartHome-Central-OTA/1.8.0'
+      };
+      if (authHeader) reqHeaders['Authorization'] = authHeader;
+      if (md5 && String(md5).length === 32) reqHeaders['X-File-MD5'] = String(md5);
+
       const req = http.request({
         hostname: ip,
         port: 80,
-        path: '/api/ota/upload',
+        path: `/api/ota/upload?type=${uploadType}`,
         method: 'POST',
-        headers: {
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-          'Content-Length': totalLength,
-          'User-Agent': 'SmartHome-Central-OTA/1.6.0'
-        },
+        headers: reqHeaders,
         timeout: timeoutMs
       }, (res) => {
         let respBody = '';

@@ -7,15 +7,19 @@ import { initWebSocket } from '../services/websocket.service.js';
 import { checkUnreadNotifications } from '../shared/toast.js';
 import { fetchWithAuth } from '../api/http-client.js';
 import { API_BASE } from './config.js';
+import { renderUiSvg } from '../utils/icons.js';
 
 // Feature Loaders
 import { loadOverview, updateOverviewTelemetrySilently } from '../features/dashboard/dashboard.js';
 import { loadNodes } from '../features/devices/devices.js';
 import { loadRelays } from '../features/relays/relays.js';
 import { loadRoomsAndHomes } from '../features/rooms-homes/rooms-homes.js';
+import { loadHomeControl } from '../features/rooms-homes/home-control.js';
+import { loadScenes } from '../features/scenes/scenes.js';
 import { loadSensors } from '../features/sensors/sensors.js';
 import { loadBreakerView, updateBreakerDom } from '../features/breaker/breaker.js';
 import { loadAutomation } from '../features/automation/automation.js';
+import { loadTasks, refreshPendingTasksBadge } from '../features/tasks/tasks.js';
 import { loadFirmware } from '../features/firmware/firmware.js';
 import { loadTelemetry } from '../features/telemetry/telemetry.js';
 import { loadEvents } from '../features/events/events.js';
@@ -103,13 +107,16 @@ function loadCurrentView() {
   }
 
   switch (currentView) {
+    case "home-control": loadHomeControl(); break;
     case "overview": loadOverview(); break;
     case "nodes": loadNodes(); break;
     case "relays": loadRelays(); break;
     case "rooms-homes": loadRoomsAndHomes(); break;
+    case "scenes": loadScenes(); break;
     case "sensors": loadSensors(); break;
     case "breaker": loadBreakerView(); break;
     case "automation": loadAutomation(); break;
+    case "tasks": loadTasks(); break;
     case "firmware": loadFirmware(); break;
     case "telemetry": loadTelemetry(); break;
     case "events": loadEvents(); break;
@@ -124,11 +131,89 @@ function loadCurrentView() {
     case "logs": loadLogs(); break;
     case "system-api":
     case "system": loadSystemApiHub(); break;
-    default: loadOverview();
+    default: loadHomeControl();
   }
 }
 
+const NAV_GROUPS_STORAGE_KEY = 'smarthome_nav_collapsed';
+
+function readNavCollapsedMap() {
+  try {
+    const raw = localStorage.getItem(NAV_GROUPS_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function applyNavGroupState(groupId, isCollapsed) {
+  const body = document.getElementById(`nav-group-${groupId}`);
+  const chev = document.getElementById(`nav-chev-${groupId}`);
+  if (body) {
+    body.classList.toggle('collapsed', Boolean(isCollapsed));
+  }
+  if (chev) {
+    chev.classList.toggle('collapsed', Boolean(isCollapsed));
+  }
+}
+
+function toggleNavGroup(groupId) {
+  const body = document.getElementById(`nav-group-${groupId}`);
+  if (!body) return;
+  const nextCollapsed = !body.classList.contains('collapsed');
+  applyNavGroupState(groupId, nextCollapsed);
+  const map = readNavCollapsedMap();
+  map[groupId] = nextCollapsed;
+  try {
+    localStorage.setItem(NAV_GROUPS_STORAGE_KEY, JSON.stringify(map));
+  } catch (e) {}
+}
+
+function restoreNavGroups() {
+  const map = readNavCollapsedMap();
+  ['everyday', 'monitoring', 'admin'].forEach(groupId => {
+    if (Object.prototype.hasOwnProperty.call(map, groupId)) {
+      applyNavGroupState(groupId, Boolean(map[groupId]));
+    }
+  });
+}
+
+const VIEW_NAV_ICONS = {
+  'home-control': 'home',
+  scenes: 'sparkles',
+  automation: 'automation',
+  tasks: 'tasks',
+  breaker: 'breaker',
+  sensors: 'sensors',
+  events: 'events',
+  notifications: 'notifications',
+  overview: 'overview',
+  'rooms-homes': 'rooms',
+  nodes: 'nodes',
+  relays: 'relays',
+  firmware: 'firmware',
+  littlefs: 'littlefs',
+  network: 'network',
+  users: 'users',
+  database: 'database',
+  settings: 'settings',
+  'system-api': 'api'
+};
+
+function hydrateSidebarIcons() {
+  document.querySelectorAll('.nav-item[data-view]').forEach(item => {
+    const view = item.getAttribute('data-view');
+    const iconKey = VIEW_NAV_ICONS[view];
+    const iconEl = item.querySelector('.nav-icon');
+    if (iconEl && iconKey) {
+      iconEl.innerHTML = renderUiSvg(iconKey, 17);
+    }
+  });
+}
+
 function initAppLifecycle() {
+  hydrateSidebarIcons();
+  restoreNavGroups();
   setupNavigation();
   const netEl = document.getElementById('topbar-net-ip');
   if (netEl && typeof window !== 'undefined' && window.location.hostname) {
@@ -140,6 +225,7 @@ function initAppLifecycle() {
       hideLoginScreen();
       initWebSocket();
       checkUnreadNotifications();
+      refreshPendingTasksBadge();
       loadCurrentView();
     } else {
       showLoginScreen();
@@ -155,6 +241,7 @@ function initAppLifecycle() {
   setInterval(() => {
     if (state.currentUser) {
       checkUnreadNotifications();
+      refreshPendingTasksBadge();
     }
   }, 25000);
 
@@ -189,6 +276,7 @@ function initAppLifecycle() {
 
 export {
   toggleMobileSidebar,
+  toggleNavGroup,
   switchView,
   setupNavigation,
   loadCurrentView,
@@ -198,10 +286,11 @@ export {
 if (typeof window !== 'undefined') {
   Object.assign(window, {
     toggleMobileSidebar,
-  switchView,
-  setupNavigation,
-  loadCurrentView,
-  initAppLifecycle
+    toggleNavGroup,
+    switchView,
+    setupNavigation,
+    loadCurrentView,
+    initAppLifecycle
   });
 }
 

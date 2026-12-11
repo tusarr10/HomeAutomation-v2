@@ -9,6 +9,7 @@ import com.smarthome.app.data.model.ConnectionMode
 import com.smarthome.app.data.model.ConnectionProfile
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
@@ -66,6 +67,7 @@ class SettingsRepository(private val context: Context) {
         .map { preferences ->
             preferences[PreferencesKeys.NOTIFICATIONS_ENABLED] ?: true
         }
+        .distinctUntilChanged()
 
     val backgroundMonitorEnabledFlow: Flow<Boolean> = context.dataStore.data
         .catch { exception ->
@@ -74,6 +76,7 @@ class SettingsRepository(private val context: Context) {
         .map { preferences ->
             preferences[PreferencesKeys.BACKGROUND_MONITOR_ENABLED] ?: true
         }
+        .distinctUntilChanged()
 
     suspend fun setNotificationsEnabled(enabled: Boolean) {
         context.dataStore.edit { preferences ->
@@ -96,6 +99,7 @@ class SettingsRepository(private val context: Context) {
             if (raw.isNullOrBlank()) AlertPreferences()
             else runCatching { json.decodeFromString<AlertPreferences>(raw) }.getOrDefault(AlertPreferences())
         }
+        .distinctUntilChanged()
 
     suspend fun saveAlertPreferences(prefs: AlertPreferences) {
         context.dataStore.edit { preferences ->
@@ -112,6 +116,7 @@ class SettingsRepository(private val context: Context) {
             if (raw.isNullOrBlank()) AlertThresholds()
             else runCatching { json.decodeFromString<AlertThresholds>(raw) }.getOrDefault(AlertThresholds())
         }
+        .distinctUntilChanged()
 
     suspend fun saveAlertThresholds(thresholds: AlertThresholds) {
         context.dataStore.edit { preferences ->
@@ -127,8 +132,11 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun saveCachedBootstrap(bootstrap: BootstrapResponse) {
         if (bootstrap.nodes.isEmpty() && bootstrap.rooms.isEmpty() && bootstrap.relays.isEmpty()) return
+        val encoded = json.encodeToString(bootstrap)
         context.dataStore.edit { preferences ->
-            preferences[PreferencesKeys.CACHED_BOOTSTRAP_JSON] = json.encodeToString(bootstrap)
+            if (preferences[PreferencesKeys.CACHED_BOOTSTRAP_JSON] != encoded) {
+                preferences[PreferencesKeys.CACHED_BOOTSTRAP_JSON] = encoded
+            }
         }
     }
 
@@ -138,7 +146,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun saveCachedAlertsJson(alertsJson: String) {
         context.dataStore.edit { preferences ->
-            preferences[PreferencesKeys.CACHED_ALERTS_JSON] = alertsJson
+            if (preferences[PreferencesKeys.CACHED_ALERTS_JSON] != alertsJson) {
+                preferences[PreferencesKeys.CACHED_ALERTS_JSON] = alertsJson
+            }
         }
     }
 
@@ -175,6 +185,7 @@ class SettingsRepository(private val context: Context) {
                 activeBaseUrl = defaultBaseUrl
             )
         }
+        .distinctUntilChanged()
 
     suspend fun saveConnectionSettings(
         localHost: String,

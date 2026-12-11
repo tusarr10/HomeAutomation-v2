@@ -1,36 +1,88 @@
 package com.smarthome.app.ui.screens
 
-import androidx.compose.animation.core.*
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.automirrored.filled.RotateLeft
+import androidx.compose.material.icons.automirrored.filled.RotateRight
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Lightbulb
+import androidx.compose.material.icons.filled.NightsStay
+import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material.icons.filled.ViewInAr
+import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material.icons.filled.ZoomOut
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.smarthome.app.ui.theme.*
+import com.smarthome.app.data.model.RelayCategory
+import com.smarthome.app.data.model.RoomLayoutCodec
+import com.smarthome.app.data.model.RoomSceneModel
+import com.smarthome.app.ui.components.AddFurnitureItemDialog
+import com.smarthome.app.ui.components.EditRoomDimensionsDialog
+import com.smarthome.app.ui.components.RoomBlueprint2DCanvas
+import com.smarthome.app.ui.components.RoomScene3DView
+import com.smarthome.app.ui.components.RoomStageInspectorCard
+import com.smarthome.app.ui.components.SaveRoomSceneDialog
+import com.smarthome.app.ui.components.StageSelection
+import com.smarthome.app.ui.components.fmt1m
+import com.smarthome.app.ui.theme.BgDark
+import com.smarthome.app.ui.theme.BrandAmber
+import com.smarthome.app.ui.theme.BrandBlue
+import com.smarthome.app.ui.theme.BrandBlueLight
+import com.smarthome.app.ui.theme.BrandCyan
+import com.smarthome.app.ui.theme.BrandGreen
+import com.smarthome.app.ui.theme.BrandPurple
+import com.smarthome.app.ui.theme.BrandRed
+import com.smarthome.app.ui.theme.CardBorder
+import com.smarthome.app.ui.theme.CardDark
+import com.smarthome.app.ui.theme.SurfaceDark
+import com.smarthome.app.ui.theme.TextPrimary
+import com.smarthome.app.ui.theme.TextSecondary
 import com.smarthome.app.viewmodel.HomeViewModel
+import java.util.Locale
 
 @Composable
 fun FloorPlanScreen(
@@ -41,378 +93,490 @@ fun FloorPlanScreen(
     modifier: Modifier = Modifier
 ) {
     val bootstrap by viewModel.bootstrapState.collectAsState()
-    var viewMode by remember { mutableStateOf("2D Blueprint") }
-    var showLabels by remember { mutableStateOf(true) }
+    val actionFeedback by viewModel.nodeActionResult.collectAsState()
     val haptic = LocalHapticFeedback.current
 
-    val roomRelays = bootstrap.relays.filter {
-        it.room.equals(roomName, ignoreCase = true)
+    LaunchedEffect(actionFeedback) {
+        if (!actionFeedback.isNullOrBlank()) {
+            kotlinx.coroutines.delay(2400)
+            viewModel.clearNodeActionResult()
+        }
     }
 
-    val is3D = viewMode == "3D View"
-    val tiltAngle by animateFloatAsState(
-        targetValue = if (is3D) 32f else 0f,
-        animationSpec = tween(500),
-        label = "tilt3d"
-    )
-    val scaleFactor by animateFloatAsState(
-        targetValue = if (is3D) 0.90f else 1.0f,
-        animationSpec = tween(500),
-        label = "scale3d"
-    )
+    val matchedRoom = remember(bootstrap.rooms, roomName) {
+        bootstrap.rooms.find { it.name.equals(roomName, ignoreCase = true) }
+    }
+    val roomId = matchedRoom?.id?.toIntOrNull() ?: 0
+    val roomRelays = remember(bootstrap.relays, roomName) {
+        bootstrap.relays.filter { it.room.equals(roomName, ignoreCase = true) }
+    }
+    val boardIds = remember(roomRelays) { roomRelays.map { it.resolvedNodeId }.distinct() }
+    val boardIndexByNodeId = remember(boardIds) { boardIds.mapIndexed { idx, nid -> nid to (idx + 1) }.toMap() }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "blueprint")
-    val pulseGlow by infiniteTransition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 0.85f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulse"
-    )
+    var isDirty by remember(roomName) { mutableStateOf(false) }
+    var layoutState by remember(roomName) {
+        mutableStateOf(RoomLayoutCodec.parse(matchedRoom?.layoutJson, roomName, roomRelays))
+    }
+
+    LaunchedEffect(matchedRoom?.layoutJson, roomRelays.size, isDirty) {
+        if (!isDirty) {
+            layoutState = RoomLayoutCodec.parse(matchedRoom?.layoutJson, roomName, roomRelays)
+        }
+    }
+
+    var is3D by remember(roomName) { mutableStateOf(layoutState.defaultView != "2d") }
+    var isEditMode by remember { mutableStateOf(false) }
+    var selectedItem by remember { mutableStateOf<StageSelection?>(null) }
+    var categoryFilter by remember { mutableStateOf<RelayCategory?>(null) }
+
+    var yawDeg by remember { mutableFloatStateOf(-36f) }
+    var pitchDeg by remember { mutableFloatStateOf(34f) }
+    var zoomScale by remember { mutableFloatStateOf(1.0f) }
+
+    var showAddItemDialog by remember { mutableStateOf(false) }
+    var showDimensionsDialog by remember { mutableStateOf(false) }
+    var showSaveSceneDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(BgDark)
-            .padding(16.dp)
     ) {
-        // 1. Top Header
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 8.dp, end = 12.dp, top = 10.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            IconButton(onClick = onNavigateBack) {
+                Icon(Icons.Default.Close, contentDescription = "Back", tint = TextPrimary)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = roomName,
+                    color = TextPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Board: ${boardIds.size} | Appliances: ${roomRelays.size} • ${fmt1m(layoutState.dimensions.width)}m × ${fmt1m(layoutState.dimensions.depth)}m",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (isEditMode) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isDirty) BrandGreen else BrandBlue)
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            val updated = layoutState.copy(defaultView = if (is3D) "3d" else "2d")
+                            layoutState = updated
+                            viewModel.saveRoomLayout(roomId, roomName, updated)
+                            isDirty = false
+                            isEditMode = false
+                            selectedItem = null
+                        }
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Save, contentDescription = "Save Layout", tint = Color.White, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(if (isDirty) "Save" else "Done", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(CardDark)
+                        .border(1.dp, CardBorder, RoundedCornerShape(10.dp))
+                        .clickable { isEditMode = true }
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Edit, contentDescription = "Edit Layout", tint = BrandCyan, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Edit Layout", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SurfaceDark)
+                    .border(1.dp, CardBorder, RoundedCornerShape(10.dp))
+                    .padding(3.dp)
+            ) {
+                ModePill("3D View", Icons.Default.ViewInAr, is3D, Modifier.clickable {
+                    is3D = true
+                    layoutState = layoutState.copy(defaultView = "3d")
+                })
+                ModePill("2D Blueprint", Icons.Default.Layers, !is3D, Modifier.clickable {
+                    is3D = false
+                    layoutState = layoutState.copy(defaultView = "2d")
+                })
+            }
+
+            Spacer(modifier = Modifier.weight(1f))
+
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(SurfaceDark)
+                    .border(1.dp, CardBorder, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                IconButton(onClick = onNavigateBack) {
-                    Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = TextPrimary)
-                }
-                Column {
-                    Text(
-                        text = roomName,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary
-                    )
-                    Text(
-                        text = "${roomRelays.count { it.state }} of ${roomRelays.size} Active",
-                        fontSize = 11.sp,
-                        color = BrandGreen
-                    )
-                }
-            }
-
-            IconButton(onClick = { viewModel.refresh() }) {
-                Icon(Icons.Default.Refresh, contentDescription = "Sync", tint = TextSecondary)
+                Text("${String.format(Locale.US, "%.0f", bootstrap.breaker.displayVoltage)} V", color = BrandAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("${String.format(Locale.US, "%.2f", bootstrap.breaker.displayPower / 1000.0)} kW", color = BrandCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                val activeCount = roomRelays.count { it.state }
+                Text("$activeCount ON", color = if (activeCount > 0) BrandGreen else TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // 2. View Mode Toggle: [ 2D Blueprint | 3D View ]
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(40.dp)
-                .clip(RoundedCornerShape(20.dp))
-                .background(SurfaceDark)
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            listOf("2D Blueprint", "3D View").forEach { mode ->
-                val isSelected = viewMode == mode
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(if (isSelected) BrandBlue else Color.Transparent)
-                        .clickable { viewMode = mode },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = mode,
-                        fontSize = 12.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                        color = if (isSelected) Color.White else TextMuted
-                    )
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        // 3. Interactive 2D/3D Architectural Blueprint Canvas
         Box(
             modifier = Modifier
-                .weight(1f)
                 .fillMaxWidth()
-                .graphicsLayer {
-                    rotationX = tiltAngle
-                    scaleX = scaleFactor
-                    scaleY = scaleFactor
-                    cameraDistance = 12f * density
-                }
-                .clip(RoundedCornerShape(24.dp))
-                .border(1.dp, CardBorder.copy(alpha = 0.6f), RoundedCornerShape(24.dp))
-                .background(Color(0xFF070B14))
+                .weight(1f)
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .border(
+                    width = if (isEditMode) 1.5.dp else 1.dp,
+                    color = if (isEditMode) BrandCyan.copy(alpha = 0.65f) else CardBorder,
+                    shape = RoundedCornerShape(18.dp)
+                )
         ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val w = size.width
-                val h = size.height
-
-                // Blueprint Grid lines
-                val gridSpacing = 28.dp.toPx()
-                var x = 0f
-                while (x < w) {
-                    drawLine(Color(0xFF131D2E), Offset(x, 0f), Offset(x, h), strokeWidth = 1f)
-                    x += gridSpacing
-                }
-                var y = 0f
-                while (y < h) {
-                    drawLine(Color(0xFF131D2E), Offset(0f, y), Offset(w, y), strokeWidth = 1f)
-                    y += gridSpacing
-                }
-
-                // Outer Wall Border
-                val wallMargin = 16.dp.toPx()
-                val wallThickness = 5.dp.toPx()
-                drawRoundRect(
-                    color = Color(0xFF1E3A8A),
-                    topLeft = Offset(wallMargin, wallMargin + 26.dp.toPx()),
-                    size = Size(w - 2 * wallMargin, h - 2 * wallMargin - 26.dp.toPx()),
-                    cornerRadius = CornerRadius(16f, 16f),
-                    style = Stroke(width = wallThickness)
-                )
-
-                // Bay Window at Top
-                drawRoundRect(
-                    color = BrandCyan,
-                    topLeft = Offset(w * 0.3f, wallMargin + 8.dp.toPx()),
-                    size = Size(w * 0.4f, 22.dp.toPx()),
-                    cornerRadius = CornerRadius(12f, 12f),
-                    style = Stroke(width = 3.dp.toPx())
-                )
-
-                // Left Wall: TV
-                drawRoundRect(
-                    color = BrandBlueLight,
-                    topLeft = Offset(wallMargin + 4.dp.toPx(), h * 0.35f),
-                    size = Size(10.dp.toPx(), h * 0.24f),
-                    cornerRadius = CornerRadius(4f, 4f)
-                )
-
-                // Center Modular Sofa
-                drawRoundRect(
-                    color = Color(0xFF1E293B),
-                    topLeft = Offset(w * 0.25f, h * 0.56f),
-                    size = Size(w * 0.5f, 46.dp.toPx()),
-                    cornerRadius = CornerRadius(8f, 8f)
-                )
-                drawRoundRect(
-                    color = CardBorder,
-                    topLeft = Offset(w * 0.25f, h * 0.56f),
-                    size = Size(w * 0.5f, 46.dp.toPx()),
-                    cornerRadius = CornerRadius(8f, 8f),
-                    style = Stroke(width = 1.5.dp.toPx())
-                )
-
-                // Coffee Table
-                drawRoundRect(
-                    color = Color(0xFF111827),
-                    topLeft = Offset(w * 0.35f, h * 0.44f),
-                    size = Size(w * 0.3f, 28.dp.toPx()),
-                    cornerRadius = CornerRadius(6f, 6f)
-                )
-
-                // Bottom Right Door Swing Path
-                val doorX = w - wallMargin - 40.dp.toPx()
-                val doorY = h - wallMargin - 10.dp.toPx()
-                drawArc(
-                    color = BrandAmber.copy(alpha = 0.55f),
-                    startAngle = 180f,
-                    sweepAngle = 90f,
-                    useCenter = false,
-                    topLeft = Offset(doorX - 40.dp.toPx(), doorY - 40.dp.toPx()),
-                    size = Size(80.dp.toPx(), 80.dp.toPx()),
-                    style = Stroke(
-                        width = 1.5.dp.toPx(),
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 10f), 0f)
-                    )
-                )
-                drawLine(BrandAmber, Offset(doorX, doorY), Offset(doorX, doorY - 40.dp.toPx()), strokeWidth = 3.dp.toPx())
-            }
-
-            // Bay Window Label
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 14.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(BrandCyan.copy(alpha = 0.2f))
-                    .padding(horizontal = 10.dp, vertical = 3.dp)
-            ) {
-                Text("Bay Window", fontSize = 10.sp, color = BrandCyan, fontWeight = FontWeight.Bold)
-            }
-
-            if (showLabels) {
-                Box(modifier = Modifier.align(Alignment.CenterStart).padding(start = 22.dp)) {
-                    Text("TV", fontSize = 9.sp, color = BrandBlueLight, fontWeight = FontWeight.Bold)
-                }
-                Box(modifier = Modifier.align(Alignment.Center).offset(y = (-24).dp)) {
-                    Text("Coffee Table", fontSize = 10.sp, color = TextMuted)
-                }
-                Box(modifier = Modifier.align(Alignment.Center).offset(y = (32).dp)) {
-                    Text("Sofa", fontSize = 11.sp, color = TextSecondary, fontWeight = FontWeight.Medium)
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 24.dp, bottom = 20.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(BrandAmber.copy(alpha = 0.2f))
-                    .padding(horizontal = 8.dp, vertical = 2.dp)
-            ) {
-                Text("DOOR", fontSize = 9.sp, color = BrandAmber, fontWeight = FontWeight.Bold)
-            }
-
-            // Dynamically place all relays in this room on the blueprint
-            val pinPositions = listOf(
-                Pair(-60.dp, (-115).dp),
-                Pair(65.dp, (-115).dp),
-                Pair(0.dp, (-15).dp),
-                Pair((-80).dp, 75.dp),
-                Pair(50.dp, 75.dp),
-                Pair(0.dp, 125.dp)
-            )
-
-            roomRelays.take(pinPositions.size).forEachIndexed { idx, relay ->
-                val (ox, oy) = pinPositions[idx]
-                val pinColor = when (relay.deviceType) {
-                    "fan" -> BrandBlueLight
-                    "tv" -> BrandCyan
-                    "socket" -> BrandGreen
-                    else -> BrandAmber
-                }
-                BlueprintInteractivePin(
-                    label = if (showLabels) "CH${relay.channelId}\n${relay.name}" else "CH${relay.channelId}",
-                    active = relay.state,
-                    color = pinColor,
-                    pulse = pulseGlow,
-                    onClick = {
+            if (is3D) {
+                RoomScene3DView(
+                    layoutState = layoutState,
+                    relays = roomRelays,
+                    boardIndexByNodeId = boardIndexByNodeId,
+                    isEditMode = isEditMode,
+                    categoryFilter = categoryFilter,
+                    selectedItem = selectedItem,
+                    onSelectItem = { selectedItem = it },
+                    onToggleRelay = { nodeId, channelId ->
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        viewModel.toggleRelay(relay.nodeId, relay.channelId)
+                        viewModel.toggleRelay(nodeId, channelId)
                     },
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .offset(x = ox, y = oy)
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                RoomBlueprint2DCanvas(
+                    layoutState = layoutState,
+                    relays = roomRelays,
+                    boardIndexByNodeId = boardIndexByNodeId,
+                    isEditMode = isEditMode,
+                    categoryFilter = categoryFilter,
+                    selectedItem = selectedItem,
+                    onSelectItem = { selectedItem = it },
+                    onMoveFurniture = { id, nx, nz ->
+                        isDirty = true
+                        layoutState = layoutState.copy(
+                            furniture = layoutState.furniture.map { item -> if (item.id == id) item.copy(x = nx, z = nz) else item }
+                        )
+                    },
+                    onResizeFurniture = { id, newW, newD ->
+                        isDirty = true
+                        layoutState = layoutState.copy(
+                            furniture = layoutState.furniture.map { item -> if (item.id == id) item.copy(widthM = newW, depthM = newD) else item }
+                        )
+                    },
+                    onMoveAppliance = { key, nx, nz ->
+                        val existing = layoutState.appliances[key] ?: return@RoomBlueprint2DCanvas
+                        isDirty = true
+                        layoutState = layoutState.copy(appliances = layoutState.appliances + (key to existing.copy(x = nx, z = nz)))
+                    },
+                    onResizeAppliance = { key, newScale ->
+                        val existing = layoutState.appliances[key] ?: return@RoomBlueprint2DCanvas
+                        isDirty = true
+                        layoutState = layoutState.copy(appliances = layoutState.appliances + (key to existing.copy(scale = newScale)))
+                    },
+                    onToggleRelay = { nodeId, channelId ->
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        viewModel.toggleRelay(nodeId, channelId)
+                    },
+                    modifier = Modifier.fillMaxSize()
                 )
             }
 
-            if (roomRelays.isEmpty()) {
-                Box(
+            if (isEditMode) {
+                Row(
                     modifier = Modifier
-                        .align(Alignment.Center)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(SurfaceDark.copy(alpha = 0.92f))
-                        .padding(16.dp)
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("No Relays Assigned to $roomName", color = TextMuted, fontSize = 12.sp)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xE6131C31))
+                            .border(1.dp, CardBorder, RoundedCornerShape(10.dp))
+                            .clickable { showDimensionsDialog = true }
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.AspectRatio, contentDescription = null, tint = BrandAmber, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Room Size", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(BrandCyan)
+                            .clickable { showAddItemDialog = true }
+                            .padding(horizontal = 11.dp, vertical = 7.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Add, contentDescription = null, tint = Color(0xFF06101E), modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text("Add Item", color = Color(0xFF06101E), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            actionFeedback?.takeIf { it.isNotBlank() }?.let { msg ->
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xE60B2922))
+                        .border(1.dp, BrandGreen, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Check, contentDescription = null, tint = BrandGreen, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(msg, color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
+        if (isEditMode && selectedItem != null) {
+            RoomStageInspectorCard(
+                selectedItem = selectedItem!!,
+                layoutState = layoutState,
+                relays = roomRelays,
+                onUpdateFurniture = { updatedItem ->
+                    isDirty = true
+                    layoutState = layoutState.copy(
+                        furniture = layoutState.furniture.map { if (it.id == updatedItem.id) updatedItem else it }
+                    )
+                },
+                onDeleteFurniture = { id ->
+                    isDirty = true
+                    layoutState = layoutState.copy(furniture = layoutState.furniture.filterNot { it.id == id })
+                    selectedItem = null
+                },
+                onUpdateAppliance = { key, updatedPlacement ->
+                    isDirty = true
+                    layoutState = layoutState.copy(appliances = layoutState.appliances + (key to updatedPlacement))
+                },
+                onClearSelection = { selectedItem = null },
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
 
-        // 4. Bottom Blueprint Toolbar: [ Devices | Toggle Labels | All OFF | View ]
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(56.dp)
-                .clip(RoundedCornerShape(28.dp))
                 .background(SurfaceDark)
-                .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.SpaceAround,
-            verticalAlignment = Alignment.CenterVertically
+                .border(1.dp, CardBorder)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            BlueprintToolAction(icon = Icons.Default.Devices, label = "Devices", onClick = onNavigateToDevices)
-            BlueprintToolAction(icon = Icons.Default.PowerOff, label = "All OFF", onClick = {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                viewModel.batchRoom(roomName, false)
-            })
-            BlueprintToolAction(icon = Icons.Default.PowerSettingsNew, label = "All ON", onClick = {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                viewModel.batchRoom(roomName, true)
-            })
-            BlueprintToolAction(
-                icon = if (showLabels) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                label = "Labels",
-                onClick = { showLabels = !showLabels }
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChipPill("All (${roomRelays.size})", categoryFilter == null, BrandBlueLight) { categoryFilter = null }
+                val fans = roomRelays.count { RelayCategory.classify(it) == RelayCategory.FAN }
+                if (fans > 0) FilterChipPill("Fans ($fans)", categoryFilter == RelayCategory.FAN, BrandCyan) {
+                    categoryFilter = if (categoryFilter == RelayCategory.FAN) null else RelayCategory.FAN
+                }
+                val lights = roomRelays.count { RelayCategory.classify(it) == RelayCategory.LIGHT }
+                if (lights > 0) FilterChipPill("Lights ($lights)", categoryFilter == RelayCategory.LIGHT, BrandAmber) {
+                    categoryFilter = if (categoryFilter == RelayCategory.LIGHT) null else RelayCategory.LIGHT
+                }
+                val media = roomRelays.count { RelayCategory.classify(it) == RelayCategory.MEDIA }
+                if (media > 0) FilterChipPill("Media ($media)", categoryFilter == RelayCategory.MEDIA, BrandPurple) {
+                    categoryFilter = if (categoryFilter == RelayCategory.MEDIA) null else RelayCategory.MEDIA
+                }
+                val sockets = roomRelays.count { RelayCategory.classify(it) == RelayCategory.SOCKET }
+                if (sockets > 0) FilterChipPill("Sockets ($sockets)", categoryFilter == RelayCategory.SOCKET, BrandGreen) {
+                    categoryFilter = if (categoryFilter == RelayCategory.SOCKET) null else RelayCategory.SOCKET
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                FilterChipPill("All ON", false, BrandGreen) { viewModel.batchRoom(roomName, true) }
+                FilterChipPill("All OFF", false, BrandRed) { viewModel.batchRoom(roomName, false) }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Scenes:", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                layoutState.scenes.forEach { scene ->
+                    SceneChip(scene) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        viewModel.executeRoomScene(scene)
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(CardDark)
+                        .border(1.dp, BrandBlueLight.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                        .clickable { showSaveSceneDialog = true }
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, tint = BrandBlueLight, modifier = Modifier.size(13.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text("Save Scene", color = BrandBlueLight, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
     }
-}
 
-@Composable
-fun BlueprintInteractivePin(
-    label: String,
-    active: Boolean,
-    color: Color,
-    pulse: Float,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Column(
-        modifier = modifier.clickable(onClick = onClick),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Box(
-            modifier = Modifier
-                .size(40.dp)
-                .clip(CircleShape)
-                .background(if (active) color.copy(alpha = pulse * 0.42f) else SwitchOffBg)
-                .border(2.dp, if (active) color else CardBorder, CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(16.dp)
-                    .clip(CircleShape)
-                    .background(if (active) color else TextMuted)
-            )
-        }
-        Spacer(modifier = Modifier.height(3.dp))
-        Text(
-            text = label,
-            fontSize = 9.sp,
-            color = if (active) color else TextMuted,
-            fontWeight = FontWeight.Bold,
-            lineHeight = 11.sp,
-            textAlign = TextAlign.Center
+    if (showAddItemDialog) {
+        AddFurnitureItemDialog(
+            dimensions = layoutState.dimensions,
+            onDismiss = { showAddItemDialog = false },
+            onAddItem = { newItem ->
+                layoutState = layoutState.copy(furniture = layoutState.furniture + newItem)
+                selectedItem = StageSelection.Furniture(newItem.id)
+                isDirty = true
+                showAddItemDialog = false
+            }
+        )
+    }
+
+    if (showDimensionsDialog) {
+        EditRoomDimensionsDialog(
+            initialDimensions = layoutState.dimensions,
+            onDismiss = { showDimensionsDialog = false },
+            onApply = { newDims ->
+                layoutState = layoutState.copy(dimensions = newDims)
+                isDirty = true
+                showDimensionsDialog = false
+            }
+        )
+    }
+
+    if (showSaveSceneDialog) {
+        SaveRoomSceneDialog(
+            roomRelays = roomRelays,
+            existingCount = layoutState.scenes.size,
+            onDismiss = { showSaveSceneDialog = false },
+            onSaveScene = { newScene ->
+                val updated = layoutState.copy(scenes = layoutState.scenes + newScene)
+                layoutState = updated
+                viewModel.saveRoomLayout(roomId, roomName, updated)
+                showSaveSceneDialog = false
+            }
         )
     }
 }
 
 @Composable
-fun BlueprintToolAction(
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit
-) {
-    Column(
+private fun ModePill(label: String, icon: ImageVector, selected: Boolean, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(
+                if (selected) Brush.horizontalGradient(listOf(BrandBlue, BrandPurple))
+                else Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent))
+            )
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = label, tint = if (selected) Color.White else TextSecondary, modifier = Modifier.size(14.dp))
+        Spacer(modifier = Modifier.width(5.dp))
+        Text(label, color = if (selected) Color.White else TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun SmallIconBtn(icon: ImageVector, desc: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(28.dp)
+            .clip(RoundedCornerShape(7.dp))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(icon, contentDescription = desc, tint = TextSecondary, modifier = Modifier.size(16.dp))
+    }
+}
+
+@Composable
+private fun FilterChipPill(label: String, selected: Boolean, accent: Color, onClick: () -> Unit) {
+    Box(
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) accent.copy(alpha = 0.22f) else CardDark)
+            .border(1.dp, if (selected) accent else CardBorder, RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+            .padding(horizontal = 10.dp, vertical = 5.dp)
     ) {
-        Icon(imageVector = icon, contentDescription = label, tint = TextSecondary, modifier = Modifier.size(20.dp))
-        Text(text = label, fontSize = 10.sp, color = TextMuted)
+        Text(label, color = if (selected) accent else TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun SceneChip(scene: RoomSceneModel, onClick: () -> Unit) {
+    val accent = when (scene.icon) {
+        "moon" -> BrandPurple
+        "tv" -> BrandBlueLight
+        "door" -> BrandAmber
+        else -> BrandCyan
+    }
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(accent.copy(alpha = 0.16f))
+            .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = when (scene.icon) {
+                "moon" -> Icons.Default.NightsStay
+                "tv" -> Icons.Default.Tv
+                "door" -> Icons.Default.PowerSettingsNew
+                else -> Icons.Default.Lightbulb
+            },
+            contentDescription = null,
+            tint = accent,
+            modifier = Modifier.size(13.dp)
+        )
+        Spacer(modifier = Modifier.width(5.dp))
+        Text(scene.name, color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
     }
 }

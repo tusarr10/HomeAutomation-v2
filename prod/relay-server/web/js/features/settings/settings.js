@@ -132,21 +132,21 @@ function renderActiveSettingsPanel(data) {
       <div class="settings-tab-panel">
         <div class="settings-card">
           <div class="settings-card-header">
-            <div class="settings-card-title">⚡ Tuya LAN Bridge & Smart Circuit Breaker</div>
-            <div class="settings-card-desc">Local LAN microservice integration for smart circuit breaker energy monitoring & safety trips.</div>
+            <div class="settings-card-title">⚡ Direct Tuya v3.5 Bridge & Smart Circuit Breaker</div>
+            <div class="settings-card-desc">Direct Go TCP (port 6668) local LAN integration with Central Server (:9100) fallback for circuit breaker monitoring & safety trips.</div>
           </div>
 
           <div class="settings-grid-2col">
             <div class="settings-field-group">
-              <label class="settings-field-label">Tuya Local Microservice URL</label>
-              <input type="text" id="tuya-portal-host" class="settings-input" value="${escapeHtml(t.portal_host || '127.0.0.1')}">
-              <span class="settings-field-hint">Host IP of the Python LAN poller portal</span>
+              <label class="settings-field-label">Breaker Direct LAN IP</label>
+              <input type="text" id="tuya-direct-ip" class="settings-input" value="${escapeHtml(t.ip || '192.168.1.25')}" readonly style="opacity: 0.85;">
+              <span class="settings-field-hint">Tuya v${escapeHtml(String(t.protocol_version || 3.5))} direct TCP port 6668 (configure device credentials in Circuit Breaker tab)</span>
             </div>
 
             <div class="settings-field-group">
-              <label class="settings-field-label">Microservice Port</label>
-              <input type="number" id="tuya-portal-port" class="settings-input" value="${t.portal_port || 8085}">
-              <span class="settings-field-hint">Default local gateway port is 8085</span>
+              <label class="settings-field-label">Tuya Device ID</label>
+              <input type="text" id="tuya-device-id" class="settings-input" value="${escapeHtml(t.device_id || 'd705ffaccaf4d0f1b1addg')}" readonly style="opacity: 0.7;">
+              <span class="settings-field-hint">Secondary fallback: Central Server (:9100)</span>
             </div>
 
             <div class="settings-field-group">
@@ -381,8 +381,7 @@ async function saveMqttSettings() {
 }
 
 async function saveTuyaSettings() {
-  const portal_host = document.getElementById("tuya-portal-host").value.trim();
-  const portal_port = Number(document.getElementById("tuya-portal-port").value);
+  const ip = document.getElementById("tuya-direct-ip")?.value.trim() || '';
   const poll_interval_ms = Number(document.getElementById("tuya-poll-interval").value);
   const voltage_limit = Number(document.getElementById("tuya-v-limit").value);
   const current_limit = Number(document.getElementById("tuya-c-limit").value);
@@ -392,7 +391,7 @@ async function saveTuyaSettings() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        tuya: { portal_host, portal_port, poll_interval_ms, voltage_limit, current_limit }
+        tuya: { ip, poll_interval_ms, voltage_limit, current_limit }
       })
     });
     const data = await res.json();
@@ -406,7 +405,9 @@ async function testTuyaBreakerConnection() {
   try {
     const res = await fetchWithAuth(`${API_BASE}/breaker/status`);
     const data = await res.json();
-    alert(`Tuya Breaker LAN Status: ${data.status || 'Online'} (Voltage: ${data.telemetry?.voltage || 256}V, Current: ${data.telemetry?.current || 2.23}A, Power: ${data.telemetry?.power || 491}W)`);
+    const d = data.reading?.decoded || data.telemetry || {};
+    const online = data.reading ? Boolean(data.reading.online) : (data.status !== 'Offline');
+    alert(`Tuya Breaker LAN Status: ${online ? 'Online' : 'Offline'} (Voltage: ${d.voltage_v ?? d.voltage ?? 0}V, Current: ${d.current_a ?? d.current ?? 0}A, Power: ${d.power_w ?? d.power ?? 0}W)`);
   } catch (err) {
     alert('Breaker query: ' + err.message);
   }

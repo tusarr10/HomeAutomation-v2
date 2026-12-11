@@ -336,6 +336,7 @@ class PowerNodeAlertTracker(
             title.contains("Voltage", ignoreCase = true)
         val isNode = catUpper == "NODE" || catUpper == "RESTART" ||
             title.contains("Node", ignoreCase = true)
+        val isTaskFailed = catUpper == "TASK_FAILED" || title.contains("Task Failed", ignoreCase = true)
 
         val sevUpper = event.severity.trim().uppercase()
         val severity = when {
@@ -346,7 +347,7 @@ class PowerNodeAlertTracker(
         }
 
         // Skip noisy startup / routine INFO messages unless they represent a clear power/node alert
-        if (severity == AlertSeverity.INFO && !isBreakerOrPower && !isNode) return
+        if (severity == AlertSeverity.INFO && !isBreakerOrPower && !isNode && !isTaskFailed) return
 
         val category = when {
             catUpper == "POWER" -> AlertCategory.POWER
@@ -356,6 +357,7 @@ class PowerNodeAlertTracker(
         }
 
         val targetRoute = when {
+            isTaskFailed -> "automation"
             isBreakerOrPower -> "breaker"
             isNode -> "devices"
             else -> "dashboard"
@@ -363,6 +365,7 @@ class PowerNodeAlertTracker(
 
         val resolvedNodeId = event.metadata?.resolvedNodeId.orEmpty()
         val notifKey = when {
+            isTaskFailed -> "task_fail_${event.id.ifBlank { title.hashCode() }}"
             title.contains("Breaker Offline", ignoreCase = true) -> "breaker_offline"
             title.contains("Power Restored", ignoreCase = true) && title.contains("Breaker", ignoreCase = true) -> "breaker_online"
             title.contains("Mains Power Loss", ignoreCase = true) -> "mains_voltage_loss"

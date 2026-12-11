@@ -18,13 +18,16 @@ import (
 )
 
 type Channel struct {
-	ID        int    `json:"id"`
-	ChannelID int    `json:"channelId,omitempty"`
-	Pin       int    `json:"pin"`
-	Name      string `json:"name"`
-	Room      string `json:"room,omitempty"`
-	Function  string `json:"function,omitempty"`
-	State     bool   `json:"state"`
+	ID          int    `json:"id"`
+	ChannelID   int    `json:"channelId,omitempty"`
+	Pin         int    `json:"pin"`
+	Name        string `json:"name"`
+	Room        string `json:"room,omitempty"`
+	Function    string `json:"function,omitempty"`
+	State       bool   `json:"state"`
+	ActiveLow   *bool  `json:"activeLow,omitempty"`
+	InitialMode int    `json:"initialMode,omitempty"`
+	Enabled     *bool  `json:"enabled,omitempty"`
 }
 
 type Sensor struct {
@@ -1901,6 +1904,14 @@ func (sm *StateManager) SyncNodeChannelsFromHardware(nodeID string, channels []C
 			if ch.State {
 				st = 1
 			}
+			activeLow := 1
+			if ch.ActiveLow != nil && !*ch.ActiveLow {
+				activeLow = 0
+			}
+			enabled := 1
+			if ch.Enabled != nil && !*ch.Enabled {
+				enabled = 0
+			}
 			relayRecords[i] = db.RelayRecord{
 				NodeID:         nodeID,
 				ChannelID:      ch.ID,
@@ -1908,12 +1919,14 @@ func (sm *StateManager) SyncNodeChannelsFromHardware(nodeID string, channels []C
 				Name:           ch.Name,
 				Room:           ch.Room,
 				Function:       ch.Function,
+				ActiveLow:      activeLow,
+				InitialMode:    ch.InitialMode,
 				CurrentState:   st,
 				RequestedState: st,
-				Enabled:        1,
+				Enabled:        enabled,
 			}
 		}
-		_ = sm.database.SyncNodeRelays(nodeID, relayRecords)
+		_ = sm.database.SyncNodeRelaysFromHardware(nodeID, relayRecords)
 	}
 
 	for _, ch := range channels {
@@ -1977,6 +1990,62 @@ func (sm *StateManager) SyncNodeChannelsFromHardware(nodeID string, channels []C
 // EmitLiveEvent manually broadcasts a live event through the WebSocket hub
 func (sm *StateManager) EmitLiveEvent(eventType string, data interface{}) {
 	sm.emit(eventType, data)
+}
+
+func (sm *StateManager) UpsertChannelMetadata(nodeID string, ch Channel) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	node, ok := sm.nodes[nodeID]
+	if !ok {
+		return
+	}
+	chID := ch.ChannelID
+	if chID == 0 {
+		chID = ch.ID
+	}
+	ch.ID = chID
+	ch.ChannelID = chID
+
+	updated := false
+	for i := range node.Channels {
+		curID := node.Channels[i].ChannelID
+		if curID == 0 {
+			curID = node.Channels[i].ID
+		}
+		if curID == chID {
+			if ch.Pin > 0 {
+				node.Channels[i].Pin = ch.Pin
+			}
+			if ch.Name != "" {
+				node.Channels[i].Name = ch.Name
+			}
+			if ch.Room != "" {
+				node.Channels[i].Room = ch.Room
+			}
+			if ch.Function != "" {
+				node.Channels[i].Function = ch.Function
+			}
+			if ch.ActiveLow != nil {
+				node.Channels[i].ActiveLow = ch.ActiveLow
+			}
+			if ch.Enabled != nil {
+				node.Channels[i].Enabled = ch.Enabled
+			}
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		node.Channels = append(node.Channels, ch)
+	}
+
+	sm.emit("relay_sync", map[string]interface{}{
+		"nodeId":   nodeID,
+		"node_id":  nodeID,
+		"count":    len(node.Channels),
+		"channels": node.Channels,
+	})
 }
 
 func (sm *StateManager) DeleteRelay(nodeID string, channelID int) bool {

@@ -1,6 +1,7 @@
 package com.smarthome.app.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -8,8 +9,10 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -17,11 +20,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.smarthome.app.data.model.HomeModel
 import com.smarthome.app.data.model.RelayAssignmentItem
+import com.smarthome.app.data.model.RelayCategory
 import com.smarthome.app.data.model.RoomModel
 import com.smarthome.app.ui.components.GlassCard
 import com.smarthome.app.ui.theme.*
@@ -51,17 +58,25 @@ fun RoomsScreen(
     val allRelays = bootstrap.relays
     val allHomes = bootstrap.homes
     val allNodes = bootstrap.nodes
+    val haptic = LocalHapticFeedback.current
 
     val roomsList: List<RoomModel> = remember(bootstrap.rooms, allRelays, allNodes) {
-        val baseRooms = bootstrap.rooms.toMutableList()
-        val existingNames = baseRooms.map { it.name.lowercase() }.toMutableSet()
+        val baseRooms = mutableListOf<RoomModel>()
+        val existingNames = mutableSetOf<String>()
+        bootstrap.rooms.forEach { rm ->
+            val key = rm.name.trim().lowercase()
+            if (key.isNotBlank() && existingNames.add(key)) {
+                baseRooms.add(rm.copy(name = rm.name.trim()))
+            }
+        }
         val extraRoomNames = (allRelays.map { it.room } + allNodes.map { it.resolvedRoom })
             .map { it.trim() }
-            .filter { it.isNotBlank() && it != "Unassigned" && !existingNames.contains(it.lowercase()) }
-            .distinct()
+            .filter {
+                val lower = it.lowercase()
+                it.isNotBlank() && lower != "unassigned" && lower != "unknown" && existingNames.add(lower)
+            }
 
         extraRoomNames.forEachIndexed { idx, rName ->
-            existingNames.add(rName.lowercase())
             baseRooms.add(
                 RoomModel(
                     id = "extra_$idx",
@@ -90,7 +105,7 @@ fun RoomsScreen(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onNavigateBack) {
-                    Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = TextPrimary)
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextPrimary)
                 }
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
@@ -322,36 +337,45 @@ fun RoomsScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 contentPadding = PaddingValues(bottom = 24.dp)
             ) {
-                items(roomsList) { room ->
-                    val relaysInRoom = allRelays.count { it.room.equals(room.name, ignoreCase = true) }
-                    val activeCount = allRelays.count { it.room.equals(room.name, ignoreCase = true) && it.state }
-                    val nodesInRoom = allNodes.count { it.resolvedRoom.equals(room.name, ignoreCase = true) }
-                        .takeIf { it > 0 } ?: room.nodesCount
+                items(roomsList, key = { it.name.lowercase() }) { room ->
+                    val roomRelays = allRelays.filter { it.room.trim().equals(room.name.trim(), ignoreCase = true) }
+                    val relaysInRoom = roomRelays.size
+                    val activeCount = roomRelays.count { it.state }
+                    val boardIdsInRoom = roomRelays.map { it.resolvedNodeId }.distinct()
+                    val nodesInRoom = allNodes.count { it.resolvedRoom.trim().equals(room.name.trim(), ignoreCase = true) }
+                    val switchboardCount = maxOf(boardIdsInRoom.size, nodesInRoom)
+
+                    val lights = roomRelays.filter { RelayCategory.classify(it) == RelayCategory.LIGHT }
+                    val fans = roomRelays.filter { RelayCategory.classify(it) == RelayCategory.FAN }
+                    val media = roomRelays.filter { RelayCategory.classify(it) == RelayCategory.MEDIA }
+                    val sockets = roomRelays.filter { RelayCategory.classify(it) == RelayCategory.SOCKET }
 
                     val (roomIcon, iconColor) = when {
                         room.name.contains("living", true) -> Pair(Icons.Default.Weekend, BrandGreen)
                         room.name.contains("bed", true) -> Pair(Icons.Default.Bed, BrandPurple)
+                        room.name.contains("tv", true) -> Pair(Icons.Default.Tv, BrandBlueLight)
                         room.name.contains("dining", true) -> Pair(Icons.Default.Restaurant, Color(0xFFEC4899))
                         room.name.contains("kitchen", true) -> Pair(Icons.Default.SoupKitchen, BrandAmber)
-                        room.name.contains("veranda", true) || room.name.contains("balcony", true) -> Pair(Icons.Default.Yard, BrandGreen)
-                        room.name.contains("utility", true) || room.name.contains("hall", true) -> Pair(Icons.Default.Settings, BrandCyan)
+                        room.name.contains("veranda", true) || room.name.contains("garden", true) || room.name.contains("balcony", true) -> Pair(Icons.Default.Yard, BrandGreen)
+                        room.name.contains("bath", true) -> Pair(Icons.Default.Shower, BrandCyan)
+                        room.name.contains("utility", true) || room.name.contains("hall", true) || room.name.contains("corridor", true) -> Pair(Icons.Default.Settings, BrandCyan)
                         room.name.contains("mains", true) -> Pair(Icons.Default.Bolt, BrandAmber)
-                        room.name.contains("general", true) -> Pair(Icons.Default.GridView, BrandBlueLight)
+                        room.name.contains("general", true) || room.name.contains("unassigned", true) -> Pair(Icons.Default.GridView, BrandBlueLight)
                         else -> Pair(Icons.Default.MeetingRoom, BrandBlueLight)
                     }
 
                     GlassCard(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(140.dp)
+                            .defaultMinSize(minHeight = 186.dp)
                             .clickable { onSelectRoom(room.name) },
-                        borderColor = if (activeCount > 0 || nodesInRoom > 0) BrandGreen.copy(alpha = 0.6f) else CardBorder.copy(alpha = 0.45f),
-                        backgroundColor = if (activeCount > 0) CardDark.copy(alpha = 0.96f) else SurfaceDark.copy(alpha = 0.85f),
-                        contentPadding = PaddingValues(14.dp)
+                        borderColor = if (activeCount > 0) BrandGreen.copy(alpha = 0.65f) else if (switchboardCount > 0) iconColor.copy(alpha = 0.35f) else CardBorder.copy(alpha = 0.45f),
+                        backgroundColor = if (activeCount > 0) CardDark.copy(alpha = 0.96f) else SurfaceDark.copy(alpha = 0.88f),
+                        contentPadding = PaddingValues(13.dp)
                     ) {
                         Column(
-                            modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.SpaceBetween
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -360,23 +384,28 @@ fun RoomsScreen(
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(38.dp)
+                                        .size(36.dp)
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(iconColor.copy(alpha = 0.16f)),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Icon(imageVector = roomIcon, contentDescription = null, tint = iconColor, modifier = Modifier.size(22.dp))
+                                    Icon(imageVector = roomIcon, contentDescription = null, tint = iconColor, modifier = Modifier.size(20.dp))
                                 }
 
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    if (activeCount > 0) {
+                                    if (relaysInRoom > 0) {
                                         Box(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(8.dp))
-                                                .background(BrandGreenGlow)
+                                                .background(if (activeCount > 0) BrandGreenGlow else SurfaceDark)
                                                 .padding(horizontal = 7.dp, vertical = 3.dp)
                                         ) {
-                                            Text("$activeCount ON", fontSize = 10.sp, color = BrandGreen, fontWeight = FontWeight.Bold)
+                                            Text(
+                                                text = "$activeCount/$relaysInRoom ON",
+                                                fontSize = 10.sp,
+                                                color = if (activeCount > 0) BrandGreen else TextMuted,
+                                                fontWeight = FontWeight.Bold
+                                            )
                                         }
                                     }
                                     var roomMenuExpanded by remember { mutableStateOf(false) }
@@ -422,15 +451,115 @@ fun RoomsScreen(
                             }
 
                             Column {
-                                Text(room.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                                Text(
+                                    text = room.name,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = "$nodesInRoom nodes • $relaysInRoom relays",
+                                    text = "$switchboardCount ${if (switchboardCount == 1) "board" else "boards"} • ${room.floor ?: "Ground"}",
                                     fontSize = 11.sp,
-                                    color = TextSecondary
+                                    color = TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                            }
+
+                            // Category summary counters row (Lights, Fans, Media, Sockets)
+                            if (roomRelays.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (lights.isNotEmpty()) {
+                                        RoomMiniCategoryCounter(Icons.Default.Lightbulb, lights.count { it.state }, lights.size, BrandAmber)
+                                    }
+                                    if (fans.isNotEmpty()) {
+                                        RoomMiniCategoryCounter(Icons.Default.Cyclone, fans.count { it.state }, fans.size, BrandCyan)
+                                    }
+                                    if (media.isNotEmpty()) {
+                                        RoomMiniCategoryCounter(Icons.Default.Tv, media.count { it.state }, media.size, BrandBlueLight)
+                                    }
+                                    if (sockets.isNotEmpty()) {
+                                        RoomMiniCategoryCounter(Icons.Default.Outlet, sockets.count { it.state }, sockets.size, BrandGreen)
+                                    }
+                                }
+
+                                // Quick inline toggles (up to 3) + 1-tap All OFF / All ON
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        roomRelays.take(3).forEach { relay ->
+                                            val cat = RelayCategory.classify(relay)
+                                            val accent = when (cat) {
+                                                RelayCategory.FAN -> BrandCyan
+                                                RelayCategory.LIGHT -> BrandAmber
+                                                RelayCategory.MEDIA -> BrandBlueLight
+                                                RelayCategory.SOCKET -> BrandGreen
+                                                RelayCategory.SENSOR -> BrandPurple
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(28.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (relay.state) accent.copy(alpha = 0.25f) else SwitchOffBg)
+                                                    .border(
+                                                        1.dp,
+                                                        if (relay.state) accent else CardBorder,
+                                                        CircleShape
+                                                    )
+                                                    .clickable {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        viewModel.toggleRelay(relay.resolvedNodeId, relay.resolvedChannelId)
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = when (cat) {
+                                                        RelayCategory.FAN -> Icons.Default.Cyclone
+                                                        RelayCategory.LIGHT -> Icons.Default.Lightbulb
+                                                        RelayCategory.MEDIA -> Icons.Default.Tv
+                                                        RelayCategory.SOCKET -> Icons.Default.Outlet
+                                                        RelayCategory.SENSOR -> Icons.Default.Sensors
+                                                    },
+                                                    contentDescription = relay.name,
+                                                    tint = if (relay.state) accent else TextSecondary,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    val turnOn = activeCount == 0
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (turnOn) BrandGreen.copy(alpha = 0.16f) else BrandRed.copy(alpha = 0.18f))
+                                            .clickable {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                viewModel.batchRoom(room.name, turnOn)
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = if (turnOn) "All ON" else "All OFF",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (turnOn) BrandGreen else BrandRed
+                                        )
+                                    }
+                                }
+                            } else {
                                 Text(
-                                    text = room.floor ?: "Ground",
+                                    text = "Tap ⋮ to assign channels",
                                     fontSize = 10.sp,
                                     color = TextMuted
                                 )
@@ -716,6 +845,31 @@ fun RoomsScreen(
             dismissButton = {
                 TextButton(onClick = { assignChannelsRoom = null }) { Text("Cancel", color = TextSecondary) }
             }
+        )
+    }
+}
+
+@Composable
+private fun RoomMiniCategoryCounter(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    activeCount: Int,
+    totalCount: Int,
+    tint: Color
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (activeCount > 0) tint.copy(alpha = 0.16f) else SurfaceDark)
+            .padding(horizontal = 5.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Icon(icon, contentDescription = null, tint = if (activeCount > 0) tint else TextMuted, modifier = Modifier.size(11.dp))
+        Text(
+            text = "$activeCount/$totalCount",
+            fontSize = 9.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (activeCount > 0) tint else TextSecondary
         )
     }
 }

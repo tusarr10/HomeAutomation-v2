@@ -7,6 +7,7 @@ import { fetchWithAuth } from '../../api/http-client.js';
 import { showToast } from '../../shared/toast.js';
 import { openModal, closeModal, closeAppModal } from '../../shared/modal.js';
 import { escapeHtml, formatBytes, formatUptime, formatPinBadge, timeAgo } from '../../shared/formatters.js';
+import { renderApplianceSvg } from '../../utils/icons.js';
 
 // VIEW ②: RELAYS & I/O (PROFESSIONAL MULTI-VIEW & INTERACTIVE CONTROL)
 // ==========================================================================
@@ -708,7 +709,7 @@ function renderRelaysPinMatrixView(nodes, relays, homes = []) {
             const isOn = Boolean(r.current_state);
             const pinNum = r.pin != null ? r.pin : r.channel_id;
             const isSensor = (r.pin_mode === 'SENSOR_INPUT' || r.function === 'Sensor' || Boolean(r.sensor_type));
-            const iconSymbol = getApplianceIcon(r.icon || 'light');
+            const iconSymbol = renderApplianceSvg(r.name, r.function, r.icon, { size: 20 });
             const pinLabel = getGpioPinLabel(pinNum);
 
             // Role Badge styling

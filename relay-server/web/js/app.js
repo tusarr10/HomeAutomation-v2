@@ -26,6 +26,9 @@ import * as Dashboard from './features/dashboard/dashboard.js';
 import * as Devices from './features/devices/devices.js';
 import * as Relays from './features/relays/relays.js';
 import * as RoomsHomes from './features/rooms-homes/rooms-homes.js';
+import { bindHomeControlGlobals } from './features/rooms-homes/home-control.js';
+import { bindScenesGlobals } from './features/scenes/scenes.js';
+import { bindTasksGlobals } from './features/tasks/tasks.js';
 import * as Sensors from './features/sensors/sensors.js';
 import * as Automation from './features/automation/automation.js';
 import * as Firmware from './features/firmware/firmware.js';
@@ -51,6 +54,9 @@ setupFetchInterceptor();
 
 // Bind legacy window globals
 bindLegacyGlobals();
+bindHomeControlGlobals();
+bindScenesGlobals();
+bindTasksGlobals();
 
 // Initialize application on DOM ready
 if (typeof document !== 'undefined') {

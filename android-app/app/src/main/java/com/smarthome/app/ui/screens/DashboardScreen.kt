@@ -1,6 +1,7 @@
 package com.smarthome.app.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,6 +22,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -34,6 +36,7 @@ import androidx.compose.ui.window.Dialog
 import com.smarthome.app.data.model.ConnectionMode
 import com.smarthome.app.data.model.ConnectionProfile
 import com.smarthome.app.data.model.ConnectionState
+import com.smarthome.app.data.model.RelayCategory
 import com.smarthome.app.notifications.AlertSeverity
 import com.smarthome.app.notifications.PowerNodeAlert
 import com.smarthome.app.ui.components.ConnectionPill
@@ -56,6 +59,7 @@ fun DashboardScreen(
     onNavigateToSystemNetwork: () -> Unit,
     onNavigateToAlerts: () -> Unit,
     onNavigateToFloorPlan: (String) -> Unit,
+    onNavigateToRoomControl: (String) -> Unit = onNavigateToFloorPlan,
     modifier: Modifier = Modifier
 ) {
     val bootstrap by viewModel.bootstrapState.collectAsState()
@@ -569,15 +573,118 @@ fun DashboardScreen(
             }
         }
 
-        // 4. Quick Control Section (4 Colored Action Tiles)
+        // 3b. 4-Tile Category & Live Load Row (Lights | Fans | Sockets | Live Load)
+        item {
+            val lightsCount = relays.count { RelayCategory.classify(it) == RelayCategory.LIGHT }
+            val fansCount = relays.count { RelayCategory.classify(it) == RelayCategory.FAN }
+            val socketsCount = relays.count { RelayCategory.classify(it) == RelayCategory.SOCKET }
+            val liveLoadText = if (breaker.displayPower >= 1000.0) {
+                "%.2f kW".format(breaker.displayPower / 1000.0)
+            } else {
+                "%.0f W".format(breaker.displayPower)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CompactCategoryMetricTile("Lights", "$lightsCount", Icons.Default.Lightbulb, BrandAmber, Modifier.weight(1f)) {
+                    onNavigateToRooms()
+                }
+                CompactCategoryMetricTile("Fans", "$fansCount", Icons.Default.Cyclone, BrandCyan, Modifier.weight(1f)) {
+                    onNavigateToRooms()
+                }
+                CompactCategoryMetricTile("Sockets", "$socketsCount", Icons.Default.Outlet, BrandPurple, Modifier.weight(1f)) {
+                    onNavigateToRooms()
+                }
+                CompactCategoryMetricTile("Live Load", liveLoadText, Icons.Default.Bolt, BrandGreen, Modifier.weight(1f)) {
+                    onNavigateToBreaker()
+                }
+            }
+        }
+
+        // 4. Rooms 2x2 Visual Summary Grid (Left Phone Parity)
+        item {
+            val previewRooms = remember(bootstrap.rooms, relays) {
+                val list = bootstrap.rooms.filter { !it.name.equals("Mains", true) && !it.name.equals("unassigned", true) }
+                val fallback = relays.map { it.room }.distinct().filter {
+                    it.isNotBlank() && !it.equals("General", true) && !it.equals("Mains", true)
+                }.map { com.smarthome.app.data.model.RoomModel(name = it) }
+                (if (list.isNotEmpty()) list else fallback).take(4)
+            }
+            if (previewRooms.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Rooms",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "View All >",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = BrandBlueLight,
+                            modifier = Modifier.clickable { onNavigateToRooms() }
+                        )
+                    }
+
+                    previewRooms.chunked(2).forEach { rowRooms ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            rowRooms.forEach { rm ->
+                                val rmRelays = relays.filter { it.room.trim().equals(rm.name.trim(), ignoreCase = true) }
+                                val onCount = rmRelays.count { it.state }
+                                DashboardRoomPreviewTile(
+                                    roomName = rm.name,
+                                    activeCount = onCount,
+                                    totalCount = rmRelays.size,
+                                    onClick = { onNavigateToRoomControl(rm.name) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (rowRooms.size == 1) Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4b. Quick Scenes Section (Sleep | Movie | Leave | All OFF + All ON)
         item {
             Column(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = "Quick Control",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimary
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Quick Scenes",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "All ON",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = BrandGreen,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(BrandGreenGlow)
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                viewModel.triggerQuickScene("all on")
+                            }
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
                 Spacer(modifier = Modifier.height(10.dp))
 
                 Row(
@@ -585,49 +692,49 @@ fun DashboardScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     QuickActionButton(
-                        label = "All ON",
-                        icon = Icons.Default.PowerSettingsNew,
-                        color = BrandGreen,
-                        bgColor = BrandGreen.copy(alpha = 0.18f),
+                        label = "Sleep",
+                        icon = Icons.Default.NightsStay,
+                        color = Color.White,
+                        bgColor = Color(0xFF3B2F7F),
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.triggerQuickScene("all on")
+                            viewModel.triggerQuickScene("sleep")
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    QuickActionButton(
+                        label = "Movie",
+                        icon = Icons.Default.PlayArrow,
+                        color = Color.White,
+                        bgColor = Color(0xFF1E3A8A),
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            viewModel.triggerQuickScene("movie")
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    QuickActionButton(
+                        label = "Leave",
+                        icon = Icons.Default.Home,
+                        color = Color.White,
+                        bgColor = Color(0xFF0F5246),
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            viewModel.triggerQuickScene("leave")
                         },
                         modifier = Modifier.weight(1f)
                     )
 
                     QuickActionButton(
                         label = "All OFF",
-                        icon = Icons.Default.PowerOff,
-                        color = BrandRed,
-                        bgColor = BrandRed.copy(alpha = 0.18f),
+                        icon = Icons.Default.PowerSettingsNew,
+                        color = Color.White,
+                        bgColor = Color(0xFF6B1D24),
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             viewModel.triggerQuickScene("all off")
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-
-                    QuickActionButton(
-                        label = "Home",
-                        icon = Icons.Default.Home,
-                        color = BrandBlueLight,
-                        bgColor = BrandBlue.copy(alpha = 0.22f),
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.triggerQuickScene("home")
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-
-                    QuickActionButton(
-                        label = "Away",
-                        icon = Icons.Default.Shield,
-                        color = BrandPurple,
-                        bgColor = BrandPurple.copy(alpha = 0.18f),
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.triggerQuickScene("away")
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -635,13 +742,13 @@ fun DashboardScreen(
             }
         }
 
-        // 5. Interactive 2D Floor Plan & Smart Breaker Shortcut Cards
+        // 5. Interactive 3D / 2D Room Stage Shortcut Card
         item {
             val firstRoomName = bootstrap.rooms.firstOrNull()?.name ?: relays.firstOrNull()?.room ?: "Living Room"
             GlassCard(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { onNavigateToFloorPlan(firstRoomName) },
+                    .clickable { onNavigateToRoomControl(firstRoomName) },
                 borderColor = BrandBlue.copy(alpha = 0.4f),
                 backgroundColor = SurfaceDark.copy(alpha = 0.95f),
                 contentPadding = PaddingValues(16.dp)
@@ -663,16 +770,16 @@ fun DashboardScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Layers,
+                                imageVector = Icons.Default.ViewInAr,
                                 contentDescription = null,
-                                tint = BrandBlueLight,
+                                tint = BrandCyan,
                                 modifier = Modifier.size(22.dp)
                             )
                         }
 
                         Column {
                             Text(
-                                text = "Floor Plan (2D Blueprint)",
+                                text = "3D Isometric & 2D Blueprint",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = TextPrimary
@@ -1384,5 +1491,97 @@ private fun MainsTelemetryTile(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+@Composable
+private fun CompactCategoryMetricTile(
+    label: String,
+    value: String,
+    icon: ImageVector,
+    tint: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(SurfaceDark.copy(alpha = 0.92f))
+            .border(1.dp, CardBorder, RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 10.dp, horizontal = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(18.dp))
+        Text(value, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        Text(label, color = TextSecondary, fontSize = 10.sp, maxLines = 1)
+    }
+}
+
+@Composable
+private fun DashboardRoomPreviewTile(
+    roomName: String,
+    activeCount: Int,
+    totalCount: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val (icon, gStart, gEnd) = when {
+        roomName.contains("bed", true) -> Triple(Icons.Default.Bed, Color(0xFF1E294A), Color(0xFF2E1E4A))
+        roomName.contains("living", true) -> Triple(Icons.Default.Weekend, Color(0xFF192B3E), Color(0xFF282438))
+        roomName.contains("tv", true) -> Triple(Icons.Default.Tv, Color(0xFF172B47), Color(0xFF111C33))
+        roomName.contains("kitchen", true) -> Triple(Icons.Default.SoupKitchen, Color(0xFF2A261E), Color(0xFF181C2E))
+        else -> Triple(Icons.Default.MeetingRoom, Color(0xFF19273D), Color(0xFF101929))
+    }
+
+    Box(
+        modifier = modifier
+            .height(92.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Brush.linearGradient(listOf(gStart, gEnd)))
+            .border(
+                1.dp,
+                if (activeCount > 0) BrandGreen.copy(alpha = 0.55f) else CardBorder,
+                RoundedCornerShape(14.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(11.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = Color.White.copy(alpha = 0.16f),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .size(38.dp)
+        )
+        Column(
+            modifier = Modifier.align(Alignment.BottomStart),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Text(
+                text = roomName,
+                color = TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(if (activeCount > 0) BrandGreen else TextMuted)
+                )
+                Text(
+                    text = "$activeCount / $totalCount ON",
+                    color = if (activeCount > 0) BrandGreen else TextSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
     }
 }

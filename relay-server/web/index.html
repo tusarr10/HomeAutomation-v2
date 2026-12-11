@@ -15,7 +15,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
   <link rel="apple-touch-icon" href="/assets/logo.svg">
-  <link rel="stylesheet" href="/assets/style.css?v=2.7.0">
+  <link rel="stylesheet" href="/assets/style.css?v=2.9.7">
 </head>
 <body>
   <!-- DEDICATED FULLSCREEN LOGIN SCREEN -->
@@ -80,72 +80,105 @@
     </div>
 
     <ul class="nav-list">
-      <li class="nav-item active" data-view="overview">
-        <span class="nav-icon">🏠</span>
-        <span>Dashboard</span>
+      <li class="nav-section-header" onclick="toggleNavGroup('everyday')">
+        <span>EVERYDAY</span>
+        <span class="nav-chev" id="nav-chev-everyday">▾</span>
       </li>
-      <li class="nav-item" data-view="nodes">
-        <span class="nav-icon">🔲</span>
-        <span>Devices</span>
+      <div class="nav-group-body" id="nav-group-everyday">
+        <li class="nav-item active" data-view="home-control">
+          <span class="nav-icon">🏠</span>
+          <span>Home</span>
+        </li>
+        <li class="nav-item" data-view="scenes">
+          <span class="nav-icon">✨</span>
+          <span>Scenes</span>
+        </li>
+        <li class="nav-item" data-view="automation">
+          <span class="nav-icon">⚙️</span>
+          <span>Automation</span>
+        </li>
+        <li class="nav-item" data-view="tasks">
+          <span class="nav-icon">⏱️</span>
+          <span>Pending Tasks</span>
+          <span id="nav-tasks-badge" class="status-badge badge-info" style="display: none; font-size: 9px; padding: 1px 6px; margin-left: auto;">0</span>
+        </li>
+      </div>
+
+      <li class="nav-section-header" onclick="toggleNavGroup('monitoring')">
+        <span>MONITORING</span>
+        <span class="nav-chev" id="nav-chev-monitoring">▾</span>
       </li>
-      <li class="nav-item" data-view="relays">
-        <span class="nav-icon">🔌</span>
-        <span>Relays & Actuators</span>
+      <div class="nav-group-body" id="nav-group-monitoring">
+        <li class="nav-item" data-view="breaker">
+          <span class="nav-icon">⚡</span>
+          <span>Smart Breaker & Energy</span>
+          <span class="status-badge badge-online" style="font-size: 9px; padding: 1px 5px; margin-left: auto;">LAN</span>
+        </li>
+        <li class="nav-item" data-view="sensors">
+          <span class="nav-icon">📡</span>
+          <span>Sensors & Telemetry</span>
+        </li>
+        <li class="nav-item" data-view="events">
+          <span class="nav-icon">📋</span>
+          <span>Logs & Events</span>
+        </li>
+        <li class="nav-item" data-view="notifications">
+          <span class="nav-icon">🔔</span>
+          <span>Notifications</span>
+          <span id="nav-notif-badge" class="status-badge badge-offline" style="display: none; font-size: 9px; padding: 1px 5px; margin-left: auto;">0</span>
+        </li>
+      </div>
+
+      <li class="nav-section-header admin-only-nav" onclick="toggleNavGroup('admin')">
+        <span>ADMINISTRATION</span>
+        <span class="nav-chev" id="nav-chev-admin">▾</span>
       </li>
-      <li class="nav-item" data-view="sensors">
-        <span class="nav-icon">📡</span>
-        <span>Sensors & Telemetry</span>
-      </li>
-      <li class="nav-item" data-view="rooms-homes">
-        <span class="nav-icon">🏠</span>
-        <span>Rooms & Homes</span>
-      </li>
-      <li class="nav-item" data-view="breaker">
-        <span class="nav-icon">⚡</span>
-        <span>Smart Breaker</span>
-        <span class="status-badge badge-online" style="font-size: 9px; padding: 1px 5px; margin-left: auto;">LAN</span>
-      </li>
-      <li class="nav-item" data-view="automation">
-        <span class="nav-icon">⚙️</span>
-        <span>Automation</span>
-      </li>
-      <li class="nav-item" data-view="firmware">
-        <span class="nav-icon">☁️</span>
-        <span>OTA Updates</span>
-      </li>
-      <li class="nav-item" data-view="littlefs">
-        <span class="nav-icon">📁</span>
-        <span>File Explorer</span>
-      </li>
-      <li class="nav-item" data-view="events">
-        <span class="nav-icon">📋</span>
-        <span>Logs & Events</span>
-      </li>
-      <li class="nav-item" data-view="notifications">
-        <span class="nav-icon">🔔</span>
-        <span>Notifications</span>
-        <span id="nav-notif-badge" class="status-badge badge-offline" style="display: none; font-size: 9px; padding: 1px 5px; margin-left: auto;">0</span>
-      </li>
-      <li class="nav-item" data-view="network">
-        <span class="nav-icon">🌐</span>
-        <span>System</span>
-      </li>
-      <li class="nav-item" data-view="users">
-        <span class="nav-icon">👥</span>
-        <span>Users & RBAC</span>
-      </li>
-      <li class="nav-item" data-view="database">
-        <span class="nav-icon">💾</span>
-        <span>Backup & Restore</span>
-      </li>
-      <li class="nav-item" data-view="settings">
-        <span class="nav-icon">🛠️</span>
-        <span>Settings</span>
-      </li>
-      <li class="nav-item" data-view="system-api">
-        <span class="nav-icon">⚡</span>
-        <span>Developer APIs</span>
-      </li>
+      <div class="nav-group-body admin-only-nav" id="nav-group-admin">
+        <li class="nav-item admin-only-nav" data-view="overview">
+          <span class="nav-icon">📊</span>
+          <span>Admin Dashboard</span>
+        </li>
+        <li class="nav-item admin-only-nav" data-view="rooms-homes">
+          <span class="nav-icon">🛋️</span>
+          <span>Manage Rooms & Homes</span>
+        </li>
+        <li class="nav-item admin-only-nav" data-view="nodes">
+          <span class="nav-icon">🔲</span>
+          <span>Devices</span>
+        </li>
+        <li class="nav-item admin-only-nav" data-view="relays">
+          <span class="nav-icon">🔌</span>
+          <span>Relays & Actuators</span>
+        </li>
+        <li class="nav-item admin-only-nav" data-view="firmware">
+          <span class="nav-icon">☁️</span>
+          <span>OTA Updates</span>
+        </li>
+        <li class="nav-item admin-only-nav" data-view="littlefs">
+          <span class="nav-icon">📁</span>
+          <span>File Explorer</span>
+        </li>
+        <li class="nav-item admin-only-nav" data-view="network">
+          <span class="nav-icon">🌐</span>
+          <span>System</span>
+        </li>
+        <li class="nav-item admin-only-nav" data-view="users">
+          <span class="nav-icon">👥</span>
+          <span>Users & RBAC</span>
+        </li>
+        <li class="nav-item admin-only-nav" data-view="database">
+          <span class="nav-icon">💾</span>
+          <span>Backup & Restore</span>
+        </li>
+        <li class="nav-item admin-only-nav" data-view="settings">
+          <span class="nav-icon">🛠️</span>
+          <span>Settings</span>
+        </li>
+        <li class="nav-item admin-only-nav" data-view="system-api">
+          <span class="nav-icon">⚡</span>
+          <span>Developer APIs</span>
+        </li>
+      </div>
     </ul>
 
     <!-- Bottom Status Pill -->
@@ -236,7 +269,7 @@
   <!-- Floating Toast Notification Container -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script src="/js/dist/app.bundle.js?v=2.8.0"></script>
+  <script src="/js/dist/app.bundle.js?v=2.9.7"></script>
   <script>
     // Progressive Web App Service Worker Registration
     if ('serviceWorker' in navigator) {

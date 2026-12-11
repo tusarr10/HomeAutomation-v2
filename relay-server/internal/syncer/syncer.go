@@ -27,7 +27,6 @@ type CentralSyncer struct {
 	httpClient       *http.Client
 	isCentralAlive   bool
 	lastPingEpoch    int64
-	activePortalURL  string
 	tuyaClient       *tuya.Client
 	database         *db.DB
 	breakerFailCount int
@@ -40,11 +39,6 @@ func (s *CentralSyncer) SetDB(d *db.DB) {
 }
 
 func NewCentralSyncer(cfg *config.Config, sm *state.StateManager, spool *queue.EventSpool, cachePath string) *CentralSyncer {
-	portalURL := cfg.Breaker.PortalURL
-	if portalURL == "" {
-		portalURL = "http://192.168.1.10:8085"
-	}
-
 	var tc *tuya.Client
 	if cfg.Breaker.DirectIP != "" && cfg.Breaker.DeviceID != "" && cfg.Breaker.LocalKey != "" {
 		tc = tuya.NewClient(cfg.Breaker.DirectIP, cfg.Breaker.DeviceID, cfg.Breaker.LocalKey)
@@ -64,21 +58,8 @@ func NewCentralSyncer(cfg *config.Config, sm *state.StateManager, spool *queue.E
 				IdleConnTimeout:     30 * time.Second,
 			},
 		},
-		activePortalURL: portalURL,
-		tuyaClient:      tc,
+		tuyaClient: tc,
 	}
-}
-
-func (s *CentralSyncer) getActivePortalURL() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.activePortalURL
-}
-
-func (s *CentralSyncer) setActivePortalURL(url string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.activePortalURL = url
 }
 
 func (s *CentralSyncer) Start() {
@@ -473,54 +454,19 @@ func (s *CentralSyncer) pollBreaker() {
 		// log.Printf("[Central Syncer] Direct Tuya socket poll: %v (trying fallback)", err)
 	}
 
-	// SECONDARY FALLBACK: HTTP Portal / Central Server
-	currentPortal := s.getActivePortalURL()
-	candidates := []string{
-		currentPortal,
-		s.cfg.Breaker.PortalURL,
-		"http://192.168.1.10:8085",
-		"http://127.0.0.1:8085",
-		"http://192.168.1.2:8085",
-	}
-
+	// SECONDARY FALLBACK: Central Server API (:9100)
 	var rawData []byte
-	var successfulURL string
-
-	for _, cand := range candidates {
-		if cand == "" {
-			continue
-		}
-		endpoint := fmt.Sprintf("%s/api/status", strings.TrimRight(cand, "/"))
+	if s.cfg.Central.Enabled && s.IsCentralOnline() && s.cfg.Central.URL != "" {
+		endpoint := fmt.Sprintf("%s/api/v1/breaker/status", strings.TrimRight(s.cfg.Central.URL, "/"))
 		resp, err := s.httpClient.Get(endpoint)
 		if err == nil && resp.StatusCode == http.StatusOK {
 			body, readErr := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
 			if readErr == nil && len(body) > 0 {
 				rawData = body
-				successfulURL = cand
-				break
 			}
-		}
-		if resp != nil {
+		} else if resp != nil {
 			_ = resp.Body.Close()
-		}
-	}
-
-	if rawData == nil {
-		// Also try Central Server if online
-		if s.cfg.Central.Enabled && s.IsCentralOnline() {
-			endpoint := fmt.Sprintf("%s/api/v1/breaker/status", strings.TrimRight(s.cfg.Central.URL, "/"))
-			resp, err := s.httpClient.Get(endpoint)
-			if err == nil && resp.StatusCode == http.StatusOK {
-				body, readErr := io.ReadAll(resp.Body)
-				_ = resp.Body.Close()
-				if readErr == nil && len(body) > 0 {
-					rawData = body
-				}
-			}
-			if resp != nil {
-				_ = resp.Body.Close()
-			}
 		}
 	}
 
@@ -541,11 +487,6 @@ func (s *CentralSyncer) pollBreaker() {
 			}
 		}
 		return
-	}
-
-	if successfulURL != "" && successfulURL != currentPortal {
-		s.setActivePortalURL(successfulURL)
-		log.Printf("[Central Syncer] Connected to Circuit Breaker Portal at %s", successfulURL)
 	}
 
 	var bd state.BreakerData
@@ -577,6 +518,7 @@ func (s *CentralSyncer) SetBreakerDP(dp string, val interface{}) error {
 	tc := s.tuyaClient
 	s.mu.RUnlock()
 
+	var directErr error
 	if tc != nil {
 		err := tc.SetDP(dp, val)
 		if err == nil {
@@ -589,13 +531,19 @@ func (s *CentralSyncer) SetBreakerDP(dp string, val interface{}) error {
 			s.sm.UpdateBreaker(cur)
 			return nil
 		}
-		log.Printf("[Central Syncer] Direct Tuya SetDP(%s) error: %v (falling back to portal)", dp, err)
+		directErr = err
+		log.Printf("[Central Syncer] Direct Tuya SetDP(%s) error: %v", dp, err)
 	}
 
-	// FALLBACK: HTTP Portal
-	portalURL := s.getActivePortalURL()
-	endpoint := fmt.Sprintf("%s/api/control", strings.TrimRight(portalURL, "/"))
+	// SECONDARY FALLBACK: Central Server HTTP API (:9100)
+	if !s.cfg.Central.Enabled || !s.IsCentralOnline() || s.cfg.Central.URL == "" {
+		if directErr != nil {
+			return fmt.Errorf("direct Tuya SetDP(%s) failed: %w", dp, directErr)
+		}
+		return fmt.Errorf("direct Tuya client not initialized and Central fallback unavailable")
+	}
 
+	endpoint := fmt.Sprintf("%s/api/v1/breaker/control", strings.TrimRight(s.cfg.Central.URL, "/"))
 	payload := map[string]interface{}{
 		"dp":    dp,
 		"value": val,
@@ -604,7 +552,7 @@ func (s *CentralSyncer) SetBreakerDP(dp string, val interface{}) error {
 	b, _ := json.Marshal(payload)
 	resp, err := s.httpClient.Post(endpoint, "application/json", bytes.NewReader(b))
 	if err != nil {
-		return fmt.Errorf("failed to control breaker via direct socket or portal: %w", err)
+		return fmt.Errorf("failed to control breaker via direct socket (%v) or Central API: %w", directErr, err)
 	}
 	defer resp.Body.Close()
 
@@ -619,7 +567,7 @@ func (s *CentralSyncer) SetBreakerDP(dp string, val interface{}) error {
 		return nil
 	}
 
-	return fmt.Errorf("breaker portal returned status %d", resp.StatusCode)
+	return fmt.Errorf("central breaker fallback returned status %d", resp.StatusCode)
 }
 
 func applyDecodedDP(cur *state.BreakerData, dp string, val interface{}) {

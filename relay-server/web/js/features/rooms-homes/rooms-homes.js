@@ -7,6 +7,11 @@ import { fetchWithAuth } from '../../api/http-client.js';
 import { showToast } from '../../shared/toast.js';
 import { openModal, closeModal, closeAppModal } from '../../shared/modal.js';
 import { escapeHtml, formatBytes, formatUptime, formatPinBadge, timeAgo } from '../../shared/formatters.js';
+import { getRoomRelays, computeRoomStats, isSensorChannel as classifyIsSensor, parseRoomLayout, groupRelaysByBoard } from './room-classifier.js';
+import { renderSwitchboardsPanel, resetSwitchboardFilters } from './switchboards.js';
+import { renderRoomScenesStrip } from './room-scenes.js';
+import { renderRoomVisualStage, renderFloorApplianceNodes, stagePixelsToMetric, getRoomDimensions, getDefaultElevationY } from './room-visual-stage.js';
+import { renderApplianceSvg, renderUiSvg, QUICK_ICON_OPTIONS, resolveApplianceIconKey } from '../../utils/icons.js';
 
 // VIEW ③ & ④: ROOMS & HOMES MANAGEMENT (GROUPED BY HOME & 3D ROOM GUI)
 // ==========================================================================
@@ -15,20 +20,22 @@ let selectedRoomHomeFilter = 'all'; // 'all' or numeric homeId
 // Shared via core/state.js & window.activeViewingRoomId // null or numeric roomId
 let isRoomLayoutEditMode = false;
 let roomStageAngle = -42;
-let currentRoomViewMode = '2d'; // '2d' (architectural blueprint) or '3d' (isometric stage)
+let currentRoomViewMode = (typeof localStorage !== 'undefined' && localStorage.getItem('sh_room_view_mode')) || 'boards';
 // Shared via core/state.js & window.cachedRoomsList
 // Shared via core/state.js & window.cachedHomesList
 let cachedNodesList = [];
+let cachedRoomBreakerStatus = null;
 // Shared via core/state.js & window.cachedRelaysList
 
 async function loadRoomsAndHomes() {
   const container = document.getElementById("content-area");
   try {
-    const [homesRes, roomsRes, nodesRes, relaysRes] = await Promise.all([
+    const [homesRes, roomsRes, nodesRes, relaysRes, breakerRes] = await Promise.all([
       fetchWithAuth(`${API_BASE}/homes`),
       fetchWithAuth(`${API_BASE}/rooms`),
       fetchWithAuth(`${API_BASE}/nodes`),
-      fetchWithAuth(`${API_BASE}/relays`)
+      fetchWithAuth(`${API_BASE}/relays`),
+      fetchWithAuth(`${API_BASE}/breaker/status`).catch(() => null)
     ]);
 
     const homesData = await homesRes.json();
@@ -40,6 +47,7 @@ async function loadRoomsAndHomes() {
     cachedRoomsList = roomsData.rooms || [];
     cachedNodesList = Array.isArray(nodesData) ? nodesData : (nodesData.nodes || []);
     cachedRelaysList = Array.isArray(relaysData) ? relaysData : (relaysData.relays || []);
+    cachedRoomBreakerStatus = breakerRes ? await breakerRes.json().catch(() => null) : null;
 
     // Also update global cache if available
     cachedHomes = cachedHomesList;
@@ -65,50 +73,12 @@ function renderRoomsAndHomesView(homes, rooms, nodes, relays = cachedRelaysList)
     activeViewingRoomId = null;
   }
 
-  // Modern room photo collection with graceful fallback
-  const roomBackgrounds = {
-    'Living Room': 'https://images.unsplash.com/photo-1583847268964-b28dc8f51f92?w=500&q=80',
-    'Bedroom': 'https://images.unsplash.com/photo-1540518614846-7ede433c4550?w=500&q=80',
-    'Kitchen': 'https://images.unsplash.com/photo-1556911220-bff31c812dba?w=500&q=80',
-    'Dining': 'https://images.unsplash.com/photo-1617806118233-18e1de247200?w=500&q=80',
-    'Study': 'https://images.unsplash.com/photo-1518455027359-f3f8164ba6bd?w=500&q=80',
-    'Outside': 'https://images.unsplash.com/photo-1513694203232-719a280e022f?w=500&q=80',
-    'Garden': 'https://images.unsplash.com/photo-1585320806297-9794b3e4eeae?w=500&q=80',
-    'Bathroom': 'https://images.unsplash.com/photo-1584622650111-993a426fbf0a?w=500&q=80',
-    'Garage': 'https://images.unsplash.com/photo-1617814076367-b759c7d7e738?w=500&q=80',
-    'Main DB': 'https://images.unsplash.com/photo-1558494949-ef010cbdcc31?w=500&q=80',
-    'Office': 'https://images.unsplash.com/photo-1497366216548-37526070297c?w=500&q=80',
-    'Hall': 'https://images.unsplash.com/photo-1600585154340-be6161a56a0c?w=500&q=80',
-    'Balcony': 'https://images.unsplash.com/photo-1513694203232-719a280e022f?w=500&q=80',
-    'Home Cinema': 'https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=500&q=80'
-  };
-
   const getDeviceCountForRoom = (roomName, roomId) => {
     return nodes.filter(n => {
       const matchName = (n.room || '').toLowerCase() === (roomName || '').toLowerCase();
       const matchId = n.room_id && roomId && Number(n.room_id) === Number(roomId);
       return matchName || matchId;
     }).length;
-  };
-
-  const getRelaysForRoom = (roomName) => {
-    const targetRoom = (roomName || '').trim().toLowerCase();
-    return (relays || []).filter(r => {
-      const relayRoom = (r.room || '').trim().toLowerCase();
-      if (relayRoom && relayRoom !== 'general') {
-        return relayRoom === targetRoom;
-      }
-      const parentNode = (nodes || []).find(n => n.node_id === r.node_id);
-      if (parentNode && (parentNode.room || '').trim().toLowerCase() === targetRoom) {
-        const func = (r.function || '').toLowerCase();
-        const name = (r.name || '').toLowerCase();
-        if (func.includes('voltage') || func.includes('breaker') || name.includes('voltage') || name.includes('breaker')) {
-          return false;
-        }
-        return true;
-      }
-      return false;
-    });
   };
 
   // Filter homes if user selected a single home
@@ -122,10 +92,10 @@ function renderRoomsAndHomesView(homes, rooms, nodes, relays = cachedRelaysList)
       <div class="devices-topbar-actions">
         <div>
           <h2 style="font-size: 19px; font-weight: 700; color: #ffffff; margin: 0;" id="rooms-homes-title">
-            ${currentRoomsHomesSubTab === 'rooms' ? 'Rooms & Spaces' : 'Homes & Properties'}
+            ${currentRoomsHomesSubTab === 'rooms' ? '🛠️ Manage Rooms & Hardware Mapping' : '🏡 Manage Homes & Sites'}
           </h2>
           <p style="font-size: 12px; color: #94a3b8; margin: 3px 0 0 0;" id="rooms-homes-sub">
-            ${currentRoomsHomesSubTab === 'rooms' ? 'Rooms organized by Home with interactive 3D layout visualizer' : 'Manage multiple residences, villas, and commercial properties'}
+            ${currentRoomsHomesSubTab === 'rooms' ? 'Create/edit rooms, assign switchboards & relays, and rename pins or boards (control lives in Home)' : 'Create, edit, or remove residences and properties'}
           </p>
         </div>
         <div style="display: flex; align-items: center; gap: 12px;">
@@ -141,7 +111,7 @@ function renderRoomsAndHomesView(homes, rooms, nodes, relays = cachedRelaysList)
 
       <!-- HOME FILTER TABS (When on Rooms View) -->
       ${currentRoomsHomesSubTab === 'rooms' ? `
-        <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 20px; overflow-x: auto; padding-bottom: 4px;">
+        <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 18px; overflow-x: auto; padding-bottom: 4px;">
           <button class="subview-tab-btn ${selectedRoomHomeFilter === 'all' ? 'active' : ''}" onclick="filterRoomsByHome('all')">
             🏠 All Homes (${rooms.length} Rooms)
           </button>
@@ -156,165 +126,104 @@ function renderRoomsAndHomesView(homes, rooms, nodes, relays = cachedRelaysList)
         </div>
       ` : ''}
 
-      <!-- ROOMS GROUPED BY HOME -->
+      <!-- ROOMS GROUPED BY HOME (CLEAN ADMIN SETUP VIEW) -->
       <div id="rooms-view-container" style="display: ${currentRoomsHomesSubTab === 'rooms' ? 'block' : 'none'};">
         ${displayHomes.map(h => {
           const homeRooms = rooms.filter(r => r.home_id === h.id);
           const homeNodes = nodes.filter(n => n.home_id === h.id || (n.location && n.location.toLowerCase() === h.name.toLowerCase()));
-          const homeRelays = (relays || []).filter(r => {
-            const parentNode = nodes.find(n => n.node_id === r.node_id);
-            return parentNode && parentNode.home_id === h.id;
-          });
-
-          // Identify Home-level & Floor-level Common Utilities (Mains breaker, Voltage sensors, Floor common switches)
-          const commonRelays = (relays || []).filter(r => {
-            const parentNode = nodes.find(n => n.node_id === r.node_id);
-            const isHomeNode = parentNode && (parentNode.home_id === h.id || (!parentNode.home_id && h.name.includes('Primary')));
-            const roomName = (r.room || '').toLowerCase();
-            const isCommonRoom = roomName === 'general' || roomName === 'mains' || roomName === 'main db' || roomName === 'common' || roomName.includes('floor');
-            const isMainsDevice = (r.function && (r.function.toLowerCase().includes('breaker') || r.function.toLowerCase().includes('voltage'))) || 
-                                  (r.name && (r.name.toLowerCase().includes('breaker') || r.name.toLowerCase().includes('voltage') || r.name.toLowerCase().includes('mains')));
-            return isHomeNode && (isCommonRoom || isMainsDevice);
-          });
 
           return `
             <div class="home-rooms-group">
               <div class="home-rooms-group-header">
                 <div class="home-rooms-group-title">
-                  <span style="font-size: 24px;">🏡</span>
+                  <span style="font-size: 22px;">🏡</span>
                   <div>
                     <h3>${escapeHtml(h.name)}</h3>
                     <div style="font-size: 11px; color: #94a3b8; margin-top: 2px;">
-                      ${escapeHtml(h.address || h.description || 'Primary Smart Residence')} • 
+                      ${escapeHtml(h.address || h.description || 'Smart Property')} • 
                       <strong style="color: #38bdf8;">${homeRooms.length} Rooms</strong> • 
-                      <strong style="color: #10b981;">${homeNodes.length} Online Nodes</strong> • 
-                      <strong style="color: #f59e0b;">${homeRelays.length} Appliances</strong>
+                      <strong style="color: #10b981;">${homeNodes.length} Nodes</strong>
                     </div>
                   </div>
                 </div>
                 <div style="display: flex; align-items: center; gap: 8px;">
-                  <span class="home-rooms-badge">${homeRooms.length} Spaces</span>
-                  <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 10px;" onclick="showAddRoomModal(${h.id})">
-                    + Add Room
-                  </button>
+                  <button class="btn btn-secondary" style="font-size: 11px; padding: 5px 10px;" onclick="showEditHomeModal(${h.id})">✏️ Edit Home</button>
+                  <button class="btn-add-primary" style="font-size: 11px; padding: 6px 12px;" onclick="showAddRoomModal(${h.id})">+ Add Room</button>
                 </div>
               </div>
 
-              <!-- HOME MAINS & COMMON SHARED UTILITIES -->
-              ${commonRelays.length > 0 ? `
-                <div class="home-common-utilities-card">
-                  <div class="common-utilities-header">
-                    <div style="display: flex; align-items: center; gap: 10px;">
-                      <span style="font-size: 20px;">⚡</span>
-                      <div>
-                        <div style="font-size: 13px; font-weight: 700; color: #ffffff; display: flex; align-items: center; gap: 8px;">
-                          <span>Home Mains & Common Utilities</span>
-                          <span style="font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 4px; background: rgba(56, 189, 248, 0.15); color: #38bdf8;">
-                            ${commonRelays.length} Shared Channels
-                          </span>
-                        </div>
-                        <div style="font-size: 11px; color: #94a3b8; margin-top: 2px;">
-                          Common for all rooms, floors & apartments in ${escapeHtml(h.name)} • Main circuit breaker, voltage sensors & shared circuits
-                        </div>
-                      </div>
-                    </div>
-                    <div style="display: flex; align-items: center; gap: 8px;">
-                      <span class="status-pill-online" style="font-size: 10.5px; padding: 3px 8px;">● Mains Supply Live</span>
-                    </div>
-                  </div>
-
-                  <div class="common-utilities-grid">
-                    ${commonRelays.map(cr => {
-                      const isOn = Boolean(cr.current_state);
-                      const isBreaker = (cr.function && cr.function.toLowerCase().includes('breaker')) || (cr.name && cr.name.toLowerCase().includes('breaker'));
-                      const isVoltage = (cr.function && cr.function.toLowerCase().includes('voltage')) || (cr.name && cr.name.toLowerCase().includes('voltage'));
-                      const isSensor = isSensorChannel(cr);
-
-                      return `
-                        <div class="common-utility-item">
-                          <div style="display: flex; align-items: center; gap: 9px; overflow: hidden;">
-                            <span style="font-size: 18px;">
-                              ${isBreaker ? '🛡️' : (isVoltage ? '⚡' : getIconForAppliance(cr.name, cr.function, cr.icon))}
-                            </span>
-                            <div style="overflow: hidden;">
-                              <div style="font-size: 12px; font-weight: 600; color: #ffffff; white-space: nowrap; text-overflow: ellipsis; overflow: hidden;">
-                                ${escapeHtml(cr.name || 'Channel ' + cr.channel_id)}
-                              </div>
-                              <div style="font-size: 9.5px; color: #94a3b8; display: flex; align-items: center; gap: 4px;">
-                                <span style="color: #38bdf8;">${escapeHtml(cr.room || 'General')}</span>
-                                <span>•</span>
-                                <span>CH${cr.channel_id} (Pin ${cr.pin})</span>
-                              </div>
-                            </div>
-                          </div>
-
-                          <div>
-                            ${isBreaker ? `
-                              <button class="dash-relay-toggle-btn btn-on" style="background: rgba(16, 185, 129, 0.2); border: 1px solid #10b981; color: #10b981; cursor: default; width: auto; padding: 3px 8px; font-size: 10.5px; font-weight: 700;" title="Main Circuit Breaker (Mains Protection Active)">
-                                🔒 232V • ON
-                              </button>
-                            ` : (isVoltage ? `
-                              <span style="font-size: 11px; font-weight: 700; color: #38bdf8; background: rgba(56, 189, 248, 0.15); border: 1px solid rgba(56, 189, 248, 0.3); padding: 3px 8px; border-radius: 6px;">
-                                ⚡ 232V AC
-                              </span>
-                            ` : (isSensor ? `
-                              <span style="font-size: 10.5px; font-weight: 700; color: #38bdf8; background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.25); padding: 3px 8px; border-radius: 6px;">
-                                Sensor
-                              </span>
-                            ` : `
-                              <button id="common-relay-btn-${cr.node_id}-${cr.channel_id}" 
-                                      class="dash-relay-toggle-btn ${isOn ? 'btn-on' : 'btn-off'}" 
-                                      style="width: 50px; padding: 3px 0; font-size: 10.5px;"
-                                      onclick="toggleRealQuickRelay('${cr.node_id}', ${cr.channel_id}, ${isOn})">
-                                ${isOn ? 'ON' : 'OFF'}
-                              </button>
-                            `))}
-                          </div>
-                        </div>
-                      `;
-                    }).join('')}
-                  </div>
-                </div>
-              ` : ''}
-
-              <!-- Rooms Grid for this Home -->
-              <div class="rooms-grid">
+              <div class="admin-rooms-setup-grid">
                 ${homeRooms.map(r => {
-                  const bgImg = roomBackgrounds[r.name] || 'https://images.unsplash.com/photo-1600585154340-be6161a56a0c?w=500&q=80';
                   const devCount = getDeviceCountForRoom(r.name, r.id);
-                  const roomRelays = getRelaysForRoom(r.name);
-                  const activeCount = roomRelays.filter(rel => rel.current_state).length;
+                  const roomRelays = getRoomRelays(r, relays, nodes);
+                  const layout = parseRoomLayout(r);
+                  const boards = groupRelaysByBoard(roomRelays, nodes, layout);
 
                   return `
-                    <div class="room-card" style="cursor: pointer;" onclick="openRoomGuiCanvas(${r.id})">
-                      <div class="room-card-preview" style="background-image: url('${bgImg}');">
-                        <div class="room-preview-overlay"></div>
-                        <div class="room-card-title-wrap">
-                          <div class="room-card-name">
-                            <span style="color: #10b981; font-size: 10px;">●</span> ${escapeHtml(r.name)}
-                          </div>
-                          <span class="room-card-count">
-                            ${roomRelays.length} Appliances (${activeCount} ON) • ${devCount} Nodes
-                          </span>
-                        </div>
-                      </div>
-                      <div class="room-card-body">
+                    <div class="admin-room-setup-card">
+                      <div class="admin-room-card-head">
                         <div>
-                          <span style="font-size: 11px; color: #64748b;">Floor: ${escapeHtml(r.floor || 'Ground')}</span>
-                          <span style="display: inline-block; margin-left: 6px; font-size: 11px; color: #38bdf8; font-weight: 600;">🚀 Open GUI ↗</span>
+                          <div class="admin-room-card-title">🛋️ ${escapeHtml(r.name)}</div>
+                          <div class="admin-room-card-sub">
+                            Floor: ${escapeHtml(r.floor || 'Ground')} • ${boards.length || devCount} Switchboard(s) • ${roomRelays.length} Switch/Pin(s)
+                          </div>
                         </div>
-                        <div class="actions-cell" onclick="event.stopPropagation()">
-                          <button class="action-btn" title="Edit Room" onclick="showEditRoomModal(${r.id})">✏️</button>
+                        <div class="actions-cell">
+                          <button class="action-btn" title="Edit Room Name & Floor" onclick="showEditRoomModal(${r.id})">✏️</button>
                           <button class="action-btn delete-btn" title="Delete Room" onclick="handleDeleteRoom(${r.id}, '${escapeHtml(r.name)}')">🗑️</button>
                         </div>
+                      </div>
+
+                      <!-- Switchboards assigned to this room -->
+                      <div class="admin-room-section">
+                        <div class="admin-room-section-lbl">Switchboards (${boards.length})</div>
+                        ${boards.length === 0 ? `<div style="font-size: 11.5px; color: #64748b;">No boards assigned yet.</div>` : `
+                          <div class="admin-chip-wrap">
+                            ${boards.map((b, i) => `
+                              <button class="admin-board-chip" title="Click to rename switchboard"
+                                      onclick="window.openRenameBoardModal('${escapeHtml(b.nodeId)}', ${r.id}, '${escapeHtml(b.boardName)}')">
+                                <span>🎛️ Board ${i + 1}: ${escapeHtml(b.boardName)}</span>
+                                <span style="opacity:0.7;">✏️</span>
+                              </button>
+                            `).join('')}
+                          </div>
+                        `}
+                      </div>
+
+                      <!-- Assigned relays / switches (click any chip to rename / edit icon / reassign) -->
+                      <div class="admin-room-section">
+                        <div class="admin-room-section-lbl">Assigned Relays & Pins (click to rename/edit)</div>
+                        ${roomRelays.length === 0 ? `<div style="font-size: 11.5px; color: #64748b;">Click "Assign Board / Relay" below to add switches.</div>` : `
+                          <div class="admin-chip-wrap">
+                            ${roomRelays.map(rel => `
+                              <button class="admin-pin-chip" title="Rename switch, change icon or room"
+                                      onclick="openEditRoomApplianceModal('${escapeHtml(rel.node_id)}', ${rel.channel_id}, ${r.id})">
+                                <span class="admin-pin-icon">${renderApplianceSvg(rel.name, rel.function, rel.icon, { size: 15 })}</span>
+                                <span>${escapeHtml(rel.name || 'CH' + rel.channel_id)}</span>
+                                <span class="admin-pin-gpio">GPIO${rel.pin != null ? rel.pin : rel.channel_id}</span>
+                              </button>
+                            `).join('')}
+                          </div>
+                        `}
+                      </div>
+
+                      <div class="admin-room-card-actions">
+                        <button class="btn btn-secondary" style="font-size: 11.5px; padding: 6px 10px; color: #38bdf8; border-color: rgba(56,189,248,0.35);" onclick="openAssignHardwareToRoomModal(${r.id})">
+                          🔗 Assign Board / Relay
+                        </button>
+                        <button class="btn btn-secondary" style="font-size: 11.5px; padding: 6px 10px;" onclick="openAddRoomApplianceModal(${r.id})">
+                          ➕ Add Pin
+                        </button>
+                        <button class="btn btn-secondary" style="font-size: 11.5px; padding: 6px 10px;" onclick="openRoomGuiCanvas(${r.id})" title="Drag 2D/3D Floor Positions">
+                          📐 2D Layout
+                        </button>
                       </div>
                     </div>
                   `;
                 }).join('')}
 
-                <!-- Add Room Card for this Home -->
                 <div class="room-add-card" onclick="showAddRoomModal(${h.id})">
-                  <span style="font-size: 26px;">+</span>
+                  <span style="font-size: 24px;">+</span>
                   <span style="font-weight: 700; font-size: 13px;">Add Room to ${escapeHtml(h.name)}</span>
                 </div>
               </div>
@@ -336,7 +245,7 @@ function renderRoomsAndHomesView(homes, rooms, nodes, relays = cachedRelaysList)
           return `
             <div class="home-site-card">
               <div class="home-site-left">
-                <div class="home-site-icon-box">🏠</div>
+                <div class="home-site-icon-box">${renderUiSvg('home', 22)}</div>
                 <div class="home-site-details">
                   <div class="home-site-title">
                     <span>${escapeHtml(h.name)}</span>
@@ -383,7 +292,24 @@ function handleAddRoomOrHome() {
 function openRoomGuiCanvas(roomId) {
   activeViewingRoomId = Number(roomId);
   isRoomLayoutEditMode = false;
+  resetSwitchboardFilters();
   loadRoomsAndHomes();
+}
+
+function openRoomWithMode(roomId, mode) {
+  currentRoomViewMode = mode || 'boards';
+  if (typeof localStorage !== 'undefined') localStorage.setItem('sh_room_view_mode', currentRoomViewMode);
+  currentRoomsHomesSubTab = 'rooms';
+  activeViewingRoomId = Number(roomId);
+  isRoomLayoutEditMode = false;
+  resetSwitchboardFilters();
+  switchView('rooms-homes');
+}
+
+function rerenderActiveRoomGui() {
+  const room = (cachedRoomsList || []).find(r => r.id === activeViewingRoomId);
+  const home = (cachedHomesList || []).find(h => h.id === (room ? room.home_id : null)) || { name: 'Home' };
+  if (room) renderActiveRoomGui(room, home, cachedRelaysList, cachedNodesList);
 }
 
 function closeRoomGuiCanvas() {
@@ -400,45 +326,20 @@ function filterRoomsByHome(homeId) {
 
 function switchRoomViewMode(mode) {
   currentRoomViewMode = mode;
-  const room = (cachedRoomsList || []).find(r => r.id === activeViewingRoomId);
-  const home = (cachedHomesList || []).find(h => h.id === (room ? room.home_id : null)) || { name: 'Home' };
-  if (room) {
-    renderActiveRoomGui(room, home, cachedRelaysList, cachedNodesList);
-  }
+  if (typeof localStorage !== 'undefined') localStorage.setItem('sh_room_view_mode', mode);
+  rerenderActiveRoomGui();
 }
 
 function renderActiveRoomGui(room, home, relays, nodes) {
   const container = document.getElementById("content-area");
 
-  // Filter relays strictly mapped to this room
-  const roomRelays = (relays || []).filter(r => {
-    const relayRoom = (r.room || '').trim().toLowerCase();
-    const currentRoomName = (room.name || '').trim().toLowerCase();
-
-    // 1. If relay explicitly belongs to this room
-    if (relayRoom && relayRoom === currentRoomName) return true;
-
-    // 2. If relay explicitly belongs to another specific room or common area, DO NOT include here
-    if (relayRoom && relayRoom !== 'general' && relayRoom !== currentRoomName) {
-      return false;
-    }
-
-    // 3. Fallback to parent node room ONLY if relay has no specific room or is 'general'
-    const parentNode = (nodes || []).find(n => n.node_id === r.node_id);
-    if (parentNode && (parentNode.room_id === room.id || (parentNode.room || '').trim().toLowerCase() === currentRoomName)) {
-      // Do not include pure home common/mains meters in individual room appliances
-      const func = (r.function || '').toLowerCase();
-      const name = (r.name || '').toLowerCase();
-      if (func.includes('voltage') || func.includes('breaker') || name.includes('voltage') || name.includes('breaker')) {
-        return false;
-      }
-      return true;
-    }
-    return false;
-  });
-
+  const roomRelays = getRoomRelays(room, relays, nodes);
   const roomNodes = (nodes || []).filter(n => (n.room || '').toLowerCase() === (room.name || '').toLowerCase() || n.room_id === room.id);
-  const activeRelaysCount = roomRelays.filter(r => r.current_state).length;
+  const activeRelaysCount = roomRelays.filter(r => !classifyIsSensor(r) && r.current_state).length;
+  const hasIrNode = roomRelays.some(r => {
+    const text = `${r.function || ''} ${r.sensor_type || ''} ${r.name || ''}`.toLowerCase();
+    return text.includes('ir') || text.includes('remote');
+  });
 
   // Home-level & Floor-level Common Utilities (Mains breaker, Voltage sensors, Floor common switches)
   const homeCommonRelays = (relays || []).filter(r => {
@@ -451,19 +352,18 @@ function renderActiveRoomGui(room, home, relays, nodes) {
     return isHomeNode && (isCommonRoom || isMainsDevice);
   });
 
-  let layoutData = {};
-  try {
-    layoutData = room.layout_json ? JSON.parse(room.layout_json) : {};
-  } catch {}
+  const layoutData = parseRoomLayout(room);
+  const brkDecoded = cachedRoomBreakerStatus?.reading?.decoded || {};
+  const brkOnline = Boolean(cachedRoomBreakerStatus?.reading?.online);
+  const liveVoltStr = brkOnline ? `${Number(brkDecoded.voltage_v || 0).toFixed(1)}V AC` : 'Breaker Offline';
+  const liveLoadStr = brkOnline ? `${(Number(brkDecoded.power_w || 0) / 1000).toFixed(2)} kW` : '-- kW';
 
-  const defaultPositions = [
-    { x: 120, y: 130 },
-    { x: 260, y: 120 },
-    { x: 390, y: 140 },
-    { x: 120, y: 280 },
-    { x: 380, y: 280 },
-    { x: 260, y: 340 }
-  ];
+  // Auto-grid up to 20 slots so multiple switchboards/appliances don't overlap on canvas
+  const defaultPositions = Array.from({ length: 20 }, (_, idx) => {
+    const col = idx % 4;
+    const row = Math.floor(idx / 4);
+    return { x: 75 + col * 105, y: 75 + row * 72 };
+  });
 
   container.innerHTML = `
     <div class="homes-view-wrap">
@@ -490,8 +390,11 @@ function renderActiveRoomGui(room, home, relays, nodes) {
         </div>
 
         <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-          <!-- 2D / 3D Perspective Switcher -->
+          <!-- 3-Mode View Switcher: Switchboards | 2D Blueprint | 3D Isometric -->
           <div class="room-mode-segmented">
+            <button class="room-mode-btn ${currentRoomViewMode === 'boards' ? 'active' : ''}" onclick="switchRoomViewMode('boards')" title="Wall Switchboard Gang Panels">
+              <span>🎛️</span> <span>Switchboards</span>
+            </button>
             <button class="room-mode-btn ${currentRoomViewMode === '2d' ? 'active' : ''}" onclick="switchRoomViewMode('2d')" title="Clean Architectural 2D Floor Plan">
               <span>📐</span> <span>2D Blueprint</span>
             </button>
@@ -505,9 +408,11 @@ function renderActiveRoomGui(room, home, relays, nodes) {
             <span>➕</span> <span>Assign Hardware</span>
           </button>
 
-          <button id="btn-room-edit-pos" class="btn btn-secondary" style="font-size: 11px; padding: 6px 12px; border-color: ${isRoomLayoutEditMode ? '#f59e0b' : 'rgba(255,255,255,0.1)'}; background: ${isRoomLayoutEditMode ? 'rgba(245, 158, 11, 0.2)' : 'rgba(15, 23, 42, 0.6)'}; color: ${isRoomLayoutEditMode ? '#f59e0b' : '#cbd5e1'}; font-weight: 600;" onclick="toggleRoomLayoutEditMode(${room.id})">
-            <span>${isRoomLayoutEditMode ? '💾' : '✏️'}</span> <span>${isRoomLayoutEditMode ? 'Save & Done' : 'Edit Mode'}</span>
-          </button>
+          ${currentRoomViewMode !== 'boards' ? `
+            <button id="btn-room-edit-pos" class="btn btn-secondary" style="font-size: 11px; padding: 6px 12px; border-color: ${isRoomLayoutEditMode ? '#f59e0b' : 'rgba(255,255,255,0.1)'}; background: ${isRoomLayoutEditMode ? 'rgba(245, 158, 11, 0.2)' : 'rgba(15, 23, 42, 0.6)'}; color: ${isRoomLayoutEditMode ? '#f59e0b' : '#cbd5e1'}; font-weight: 600;" onclick="toggleRoomLayoutEditMode(${room.id})">
+              <span>${isRoomLayoutEditMode ? '💾' : '✏️'}</span> <span>${isRoomLayoutEditMode ? 'Save & Done' : 'Edit Mode'}</span>
+            </button>
+          ` : ''}
           <button class="btn btn-primary" style="font-size: 11px; padding: 6px 12px; background: #10b981; border: none;" onclick="handleToggleRoomAllAppliances(${room.id}, true)">
             ⚡ All ON
           </button>
@@ -520,31 +425,30 @@ function renderActiveRoomGui(room, home, relays, nodes) {
         </div>
       </div>
 
-      <!-- HOME MAINS & SHARED UTILITIES BAR (Common to this entire Home / Floor) -->
-      ${homeCommonRelays.length > 0 ? `
+      <!-- HOME MAINS & SHARED UTILITIES BAR (Live Telemetry) -->
+      ${homeCommonRelays.length > 0 || cachedRoomBreakerStatus ? `
         <div class="room-home-mains-bar">
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
             <span style="font-size: 16px;">⚡</span>
-            <span style="font-size: 12px; font-weight: 700; color: #ffffff;">${escapeHtml(home.name)} Common:</span>
+            <span style="font-size: 12px; font-weight: 700; color: #ffffff;">${escapeHtml(home.name)} Mains:</span>
             <span style="font-size: 11px; color: #38bdf8; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.25); padding: 2px 8px; border-radius: 5px; font-weight: 600;">
-              ⚡ 232V AC RMS
+              ⚡ ${liveVoltStr}
             </span>
-            <span style="font-size: 11px; color: #10b981; background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.25); padding: 2px 8px; border-radius: 5px; font-weight: 600;">
-              🛡️ Main Breaker: ● ACTIVE (1.45 kW)
-            </span>
-            <span style="font-size: 11px; color: #94a3b8;">
-              (Common for all rooms on ${escapeHtml(room.floor || 'Ground')} Floor & Property)
+            <span style="font-size: 11px; color: ${brkOnline ? '#10b981' : '#f87171'}; background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.25); padding: 2px 8px; border-radius: 5px; font-weight: 600;">
+              🛡️ Main Breaker: ${brkOnline ? (brkDecoded.switch_state ? '● ACTIVE' : '○ TRIPPED') : '○ OFFLINE'} (${liveLoadStr})
             </span>
           </div>
 
-          <div style="display: flex; align-items: center; gap: 8px;">
-            <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 10px; border-color: rgba(56, 189, 248, 0.3); color: #38bdf8;" onclick="toggleRoomCommonDrawer()">
-              <span id="room-common-drawer-toggle-txt">▼ Show Shared Utilities (${homeCommonRelays.length})</span>
-            </button>
-          </div>
-        </div>
+          ${homeCommonRelays.length > 0 ? `
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 10px; border-color: rgba(56, 189, 248, 0.3); color: #38bdf8;" onclick="toggleRoomCommonDrawer()">
+                <span id="room-common-drawer-toggle-txt">▼ Show Shared Utilities (${homeCommonRelays.length})</span>
+              </button>
+            </div>
+          ` : ''}
+        </div>` : ''}
 
-        <!-- Collapsible Shared Utilities Drawer inside Room GUI -->
+      ${homeCommonRelays.length > 0 ? `
         <div id="room-common-utilities-drawer" style="display: none; background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 12px; padding: 12px 16px; margin-bottom: 16px;">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; padding-bottom: 6px; border-bottom: 1px solid rgba(255,255,255,0.06);">
             <span style="font-size: 12px; font-weight: 700; color: #38bdf8; text-transform: uppercase; letter-spacing: 0.5px;">
@@ -564,8 +468,8 @@ function renderActiveRoomGui(room, home, relays, nodes) {
               return `
                 <div class="common-utility-item">
                   <div style="display: flex; align-items: center; gap: 9px; overflow: hidden;">
-                    <span style="font-size: 18px;">
-                      ${isBreaker ? '🛡️' : (isVoltage ? '⚡' : getIconForAppliance(cr.name, cr.function, cr.icon))}
+                    <span style="display: inline-flex; align-items: center;">
+                      ${isBreaker ? renderUiSvg('breaker', 18) : (isVoltage ? renderUiSvg('bolt', 18) : renderApplianceSvg(cr.name, cr.function, cr.icon, { size: 18 }))}
                     </span>
                     <div style="overflow: hidden;">
                       <div style="font-size: 12px; font-weight: 600; color: #ffffff; white-space: nowrap; text-overflow: ellipsis; overflow: hidden;">
@@ -581,12 +485,12 @@ function renderActiveRoomGui(room, home, relays, nodes) {
 
                   <div>
                     ${isBreaker ? `
-                      <button class="dash-relay-toggle-btn btn-on" style="background: rgba(16, 185, 129, 0.2); border: 1px solid #10b981; color: #10b981; cursor: default; width: auto; padding: 3px 8px; font-size: 10.5px; font-weight: 700;" title="Main Circuit Breaker (Mains Protection Active)">
-                        🔒 232V • ON
+                      <button class="dash-relay-toggle-btn btn-on" style="background: rgba(16, 185, 129, 0.2); border: 1px solid #10b981; color: #10b981; cursor: default; width: auto; padding: 3px 8px; font-size: 10.5px; font-weight: 700;" title="Main Circuit Breaker">
+                        🔒 ${liveVoltStr}
                       </button>
                     ` : (isVoltage ? `
                       <span style="font-size: 11px; font-weight: 700; color: #38bdf8; background: rgba(56, 189, 248, 0.15); border: 1px solid rgba(56, 189, 248, 0.3); padding: 3px 8px; border-radius: 6px;">
-                        ⚡ 232V AC
+                        ⚡ ${liveVoltStr}
                       </span>
                     ` : (isSensor ? `
                       <span style="font-size: 10.5px; font-weight: 700; color: #38bdf8; background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.25); padding: 3px 8px; border-radius: 6px;">
@@ -608,355 +512,71 @@ function renderActiveRoomGui(room, home, relays, nodes) {
         </div>
       ` : ''}
 
-      <!-- Main Room View Grid (8 cols Stage, 4 cols Remote Dock) -->
-      <div class="room-gui-main-split">
-        
-        <!-- ROOM CANVAS (2D ARCHITECTURAL OR 3D ISOMETRIC) -->
-        <div class="room-canvas-container" style="background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(56, 189, 248, 0.15); border-radius: 16px; padding: 18px; position: relative; min-height: 520px; overflow: hidden; display: flex; flex-direction: column; align-items: center; justify-content: center;">
-          
-          <!-- Edit Notice -->
-          <div id="room-edit-notice" style="display: ${isRoomLayoutEditMode ? 'flex' : 'none'}; position: absolute; top: 14px; left: 14px; right: 14px; z-index: 45; padding: 8px 14px; border-radius: 8px; background: rgba(15, 23, 42, 0.95); border: 1px solid rgba(245, 158, 11, 0.5); color: #f59e0b; font-size: 11.5px; font-weight: 600; align-items: center; justify-content: space-between; box-shadow: 0 8px 25px rgba(0,0,0,0.6);">
-            <div style="display: flex; align-items: center; gap: 8px;">
-              <span style="font-size: 15px;">✏️</span>
-              <span><strong>Edit Mode Active:</strong> Click any appliance to customize icon, type & relay • Drag to move</span>
-            </div>
-            <div style="display: flex; gap: 8px;">
-              <button class="btn btn-primary" style="font-size: 11px; padding: 4px 10px; background: #0284c7; border: none; font-weight: 700;" onclick="openAddRoomApplianceModal(${room.id})">
-                + Add Appliance
-              </button>
-              <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 12px; border-color: #f59e0b; color: #f59e0b; font-weight: 700; background: rgba(245, 158, 11, 0.15);" onclick="toggleRoomLayoutEditMode(${room.id})">
-                💾 Save & Done
-              </button>
-            </div>
-          </div>
-
-          <!-- 3D Rotation Controls (Visible in 3D Mode only) -->
-          ${currentRoomViewMode === '3d' ? `
-            <div style="position: absolute; top: 14px; right: 14px; z-index: 40; display: flex; align-items: center; gap: 4px; background: rgba(11, 17, 32, 0.9); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 8px; padding: 4px; font-size: 11px;">
-              <button onclick="rotateRoomStage(-10)" style="width: 26px; height: 26px; background: transparent; border: none; color: #94a3b8; cursor: pointer; border-radius: 4px;" title="Rotate Left">↺</button>
-              <button onclick="rotateRoomStage(10)" style="width: 26px; height: 26px; background: transparent; border: none; color: #94a3b8; cursor: pointer; border-radius: 4px;" title="Rotate Right">↻</button>
-              <button onclick="resetRoomStage()" style="padding: 2px 8px; background: transparent; border: none; color: #94a3b8; cursor: pointer; border-radius: 4px;">Reset</button>
-            </div>
-          ` : `
-            <div style="position: absolute; top: 14px; right: 14px; z-index: 40; display: flex; align-items: center; gap: 6px; background: rgba(11, 17, 32, 0.85); border: 1px solid rgba(56, 189, 248, 0.2); border-radius: 6px; padding: 4px 8px; font-size: 10px; color: #38bdf8;">
-              <span>📐 Top-Down Blueprint View</span>
-            </div>
-          `}
-
-          <!-- CANVAS WRAPPER -->
-          <div class="room-gui-canvas-wrap">
-            
-            ${currentRoomViewMode === '2d' ? `
-              <!-- ========================================== -->
-              <!-- 2D ARCHITECTURAL BLUEPRINT STAGE          -->
-              <!-- ========================================== -->
-              <div id="room-floor-canvas" class="room-2d-stage">
-                <div class="room-2d-grid"></div>
-
-                <!-- Architectural Walls -->
-                <!-- North Wall (with Bay Window) -->
-                <div class="room-2d-wall-n">
-                  <div style="position: absolute; top: -3px; left: 50%; transform: translateX(-50%); width: 140px; height: 16px; background: rgba(56, 189, 248, 0.25); border: 1.5px solid #38bdf8; border-radius: 3px; display: flex; align-items: center; justify-content: center; font-size: 9px; color: #38bdf8; font-weight: 700;">
-                    🪟 Bay Window
-                  </div>
-                </div>
-
-                <!-- South Wall (with Entrance Door & Swing Arc) -->
-                <div class="room-2d-wall-s">
-                  <div style="position: absolute; bottom: 0; right: 50px; width: 44px; height: 44px; border-right: 2px dashed rgba(245, 158, 11, 0.6); border-top: 2px dashed rgba(245, 158, 11, 0.6); border-top-right-radius: 100%; pointer-events: none;"></div>
-                  <div style="position: absolute; bottom: 0; right: 50px; width: 42px; height: 12px; background: #f59e0b; border-radius: 2px; font-size: 8px; font-weight: 800; color: #000; display: flex; align-items: center; justify-content: center;">
-                    DOOR
-                  </div>
-                </div>
-
-                <!-- West Wall (with OLED TV mount) -->
-                <div class="room-2d-wall-w">
-                  <div id="room-tv-screen" class="room-tv-glow" style="position: absolute; top: 120px; left: 16px; width: 34px; height: 130px; background: #020617; border: 2px solid #38bdf8; border-radius: 6px; display: flex; flex-direction: column; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 0 15px rgba(56, 189, 248, 0.5);" onclick="handleToggleTvAppliance('${room.name}')" title="Click to Toggle Smart TV">
-                    <span style="font-size: 9px; font-weight: 800; color: #38bdf8; writing-mode: vertical-rl; transform: rotate(180deg); letter-spacing: 1px;">SMART TV</span>
-                    <span id="room-tv-status" style="font-size: 8px; color: #10b981; margin-top: 6px;">●</span>
-                  </div>
-                </div>
-
-                <!-- East Wall (with Wall AC unit) -->
-                <div class="room-2d-wall-e">
-                  <div style="position: absolute; top: 140px; right: 16px; width: 32px; height: 95px; background: #f8fafc; color: #0f172a; border-radius: 5px; display: flex; flex-direction: column; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 4px 15px rgba(0,0,0,0.5);" onclick="openRoomIrRemoteModal('${room.name}', 'AC')" title="AC Unit">
-                    <span style="font-size: 8.5px; font-weight: 900; writing-mode: vertical-rl; transform: rotate(180deg);">DAIKIN</span>
-                    <span style="font-size: 8px; font-weight: 800; background: #0284c7; color: #fff; padding: 1px 3px; border-radius: 3px; margin-top: 4px;">22°</span>
-                  </div>
-                </div>
-
-                <!-- Furniture Layout in 2D -->
-                <!-- Modular Sectional Sofa -->
-                <div style="position: absolute; top: 220px; left: 130px; width: 170px; height: 80px; background: rgba(30, 41, 59, 0.85); border: 1.5px solid rgba(56, 189, 248, 0.25); border-radius: 12px; display: flex; align-items: center; justify-content: center; font-size: 11px; color: #94a3b8; box-shadow: 0 6px 20px rgba(0,0,0,0.4); pointer-events: none;">
-                  🛋️ Modular Sofa
-                </div>
-
-                <!-- Designer Coffee Table & Rug -->
-                <div style="position: absolute; top: 140px; left: 160px; width: 110px; height: 60px; background: rgba(180, 83, 9, 0.15); border: 1px dashed rgba(245, 158, 11, 0.35); border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 9.5px; color: #fde68a; pointer-events: none;">
-                  Coffee Table
-                </div>
-
-                <!-- Indoor Plant -->
-                <div style="position: absolute; bottom: 25px; left: 25px; width: 32px; height: 32px; border-radius: 50%; background: rgba(16, 185, 129, 0.2); border: 1.5px solid #10b981; display: flex; align-items: center; justify-content: center; font-size: 14px; pointer-events: none;">
-                  🪴
-                </div>
-
-                <!-- Live Appliances on Floor -->
-                ${renderRoomAppliancesOnFloor(roomRelays, layoutData, defaultPositions, room.id)}
-              </div>
-            ` : `
-              <!-- ========================================== -->
-              <!-- 3D ISOMETRIC ROOM STAGE                    -->
-              <!-- ========================================== -->
-              <div id="room-stage-element" class="room-iso-stage" style="transform: rotateX(56deg) rotateZ(${roomStageAngle}deg) scale(0.92);">
-                
-                <!-- Back North Wall -->
-                <div class="room-wall-left">
-                  <!-- Smart OLED TV -->
-                  <div id="room-tv-screen" class="room-tv-glow" style="position: absolute; left: 100px; bottom: 20px; width: 140px; height: 80px; background: #000; border: 2px solid #334155; border-radius: 8px; display: flex; flex-direction: column; align-items: center; justify-content: center; cursor: pointer;" onclick="handleToggleTvAppliance('${room.name}')">
-                    <span style="font-size: 10px; font-weight: 700; color: #38bdf8; letter-spacing: 1px;">SMART OLED TV</span>
-                    <span id="room-tv-status" style="font-size: 9px; color: #10b981; margin-top: 4px;">● Active • HDMI 1</span>
-                    <span style="font-size: 8px; color: #64748b;">Living Room Media</span>
-                  </div>
-                  <!-- Wall Window -->
-                  <div style="position: absolute; right: 50px; bottom: 30px; width: 90px; height: 90px; border: 1.5px solid rgba(56, 189, 248, 0.3); background: rgba(56, 189, 248, 0.05); border-radius: 6px; display: flex; align-items: center; justify-content: center; color: #64748b; font-size: 11px;">
-                    🪟 Window
-                  </div>
-                </div>
-
-                <!-- Back West Wall -->
-                <div class="room-wall-right">
-                  <!-- AC Unit -->
-                  <div style="position: absolute; left: 40px; top: 40px; width: 110px; height: 42px; background: #f1f5f9; color: #0f172a; border-radius: 6px; padding: 6px 10px; display: flex; align-items: center; justify-content: space-between; box-shadow: 0 10px 20px rgba(0,0,0,0.5); cursor: pointer;" onclick="openRoomIrRemoteModal('${room.name}', 'AC')">
-                    <div style="font-size: 9.5px; font-weight: 800;">DAIKIN</div>
-                    <div style="font-size: 10px; font-weight: 800; background: #0284c7; color: #fff; padding: 2px 5px; border-radius: 4px;">22°C</div>
-                  </div>
-                </div>
-
-                <!-- Floor Canvas -->
-                <div id="room-floor-canvas" class="room-iso-floor">
-                  <div class="room-floor-grid"></div>
-
-                  <!-- Decor: Modular Sofa -->
-                  <div style="position: absolute; left: 80px; bottom: 60px; width: 170px; height: 80px; background: rgba(30, 41, 59, 0.85); border: 1.5px solid rgba(56, 189, 248, 0.2); border-radius: 12px; display: flex; align-items: center; justify-content: center; font-size: 11px; color: #94a3b8; box-shadow: 0 10px 25px rgba(0,0,0,0.4); pointer-events: none;">
-                    🛋️ Modular Sofa
-                  </div>
-                  <!-- Decor: Coffee Table -->
-                  <div style="position: absolute; left: 125px; bottom: 160px; width: 90px; height: 44px; background: rgba(120, 53, 15, 0.3); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 9px; color: #fde68a; pointer-events: none;">
-                    Coffee Table
-                  </div>
-
-                  <!-- Live Room Appliances Anchored on Floor Grid -->
-                  ${renderRoomAppliancesOnFloor(roomRelays, layoutData, defaultPositions, room.id)}
-                </div>
-              </div>
-            `}
-
-          </div>
-        </div>
-
-        <!-- RIGHT PANEL: APPLIANCES SWITCHES & IN-ROOM IR REMOTE DOCK -->
-        <div style="display: flex; flex-direction: column; gap: 14px;">
-          
-          <!-- Appliances Quick Toggles Card -->
-          <div style="background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(56, 189, 248, 0.15); border-radius: 14px; padding: 14px;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; border-bottom: 1px solid rgba(255,255,255,0.06); padding-bottom: 8px;">
-              <div>
-                <span style="font-size: 12px; font-weight: 700; color: #ffffff; text-transform: uppercase; letter-spacing: 0.5px;">Room Appliances</span>
-                <span style="font-size: 11px; color: #38bdf8; font-weight: 600; margin-left: 6px;">(${roomRelays.length})</span>
-              </div>
-              <div style="display: flex; gap: 6px;">
-                <button id="btn-right-panel-add-appliance" class="btn btn-secondary" style="display: ${isRoomLayoutEditMode ? 'inline-block' : 'none'}; font-size: 10px; padding: 3px 8px; color: #38bdf8; border-color: rgba(56, 189, 248, 0.35); font-weight: 600;" onclick="openAddRoomApplianceModal(${room.id})">
-                  + Add Appliance
-                </button>
-                <button class="btn btn-secondary" style="font-size: 10px; padding: 3px 8px; color: #94a3b8; border-color: rgba(255, 255, 255, 0.15);" onclick="openAssignHardwareToRoomModal(${room.id})">
-                  🔗 Assign
-                </button>
-              </div>
-            </div>
-
-            <div style="display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto;">
-              ${roomRelays.length === 0 ? `
-                <div style="padding: 20px; text-align: center; color: #64748b; font-size: 12px;">
-                  No hardware devices mapped to '${escapeHtml(room.name)}' yet.<br>
-                  <div style="display: flex; justify-content: center; gap: 8px; margin-top: 10px;">
-                    <button class="btn btn-primary" onclick="openAddRoomApplianceModal(${room.id})" style="font-size: 11px; padding: 6px 14px; background: #0284c7; border: none;">
-                      ➕ Add Appliance
-                    </button>
-                    <button class="btn btn-secondary" onclick="openAssignHardwareToRoomModal(${room.id})" style="font-size: 11px; padding: 6px 14px;">
-                      🔗 Assign Discovered Node
-                    </button>
-                  </div>
-                </div>
-              ` : roomRelays.map(r => {
-                const isOn = Boolean(r.current_state);
-                const isSensor = isSensorChannel(r);
-                return `
-                  <div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; background: rgba(11, 17, 32, 0.7); border: 1px solid rgba(255,255,255,0.05); border-radius: 8px;">
-                    <div style="display: flex; align-items: center; gap: 8px;">
-                      <span style="font-size: 18px; width: 26px; text-align: center;">${getIconForAppliance(r.name, r.function, r.icon)}</span>
-                      <div>
-                        <div style="font-size: 12px; font-weight: 600; color: #ffffff;">${escapeHtml(r.name || 'Output ' + r.channel_id)}</div>
-                        <div style="font-size: 10px; color: #64748b;">${escapeHtml(r.function || 'Relay')} • CH${r.channel_id} (Pin ${r.pin != null ? r.pin : r.channel_id}) • ${escapeHtml(r.node_id)}</div>
-                      </div>
-                    </div>
-                    <div style="display: flex; align-items: center; gap: 6px;">
-                      <button class="btn btn-secondary room-appliance-edit-action-btn" style="display: ${isRoomLayoutEditMode ? 'inline-block' : 'none'}; padding: 3px 7px; font-size: 11px; color: #f59e0b; border-color: rgba(245, 158, 11, 0.4);" title="Edit Appliance Icon, Type & Relay" onclick="openEditRoomApplianceModal('${r.node_id}', ${r.channel_id}, ${room.id})">
-                        ✏️
-                      </button>
-                      ${isSensor ? `
-                        <span style="font-size: 10.5px; font-weight: 700; color: #38bdf8; background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.25); padding: 3px 8px; border-radius: 6px;">
-                          Sensor
-                        </span>
-                      ` : `
-                        <button id="room-gui-relay-btn-${r.node_id}-${r.channel_id}" 
-                                class="dash-relay-toggle-btn ${isOn ? 'btn-on' : 'btn-off'}" 
-                                style="width: 54px; padding: 4px 0;"
-                                onclick="toggleRealQuickRelay('${r.node_id}', ${r.channel_id}, ${isOn})">
-                          ${isOn ? 'ON' : 'OFF'}
-                        </button>
-                      `}
-                    </div>
-                  </div>
-                `;
-              }).join('')}
-            </div>
-          </div>
-
-          <!-- IN-ROOM VIRTUAL IR REMOTE DOCK -->
-          <div style="background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(168, 85, 247, 0.25); border-radius: 14px; padding: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.4);">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 8px;">
-              <div style="display: flex; align-items: center; gap: 8px;">
-                <span style="font-size: 16px;">📡</span>
-                <span style="font-size: 13px; font-weight: 700; color: #ffffff;">Room TV Remote (IR)</span>
-              </div>
-              <span style="font-size: 10px; color: #c084fc; font-family: monospace; background: rgba(168, 85, 247, 0.15); border: 1px solid rgba(168, 85, 247, 0.3); padding: 2px 6px; border-radius: 4px;">
-                CH11 (GPIO 13)
-              </span>
-            </div>
-
-            <!-- Virtual Remote Keypad -->
-            <div style="display: flex; flex-direction: column; gap: 10px;">
-              <div style="display: flex; justify-content: space-between; align-items: center;">
-                <button class="btn btn-danger" style="width: 38px; height: 38px; border-radius: 50%; font-weight: 800; font-size: 14px; background: rgba(239, 68, 68, 0.2); border: 1px solid rgba(239, 68, 68, 0.4); color: #f87171;" onclick="handleDispatchRoomIrCommand('0xA90', 'TV Power')">
-                  ⏻
-                </button>
-                <div style="display: flex; gap: 6px;">
-                  <button class="btn btn-secondary" style="font-size: 11px; padding: 6px 10px;" onclick="handleDispatchRoomIrCommand('0xA50', 'TV Input Source')">Source</button>
-                  <button class="btn btn-secondary" style="font-size: 11px; padding: 6px 10px;" onclick="handleDispatchRoomIrCommand('0x290', 'Mute')">🔇</button>
-                </div>
-              </div>
-
-              <!-- D-Pad Navigation -->
-              <div style="background: #090e1a; border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; padding: 10px; display: flex; flex-direction: column; align-items: center; gap: 4px;">
-                <button class="btn btn-secondary" style="width: 60px; padding: 4px 0; font-size: 11px;" onclick="handleDispatchRoomIrCommand('0x2F0', 'Nav UP')">▲</button>
-                <div style="display: flex; align-items: center; gap: 6px;">
-                  <button class="btn btn-secondary" style="width: 50px; padding: 6px 0; font-size: 11px;" onclick="handleDispatchRoomIrCommand('0x2D0', 'Nav LEFT')">◀</button>
-                  <button class="btn btn-primary" style="width: 50px; padding: 6px 0; font-size: 11px; font-weight: 700; background: #0284c7; border: none;" onclick="handleDispatchRoomIrCommand('0xA70', 'Select OK')">OK</button>
-                  <button class="btn btn-secondary" style="width: 50px; padding: 6px 0; font-size: 11px;" onclick="handleDispatchRoomIrCommand('0xCD0', 'Nav RIGHT')">▶</button>
-                </div>
-                <button class="btn btn-secondary" style="width: 60px; padding: 4px 0; font-size: 11px;" onclick="handleDispatchRoomIrCommand('0xAF0', 'Nav DOWN')">▼</button>
-              </div>
-
-              <!-- Volume & Channel Rockers -->
-              <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
-                <div style="background: #090e1a; border: 1px solid rgba(255,255,255,0.06); border-radius: 8px; padding: 6px; display: flex; flex-direction: column; align-items: center; gap: 4px;">
-                  <span style="font-size: 10px; font-weight: 700; color: #64748b;">VOL</span>
-                  <button class="btn btn-secondary" style="width: 100%; padding: 4px 0; font-weight: 700;" onclick="handleDispatchRoomIrCommand('0x490', 'Volume UP')">+</button>
-                  <button class="btn btn-secondary" style="width: 100%; padding: 4px 0; font-weight: 700;" onclick="handleDispatchRoomIrCommand('0xC90', 'Volume DOWN')">−</button>
-                </div>
-                <div style="background: #090e1a; border: 1px solid rgba(255,255,255,0.06); border-radius: 8px; padding: 6px; display: flex; flex-direction: column; align-items: center; gap: 4px;">
-                  <span style="font-size: 10px; font-weight: 700; color: #64748b;">CH</span>
-                  <button class="btn btn-secondary" style="width: 100%; padding: 4px 0; font-weight: 700;" onclick="handleDispatchRoomIrCommand('0x090', 'Channel UP')">▲</button>
-                  <button class="btn btn-secondary" style="width: 100%; padding: 4px 0; font-weight: 700;" onclick="handleDispatchRoomIrCommand('0x890', 'Channel DOWN')">▼</button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-      </div>
+      ${currentRoomViewMode === 'boards' ? renderSwitchboardsPanel({
+        room,
+        roomRelays,
+        nodes,
+        scenesHtml: renderRoomScenesStrip(room, roomRelays),
+        getIconFn: getIconForAppliance,
+        allowAdminEdit: true
+      }) : renderRoomVisualStage({
+        room,
+        roomRelays,
+        nodes,
+        viewMode: currentRoomViewMode,
+        isEditMode: isRoomLayoutEditMode,
+        allowAdminEdit: true,
+        stageAngle: roomStageAngle,
+        hasIrNode,
+        scenesHtml: renderRoomScenesStrip(room, roomRelays),
+        getIconFn: getIconForAppliance
+      })}
     </div>
   `;
 }
 
-// Helper to render appliance nodes on either 2D or 3D floor
+// Helper to render appliance nodes on either 2D or 3D floor (delegating to shared module)
 function renderRoomAppliancesOnFloor(roomRelays, layoutData, defaultPositions, roomId) {
-  return roomRelays.map((r, idx) => {
-    const defaultPos = defaultPositions[idx % defaultPositions.length];
-    const savedPos = layoutData[r.channel_id] || { x: r.pos_x || defaultPos.x, y: r.pos_y || defaultPos.y };
-    const isOn = Boolean(r.current_state);
-    const isFan = (r.function && r.function.toLowerCase().includes('fan')) || (r.name && r.name.toLowerCase().includes('fan')) || r.icon === 'fan' || r.icon === '🌀' || r.icon === 'exhaust' || r.icon === '💨';
-    const isLight = !isFan && ((r.function && (r.function.toLowerCase().includes('light') || r.function.toLowerCase().includes('lamp') || r.function.toLowerCase().includes('chandelier') || r.function.toLowerCase().includes('porch'))) || (r.name && (r.name.toLowerCase().includes('light') || r.name.toLowerCase().includes('lamp') || r.name.toLowerCase().includes('bulb') || r.name.toLowerCase().includes('chandelier'))) || r.icon === 'light' || r.icon === '💡' || r.icon === 'lamp' || r.icon === '🛋️' || r.icon === 'chandelier' || r.icon === '🏮' || (!r.function && !r.icon));
-
-    return `
-      <div id="room-node-${r.node_id}-${r.channel_id}" 
-           class="room-appliance-node ${isRoomLayoutEditMode ? 'in-edit-mode' : ''}" 
-           data-state="${isOn ? '1' : '0'}"
-           style="left: ${savedPos.x}px; top: ${savedPos.y}px;"
-           onpointerdown="handleRoomAppliancePointerDown(event, '${r.node_id}', ${r.channel_id}, ${roomId})"
-           onclick="handleRoomApplianceClick(event, '${r.node_id}', ${r.channel_id}, ${isOn}, ${roomId})"
-           oncontextmenu="event.preventDefault(); openEditRoomApplianceModal('${r.node_id}', ${r.channel_id}, ${roomId})">
-        
-        <button class="room-appliance-gear-btn" 
-                title="Configure Appliance & Relay" 
-                onclick="event.stopPropagation(); openEditRoomApplianceModal('${r.node_id}', ${r.channel_id}, ${roomId})">
-          ⚙️
-        </button>
-
-        ${isLight ? `
-          <div id="room-glow-${r.node_id}-${r.channel_id}" class="room-light-glow" style="opacity: ${isOn ? '1' : '0'};"></div>
-        ` : ''}
-
-        <div id="room-bubble-${r.node_id}-${r.channel_id}" 
-             data-is-light="${isLight}"
-             data-is-fan="${isFan}"
-             style="width: 44px; height: 44px; border-radius: 50%; background: #0b1120; border: 2px solid ${isOn ? (isLight ? '#f59e0b' : '#38bdf8') : 'rgba(255,255,255,0.15)'}; box-shadow: ${isOn ? (isLight ? '0 0 25px rgba(245, 158, 11, 0.7), 0 8px 20px rgba(0,0,0,0.6)' : '0 0 25px rgba(56, 189, 248, 0.6), 0 8px 20px rgba(0,0,0,0.6)') : '0 8px 20px rgba(0,0,0,0.6)'}; display: flex; align-items: center; justify-content: center; font-size: 20px; position: relative; z-index: 10;">
-          <span id="room-icon-${r.node_id}-${r.channel_id}" data-is-fan="${isFan}" class="${isFan && isOn ? 'room-fan-spin' : ''}">
-            ${getIconForAppliance(r.name, r.function, r.icon)}
-          </span>
-        </div>
-
-        <div id="room-lbl-${r.node_id}-${r.channel_id}" style="margin-top: 4px; padding: 2px 7px; border-radius: 5px; background: rgba(11, 17, 32, 0.92); border: 1px solid ${isOn ? 'rgba(56, 189, 248, 0.4)' : 'rgba(255,255,255,0.1)'}; font-size: 9.5px; font-weight: 700; color: ${isOn ? '#ffffff' : '#94a3b8'}; white-space: nowrap; text-align: center;">
-          ${escapeHtml(r.name || 'Output ' + r.channel_id)}
-          <span class="room-appliance-edit-tag">✏️ Edit</span>
-        </div>
-      </div>
-    `;
-  }).join('');
+  return renderFloorApplianceNodes(roomRelays, layoutData, roomId, {
+    isEditMode: isRoomLayoutEditMode,
+    allowAdminEdit: true,
+    getIconFn: getIconForAppliance
+  });
 }
 
 // --------------------------------------------------------------------------
 // 🛋️ APPLIANCE PRESETS & CUSTOMIZATION MODALS (ICON, TYPE & RELAY ASSIGNMENT)
 // --------------------------------------------------------------------------
 const APPLIANCE_PRESETS = [
-  { type: 'light', name: 'Ceiling Light', icon: '💡', label: '💡 Light / Bulb' },
-  { type: 'chandelier', name: 'Chandelier', icon: '🏮', label: '🏮 Chandelier / Pendant' },
-  { type: 'lamp', name: 'Table / Ambient Lamp', icon: '🛋️', label: '🛋️ Table / Ambient Lamp' },
-  { type: 'fan', name: 'Ceiling Fan', icon: '🌀', label: '🌀 Ceiling Fan' },
-  { type: 'exhaust', name: 'Exhaust Fan', icon: '💨', label: '💨 Exhaust Fan' },
-  { type: 'tv', name: 'Smart Television', icon: '📺', label: '📺 Television / TV' },
-  { type: 'ac', name: 'Air Conditioner', icon: '❄️', label: '❄️ AC / Climate' },
-  { type: 'heater', name: 'Water Heater / Geyser', icon: '♨️', label: '♨️ Heater / Geyser' },
-  { type: 'socket', name: 'Wall Socket / Plug', icon: '🔌', label: '🔌 Smart Socket / Plug' },
-  { type: 'pump', name: 'Water Pump', icon: '🚰', label: '🚰 Water Pump' },
-  { type: 'gate', name: 'Motorized Curtain / Gate', icon: '🚪', label: '🚪 Curtain / Gate / Blinds' },
-  { type: 'bell', name: 'Doorbell / Buzzer', icon: '🔔', label: '🔔 Doorbell / Alarm' },
-  { type: 'breaker', name: 'Circuit Breaker', icon: '⚡', label: '⚡ Breaker / Switch' },
-  { type: 'voltage', name: 'Voltage Sensor', icon: '📊', label: '📊 Voltage / Sensor' },
-  { type: 'ir', name: 'IR Blaster', icon: '📡', label: '📡 IR Remote Transmit' }
+  { type: 'light', name: 'Ceiling Light', icon: '💡', label: 'Light / Main Bulb' },
+  { type: 'tube', name: 'Tube Light', icon: 'tube', label: 'Tube Light / Batten' },
+  { type: 'lamp', name: 'Bed / Ambient Lamp', icon: '🛋️', label: 'Bed / Table Lamp' },
+  { type: 'chandelier', name: 'Chandelier', icon: '🏮', label: 'Chandelier / Pendant' },
+  { type: 'fan', name: 'Ceiling Fan', icon: '🌀', label: 'Ceiling Fan' },
+  { type: 'exhaust', name: 'Exhaust Fan', icon: '💨', label: 'Exhaust Fan' },
+  { type: 'tv', name: 'Smart Television', icon: '📺', label: 'Television / TV' },
+  { type: 'ac', name: 'Air Conditioner', icon: '❄️', label: 'AC / Climate' },
+  { type: 'heater', name: 'Water Heater / Geyser', icon: '♨️', label: 'Heater / Geyser' },
+  { type: 'socket', name: 'Wall Socket / Plug', icon: '🔌', label: 'Smart Socket / Plug' },
+  { type: 'pump', name: 'Water Pump', icon: '🚰', label: 'Water Pump' },
+  { type: 'gate', name: 'Motorized Curtain / Gate', icon: '🚪', label: 'Curtain / Gate / Blinds' },
+  { type: 'bell', name: 'Doorbell / Buzzer', icon: '🔔', label: 'Doorbell / Alarm' },
+  { type: 'breaker', name: 'Circuit Breaker', icon: '⚡', label: 'Breaker / Switch' },
+  { type: 'voltage', name: 'Voltage Sensor', icon: '📊', label: 'Voltage / Sensor' },
+  { type: 'ir', name: 'IR Blaster', icon: '📡', label: 'IR Remote Transmit' }
 ];
 
-const QUICK_ICONS = ['💡', '🏮', '🛋️', '🌀', '💨', '📺', '❄️', '♨️', '🔌', '🚰', '🚪', '🔔', '⚡', '📊', '📡', '📻', '🖨️', '💻', '🎮', '☕', '🚿', '🔥', '🌳', '🔒', '🔊'];
-
-function selectApplianceIcon(emoji) {
+function selectApplianceIcon(iconVal) {
   const input = document.getElementById('edit-appliance-icon');
   const preview = document.getElementById('edit-appliance-icon-preview');
-  if (input) input.value = emoji;
-  if (preview) preview.textContent = emoji;
+  const nameInput = document.getElementById('edit-appliance-name');
+  if (input) input.value = iconVal;
+  if (preview) preview.innerHTML = renderApplianceSvg(nameInput?.value || '', '', iconVal, { size: 22 });
 
+  const resolved = resolveApplianceIconKey(nameInput?.value || '', '', iconVal);
   document.querySelectorAll('.icon-pill-choice').forEach(el => {
-    el.classList.toggle('selected', el.getAttribute('data-icon') === emoji);
+    const k = el.getAttribute('data-icon');
+    el.classList.toggle('selected', k === iconVal || k === resolved);
   });
 }
 window.selectApplianceIcon = selectApplianceIcon;
@@ -978,9 +598,11 @@ window.onApplianceTypeChange = onApplianceTypeChange;
 
 function onApplianceIconInputChange(val) {
   const preview = document.getElementById('edit-appliance-icon-preview');
-  if (preview) preview.textContent = val || '💡';
+  const resolved = resolveApplianceIconKey('', '', val || 'bulb');
+  if (preview) preview.innerHTML = renderApplianceSvg('', '', val || 'bulb', { size: 22 });
   document.querySelectorAll('.icon-pill-choice').forEach(el => {
-    el.classList.toggle('selected', el.getAttribute('data-icon') === val);
+    const k = el.getAttribute('data-icon');
+    el.classList.toggle('selected', k === val || k === resolved);
   });
 }
 window.onApplianceIconInputChange = onApplianceIconInputChange;
@@ -1000,6 +622,8 @@ function openEditRoomApplianceModal(nodeId, channelId, roomId) {
   };
 
   const currentIcon = getIconForAppliance(relay.name, relay.function, relay.icon);
+  const currentIconKey = resolveApplianceIconKey(relay.name, relay.function, relay.icon);
+  const currentIconSvg = renderApplianceSvg(relay.name, relay.function, relay.icon, { size: 22 });
   const currentFunc = (relay.function || 'light').toLowerCase();
 
   const matchingPreset = APPLIANCE_PRESETS.find(p => p.type === currentFunc || currentFunc.includes(p.type));
@@ -1010,8 +634,8 @@ function openEditRoomApplianceModal(nodeId, channelId, roomId) {
     <div class="modal-box" style="max-width: 520px; width: 92%; background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); overflow: hidden;">
       <div class="modal-header" style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 12px;">
         <div style="display: flex; align-items: center; gap: 10px;">
-          <div id="edit-appliance-icon-preview" style="width: 40px; height: 40px; border-radius: 50%; background: #0f172a; border: 2px solid #38bdf8; display: flex; align-items: center; justify-content: center; font-size: 22px; box-shadow: 0 0 15px rgba(56, 189, 248, 0.4);">
-            ${currentIcon}
+          <div id="edit-appliance-icon-preview" style="width: 40px; height: 40px; border-radius: 50%; background: #0f172a; border: 2px solid #38bdf8; display: flex; align-items: center; justify-content: center; color: #38bdf8; box-shadow: 0 0 15px rgba(56, 189, 248, 0.4);">
+            ${currentIconSvg}
           </div>
           <div>
             <h3 style="margin: 0; font-size: 16px; font-weight: 700; color: #ffffff;">Configure Appliance</h3>
@@ -1045,10 +669,10 @@ function openEditRoomApplianceModal(nodeId, channelId, roomId) {
             <label style="font-size: 12px; color: #94a3b8;">Appliance Icon (Choose or Custom Emoji)</label>
             <input id="edit-appliance-icon" type="text" value="${escapeHtml(currentIcon)}" style="width: 60px; text-align: center; font-size: 16px; padding: 3px 6px; background: #0f172a; border: 1px solid #334155; border-radius: 6px; color: #fff;" oninput="onApplianceIconInputChange(this.value)" />
           </div>
-          <div style="display: flex; flex-wrap: wrap; gap: 6px; padding: 10px; background: rgba(11, 17, 32, 0.7); border: 1px solid rgba(255, 255, 255, 0.06); border-radius: 8px; max-height: 120px; overflow-y: auto;">
-            ${QUICK_ICONS.map(ic => `
-              <div class="icon-pill-choice ${ic === currentIcon ? 'selected' : ''}" data-icon="${ic}" onclick="selectApplianceIcon('${ic}')">
-                ${ic}
+          <div style="display: flex; flex-wrap: wrap; gap: 6px; padding: 10px; background: rgba(11, 17, 32, 0.7); border: 1px solid rgba(255, 255, 255, 0.06); border-radius: 8px; max-height: 130px; overflow-y: auto;">
+            ${QUICK_ICON_OPTIONS.map(opt => `
+              <div class="icon-pill-choice ${opt.key === currentIconKey ? 'selected' : ''}" data-icon="${opt.key}" title="${opt.label}" onclick="selectApplianceIcon('${opt.key}')">
+                ${renderApplianceSvg('', '', opt.key, { size: 20 })}
               </div>
             `).join('')}
           </div>
@@ -1537,18 +1161,29 @@ async function toggleRoomLayoutEditMode(roomId) {
   }
 
   if (!isRoomLayoutEditMode) {
-    // Save all current positions to database
+    // Save all current metric (x, y, z) coordinates to database for Web + Android sync
     const room = cachedRoomsList.find(r => r.id === roomId);
     if (!room) return;
-    const roomRelays = (cachedRelaysList || []).filter(r => (r.room || '').toLowerCase() === (room.name || '').toLowerCase());
-    const appliances = [];
+    const layout = parseRoomLayout(room);
+    const dims = getRoomDimensions(layout);
+    const roomRelays = getRoomRelays(room, cachedRelaysList || [], cachedNodesList || []);
+    const appliances = {};
 
     roomRelays.forEach(r => {
       const el = document.getElementById(`room-node-${r.node_id}-${r.channel_id}`);
       if (el) {
-        const x = Math.round(parseFloat(el.style.left) || 120);
-        const y = Math.round(parseFloat(el.style.top) || 120);
-        appliances.push({ nodeId: r.node_id, channelId: r.channel_id, posX: x, posY: y });
+        const pxX = parseFloat(el.style.left) || 120;
+        const pxY = parseFloat(el.style.top) || 120;
+        const curYAttr = parseFloat(el.getAttribute('data-coord-y'));
+        const elevY = Number.isFinite(curYAttr) ? curYAttr : getDefaultElevationY(r);
+        const metric = stagePixelsToMetric(pxX, pxY, currentRoomViewMode, dims, elevY);
+        appliances[`${r.node_id}:${r.channel_id}`] = {
+          nodeId: r.node_id,
+          channelId: r.channel_id,
+          x: metric.x,
+          y: metric.y,
+          z: metric.z
+        };
       }
     });
 
@@ -1556,11 +1191,16 @@ async function toggleRoomLayoutEditMode(roomId) {
       const res = await fetchWithAuth(`${API_BASE}/rooms/${roomId}/layout`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ appliances })
+        body: JSON.stringify({
+          view: currentRoomViewMode === '3d' ? '3d' : '2d',
+          dimensions: dims,
+          appliances
+        })
       });
       const data = await res.json();
       if (data.success) {
-        showToast('Appliance positions saved permanently to database!', 'success');
+        if (data.layout_json) room.layout_json = data.layout_json;
+        showToast('3D metric room layout saved & synced!', 'success');
       }
     } catch (e) {
       showToast('Error saving positions: ' + e.message, 'error');
@@ -1593,7 +1233,7 @@ function onRoomAppliancePointerMove(e) {
   if (!activeDraggingRelay) return;
   const is2D = currentRoomViewMode === '2d';
   let scale = 1.0;
-  const stageEl = document.getElementById(is2D ? 'room-floor-canvas' : 'room-floor-iso-stage');
+  const stageEl = document.getElementById('room-floor-canvas');
   if (stageEl) {
     const rect = stageEl.getBoundingClientRect();
     const baseW = is2D ? 520 : 440;
@@ -1634,14 +1274,19 @@ function handleRoomApplianceClick(e, nodeId, channelId, currentState, roomId) {
   toggleRealQuickRelay(nodeId, channelId, currentState);
 }
 
-async function handleToggleRoomAllAppliances(roomId, state) {
+async function handleToggleRoomAllAppliances(roomId, targetState) {
   const room = cachedRoomsList.find(r => r.id === roomId);
   if (!room) return;
-  const roomRelays = (cachedRelaysList || []).filter(r => (r.room || '').toLowerCase() === (room.name || '').toLowerCase());
+  const roomRelays = getRoomRelays(room, cachedRelaysList || [], cachedNodesList || [])
+    .filter(r => !classifyIsSensor(r));
   for (const r of roomRelays) {
-    toggleRealQuickRelay(r.node_id, r.channel_id, !state);
+    if (typeof window.setRelayDirectState === 'function') {
+      await window.setRelayDirectState(r.node_id, r.channel_id, targetState);
+    } else if (Boolean(r.current_state) !== Boolean(targetState)) {
+      await toggleRealQuickRelay(r.node_id, r.channel_id, Boolean(r.current_state));
+    }
   }
-  showToast(`All appliances in ${room.name} turned ${state ? 'ON' : 'OFF'}`, 'success');
+  showToast(`All appliances in ${room.name} turned ${targetState ? 'ON' : 'OFF'}`, 'success');
 }
 
 function handleToggleTvAppliance(roomName) {
@@ -2235,9 +1880,11 @@ export {
   openEditRoomApplianceModal,
   openRoomGuiCanvas,
   openRoomIrRemoteModal,
+  openRoomWithMode,
   renderActiveRoomGui,
   renderRoomAppliancesOnFloor,
   renderRoomsAndHomesView,
+  rerenderActiveRoomGui,
   resetRoomStage,
   rotateRoomStage,
   selectApplianceIcon,
@@ -2281,9 +1928,11 @@ if (typeof window !== 'undefined') {
   openEditRoomApplianceModal,
   openRoomGuiCanvas,
   openRoomIrRemoteModal,
+  openRoomWithMode,
   renderActiveRoomGui,
   renderRoomAppliancesOnFloor,
   renderRoomsAndHomesView,
+  rerenderActiveRoomGui,
   resetRoomStage,
   rotateRoomStage,
   selectApplianceIcon,

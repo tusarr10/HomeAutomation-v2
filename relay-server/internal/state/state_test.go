@@ -253,6 +253,7 @@ func TestRoomDeviceAssignmentEmitsHierarchyAndFleetSSE(t *testing.T) {
 	if _, err := sm.IngestRawTelemetry(raw, "192.168.1.60", "TCP"); err != nil {
 		t.Fatalf("IngestRawTelemetry failed: %v", err)
 	}
+	time.Sleep(80 * time.Millisecond) // allow async DB UpsertNode goroutine to persist before AssignNodeToRoom
 
 	evCh := make(chan capturedEvent, 32)
 	lid := sm.AddListener(func(eventType string, data interface{}) {

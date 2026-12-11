@@ -7,6 +7,7 @@ import { fetchWithAuth } from '../../api/http-client.js';
 import { showToast } from '../../shared/toast.js';
 import { openModal, closeModal, closeAppModal } from '../../shared/modal.js';
 import { escapeHtml, formatBytes, formatUptime, formatPinBadge, timeAgo } from '../../shared/formatters.js';
+import { renderApplianceSvg } from '../../utils/icons.js';
 
 // --- 1. OVERVIEW / RELAY SERVER DASHBOARD (v2.0) ---
 let quickRelaySelectedHome = 'all'; // 'all' or numeric homeId
@@ -277,7 +278,7 @@ function renderQuickRelaysGridHtml() {
     const isBreaker = (r.function && r.function.toLowerCase().includes('breaker')) || 
                       (r.name && r.name.toLowerCase().includes('circuit breaker')) ||
                       (r.node_id && r.node_id.includes('30487D'));
-    const icon = getIconForAppliance(r.name, r.function, r.icon);
+    const icon = renderApplianceSvg(r.name, r.function, r.icon, { size: 20 });
 
     return `
       <div class="dash-relay-tile ${isBreaker ? 'tile-breaker' : ''}" style="background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 12px; display: flex; align-items: center; justify-content: space-between;">
@@ -357,7 +358,11 @@ async function toggleRealQuickRelay(nodeId, channelId, currentState) {
   // Determine effective current state dynamically from DOM / memory to protect against stale parameters
   let effectiveCurrentState = currentState;
   const qbtn = document.getElementById(`quick-relay-btn-${nodeId}-${channelId}`);
-  const rel = (dashFleetRelays || []).find(r => r.node_id === nodeId && r.channel_id == channelId);
+  const sbPill = document.getElementById(`sb-tile-pill-${nodeId}-${channelId}`);
+  const rel =
+    (dashFleetRelays || []).find(r => r.node_id === nodeId && r.channel_id == channelId) ||
+    (state.cachedRelaysList || []).find(r => r.node_id === nodeId && r.channel_id == channelId) ||
+    (state.fleetData?.relays || []).find(r => r.node_id === nodeId && r.channel_id == channelId);
 
   if (qbtn) {
     if (qbtn.classList.contains('btn-on') || qbtn.textContent.trim().toUpperCase() === 'ON') {
@@ -365,6 +370,8 @@ async function toggleRealQuickRelay(nodeId, channelId, currentState) {
     } else if (qbtn.classList.contains('btn-off') || qbtn.textContent.trim().toUpperCase() === 'OFF') {
       effectiveCurrentState = false;
     }
+  } else if (sbPill) {
+    effectiveCurrentState = sbPill.classList.contains('on');
   } else if (rel && rel.current_state != null) {
     effectiveCurrentState = Boolean(rel.current_state);
   }

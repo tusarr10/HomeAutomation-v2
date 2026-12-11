@@ -17,6 +17,10 @@ class SseStreamManager(private val networkClient: NetworkClient) {
     private var eventSource: EventSource? = null
     @Volatile
     private var isRunning = false
+    @Volatile
+    private var activeBaseUrl = ""
+    @Volatile
+    private var activeToken = ""
     private var reconnectJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -28,6 +32,7 @@ class SseStreamManager(private val networkClient: NetworkClient) {
     var onSensorTelemetry: ((SensorTelemetryEvent) -> Unit)? = null
     var onServerNotification: ((ServerNotificationEvent) -> Unit)? = null
     var onHierarchyUpdated: ((String) -> Unit)? = null
+    var onTaskUpdate: ((String) -> Unit)? = null
     var onConnectionChanged: ((Boolean) -> Unit)? = null
 
     private val json = Json {
@@ -59,12 +64,27 @@ class SseStreamManager(private val networkClient: NetworkClient) {
         start()
     }
 
+    @Synchronized
+    fun ensureConnected(baseUrl: String, token: String) {
+        val cleanUrl = baseUrl.trim().removeSuffix("/")
+        val cleanToken = token.trim()
+        if (isRunning && activeBaseUrl == cleanUrl && activeToken == cleanToken && eventSource != null) {
+            return
+        }
+        activeBaseUrl = cleanUrl
+        activeToken = cleanToken
+        restart()
+    }
+
     private fun connect() {
         if (!isRunning) return
         eventSource?.cancel()
         eventSource = null
 
-        val streamUrl = "${networkClient.getBaseUrl()}/api/v1/mobile/stream"
+        val cleanBase = networkClient.getBaseUrl().trim().removeSuffix("/")
+        activeBaseUrl = cleanBase
+        activeToken = networkClient.getToken().trim()
+        val streamUrl = "$cleanBase/api/v1/mobile/stream"
         val requestBuilder = Request.Builder()
             .url(streamUrl)
             .header("Accept", "text/event-stream")
@@ -119,6 +139,9 @@ class SseStreamManager(private val networkClient: NetworkClient) {
                             "notification" -> {
                                 val event = json.decodeFromString<ServerNotificationEvent>(data)
                                 onServerNotification?.invoke(event)
+                            }
+                            "task_update" -> {
+                                onTaskUpdate?.invoke(data)
                             }
                             "fleet_update", "config_updated", "config_synced",
                             "node_updated", "node_added", "node_deleted", "node_restored",

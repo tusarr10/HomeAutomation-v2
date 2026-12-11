@@ -65,6 +65,9 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
 
+    // Real 3D GLB / glTF Rendering via Google Filament (SceneView)
+    implementation(libs.sceneview)
+
     testImplementation("junit:junit:4.13.2")
     debugImplementation(libs.androidx.ui.tooling)
 }

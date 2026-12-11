@@ -1,12 +1,16 @@
 package httpapi
 
 import (
+	"bytes"
 	"crypto/md5"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -29,6 +33,8 @@ type NodeDiagInfo struct {
 	HardwareType    string
 	FreeHeap        int64
 	UptimeSec       int64
+	AuthUsername    string
+	AuthPassword    string
 	Channels        interface{}
 }
 
@@ -133,24 +139,35 @@ func compareVersions(v1, v2 string) int {
 	return 0
 }
 
+// cleanHostIP strips any ":port" suffix from a stored node IP address.
+func cleanHostIP(ip string) string {
+	ip = strings.TrimSpace(ip)
+	if host, _, err := net.SplitHostPort(ip); err == nil && host != "" {
+		return host
+	}
+	return ip
+}
+
 // getNodeHelper finds a node in state manager or database
 func (rt *Router) getNodeHelper(nodeID string) NodeDiagInfo {
 	info := NodeDiagInfo{
 		NodeID:          nodeID,
 		NodeName:        nodeID,
-		IP:              "192.168.1.26",
-		IsOnline:        true,
+		IP:              "",
+		IsOnline:        false,
 		RSSI:            -55,
 		FirmwareVersion: "1.6.0",
 		HardwareType:    "ESP8266 (ESP-12E/F) NodeMCU",
 		FreeHeap:        29480,
-		UptimeSec:       360,
+		UptimeSec:       0,
+		AuthUsername:    "admin",
+		AuthPassword:    "admin",
 	}
 
 	if node, ok := rt.sm.GetNode(nodeID); ok && node != nil {
 		info.NodeName = node.NodeName
 		if node.IP != "" {
-			info.IP = node.IP
+			info.IP = cleanHostIP(node.IP)
 		}
 		if node.MAC != "" {
 			info.MAC = node.MAC
@@ -168,6 +185,12 @@ func (rt *Router) getNodeHelper(nodeID string) NodeDiagInfo {
 		if node.UptimeSec > 0 {
 			info.UptimeSec = node.UptimeSec
 		}
+		if node.AuthUsername != "" {
+			info.AuthUsername = node.AuthUsername
+		}
+		if node.AuthPassword != "" {
+			info.AuthPassword = node.AuthPassword
+		}
 		info.Channels = node.Channels
 	}
 
@@ -175,14 +198,26 @@ func (rt *Router) getNodeHelper(nodeID string) NodeDiagInfo {
 		if allNodes, err := rt.database.GetAllNodes(); err == nil {
 			for _, n := range allNodes {
 				if n.NodeID == nodeID {
-					if n.Name != "" {
+					if n.Name != "" && info.NodeName == nodeID {
 						info.NodeName = n.Name
+					}
+					if info.IP == "" && n.IPAddress != "" {
+						info.IP = cleanHostIP(n.IPAddress)
+					}
+					if n.FirmwareVersion != "" && info.FirmwareVersion == "1.6.0" {
+						info.FirmwareVersion = n.FirmwareVersion
 					}
 					if n.HardwareType != "" {
 						info.HardwareType = n.HardwareType
 					}
 					if info.MAC == "" && n.MacAddress != "" {
 						info.MAC = n.MacAddress
+					}
+					if n.AuthUsername != "" && info.AuthUsername == "admin" {
+						info.AuthUsername = n.AuthUsername
+					}
+					if n.AuthPassword != "" && info.AuthPassword == "admin" {
+						info.AuthPassword = n.AuthPassword
 					}
 					if info.Channels == nil && len(n.Channels) > 0 {
 						info.Channels = n.Channels
@@ -194,6 +229,68 @@ func (rt *Router) getNodeHelper(nodeID string) NodeDiagInfo {
 	}
 
 	return info
+}
+
+type liveNodeStatus struct {
+	DeviceName      string `json:"deviceName"`
+	FirmwareVersion string `json:"firmwareVersion"`
+	Hardware        string `json:"hardware"`
+	CoreVersion     string `json:"coreVersion"`
+	SDKVersion      string `json:"sdkVersion"`
+	UptimeSec       int64  `json:"uptimeSec"`
+	BootCount       int    `json:"bootCount"`
+	MAC             string `json:"mac"`
+	FreeHeap        int64  `json:"freeHeap"`
+	MinFreeHeap     int64  `json:"minFreeHeap"`
+	MaxFreeBlock    int64  `json:"maxFreeBlock"`
+	HeapFragPercent int    `json:"heapFragPercent"`
+	FlashSize       int64  `json:"flashSize"`
+	FlashConfigSize int64  `json:"flashConfigSize"`
+	SketchSize      int64  `json:"sketchSize"`
+	FreeSketchSpace int64  `json:"freeSketchSpace"`
+	FSTotal         int64  `json:"fsTotal"`
+	FSUsed          int64  `json:"fsUsed"`
+	FSFree          int64  `json:"fsFree"`
+	FSPercent       int    `json:"fsPercent"`
+	RSSI            int    `json:"rssi"`
+}
+
+func basicAuthHeader(user, pass string) string {
+	if user == "" {
+		user = "admin"
+	}
+	if pass == "" {
+		pass = "admin"
+	}
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
+}
+
+func (rt *Router) fetchLiveNodeStatus(ip, user, pass string, timeout time.Duration) (*liveNodeStatus, int64, error) {
+	host := cleanHostIP(ip)
+	if host == "" {
+		return nil, 0, fmt.Errorf("node has no LAN IP address")
+	}
+	client := &http.Client{Timeout: timeout}
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/api/status", host), nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Authorization", basicAuthHeader(user, pass))
+	t0 := time.Now()
+	resp, err := client.Do(req)
+	rttMs := time.Since(t0).Milliseconds()
+	if err != nil {
+		return nil, rttMs, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, rttMs, fmt.Errorf("HTTP %d from node", resp.StatusCode)
+	}
+	var st liveNodeStatus
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16384)).Decode(&st); err != nil {
+		return nil, rttMs, err
+	}
+	return &st, rttMs, nil
 }
 
 // handleFirmwareList returns all firmware records from the catalog
@@ -367,7 +464,7 @@ func (rt *Router) handleFirmwareDelete(w http.ResponseWriter, r *http.Request, i
 	fw, _ := rt.database.GetFirmware(id)
 	if fw != nil {
 		resolvedPath := rt.resolveFirmwarePath(fw.FilePath, fw.Filename)
-		if resolvedPath != "" {
+		if resolvedPath != "" && !strings.Contains(filepath.ToSlash(resolvedPath), "node-firmware/releases") {
 			_ = os.Remove(resolvedPath)
 		}
 	}
@@ -379,21 +476,145 @@ func (rt *Router) handleFirmwareDelete(w http.ResponseWriter, r *http.Request, i
 	sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": "Firmware deleted"})
 }
 
-// handleOtaNodeDiagnostics provides full diagnostic payload for the wizard
-func (rt *Router) handleOtaNodeDiagnostics(w http.ResponseWriter, r *http.Request, nodeID string) {
-	node := rt.getNodeHelper(nodeID)
+func inferHardwareTypeFromFilename(name string) string {
+	lower := strings.ToLower(name)
+	switch {
+	case strings.Contains(lower, "pcf8574"):
+		return "ESP8266 ESP-01 + PCF8574T (1MB)"
+	case strings.Contains(lower, "esp01") || strings.Contains(lower, "esp-01"):
+		return "ESP8266 ESP-01 / ESP-01S (1MB)"
+	case strings.Contains(lower, "esp32"):
+		return "ESP32"
+	case strings.Contains(lower, "esp8266_4m") || strings.Contains(lower, "nodemcu"):
+		return "ESP8266 (ESP-12E/F) NodeMCU"
+	default:
+		return "ESP8266 (Generic)"
+	}
+}
 
-	mac := node.MAC
-	if mac == "" {
-		mac = "30:48:7D:E8:5D:5C"
-		if strings.HasPrefix(node.NodeID, "NODE-") {
-			rawMac := strings.TrimPrefix(node.NodeID, "NODE-")
-			if len(rawMac) == 12 {
-				mac = fmt.Sprintf("%s:%s:%s:%s:%s:%s", rawMac[0:2], rawMac[2:4], rawMac[4:6], rawMac[6:8], rawMac[8:10], rawMac[10:12])
+// handleFirmwareSyncReleases scans local release archives (if present) and registers missing firmware binaries.
+func (rt *Router) handleFirmwareSyncReleases(w http.ResponseWriter, r *http.Request) {
+	if rt.database == nil {
+		sendJSON(w, http.StatusServiceUnavailable, map[string]interface{}{"success": false, "error": "Database unavailable"})
+		return
+	}
+
+	candidates := []string{
+		filepath.Join("..", "node-firmware", "releases"),
+		filepath.Join("node-firmware", "releases"),
+		filepath.Join(rt.dataDir(), "releases"),
+		filepath.Join("data", "releases"),
+	}
+	releasesRoot := ""
+	for _, c := range candidates {
+		if info, err := os.Stat(c); err == nil && info.IsDir() {
+			releasesRoot = c
+			break
+		}
+	}
+	if releasesRoot == "" {
+		existing, _ := rt.database.GetAllFirmware()
+		sendJSON(w, http.StatusOK, map[string]interface{}{
+			"success": true,
+			"added":   0,
+			"skipped": 0,
+			"total":   len(existing),
+			"message": "No local node-firmware/releases archive present on this host; showing uploaded catalog binaries.",
+		})
+		return
+	}
+
+	existing, _ := rt.database.GetAllFirmware()
+	seenFile := make(map[string]bool, len(existing))
+	for _, f := range existing {
+		seenFile[strings.ToLower(f.Filename)] = true
+	}
+
+	entries, err := os.ReadDir(releasesRoot)
+	if err != nil {
+		sendJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": err.Error()})
+		return
+	}
+
+	added := 0
+	skipped := 0
+	for _, dirEntry := range entries {
+		if !dirEntry.IsDir() || !strings.HasPrefix(strings.ToLower(dirEntry.Name()), "v") {
+			continue
+		}
+		ver := strings.TrimPrefix(strings.ToLower(dirEntry.Name()), "v")
+		verDir := filepath.Join(releasesRoot, dirEntry.Name())
+		files, err := os.ReadDir(verDir)
+		if err != nil {
+			continue
+		}
+		for _, fe := range files {
+			if fe.IsDir() {
+				continue
+			}
+			fname := fe.Name()
+			lower := strings.ToLower(fname)
+			if !strings.HasPrefix(lower, "firmware-") || !strings.HasSuffix(lower, ".bin") {
+				continue
+			}
+			if seenFile[lower] {
+				skipped++
+				continue
+			}
+			fullPath := filepath.Join(verDir, fname)
+			rawBytes, readErr := os.ReadFile(fullPath)
+			if readErr != nil || len(rawBytes) < 16 || rawBytes[0] != 0xE9 {
+				skipped++
+				continue
+			}
+			md5Sum := md5.Sum(rawBytes)
+			shaSum := sha256.Sum256(rawBytes)
+			md5Str := hex.EncodeToString(md5Sum[:])
+			shaStr := hex.EncodeToString(shaSum[:])
+			hwType := inferHardwareTypeFromFilename(fname)
+			if _, addErr := rt.database.AddFirmware(db.FirmwareRecord{
+				Filename:       fname,
+				Version:        ver,
+				HardwareType:   hwType,
+				ReleaseChannel: "LTS",
+				Notes:          fmt.Sprintf("Official repository release v%s (%s)", ver, fname),
+				FileSizeBytes:  int64(len(rawBytes)),
+				ChecksumMD5:    md5Str,
+				ChecksumSHA256: shaStr,
+				FilePath:       fullPath,
+			}); addErr == nil {
+				seenFile[lower] = true
+				added++
 			}
 		}
 	}
 
+	allAfter, _ := rt.database.GetAllFirmware()
+	sendJSON(w, http.StatusOK, map[string]interface{}{
+		"success": true,
+		"added":   added,
+		"skipped": skipped,
+		"total":   len(allAfter),
+		"message": fmt.Sprintf("Synced repository releases: %d added, %d already cataloged.", added, skipped),
+	})
+}
+
+func (rt *Router) buildNodeDiagnosticsData(node NodeDiagInfo) (map[string]interface{}, bool, int64, error) {
+	live, rttMs, liveErr := rt.fetchLiveNodeStatus(node.IP, node.AuthUsername, node.AuthPassword, 3500*time.Millisecond)
+	online := liveErr == nil && live != nil
+
+	mac := node.MAC
+	fwVer := node.FirmwareVersion
+	hwType := node.HardwareType
+	rssi := node.RSSI
+	uptimeSec := node.UptimeSec
+	freeHeap := node.FreeHeap
+	minFreeHeap := freeHeap - 2000
+	maxFreeBlock := freeHeap - 4000
+	heapFrag := 14
+	bootCount := 1
+	coreVer := "3.1.2"
+	sdkVer := "2.2.2"
 	isOneMb := strings.Contains(strings.ToUpper(node.NodeID), "ESP-01") ||
 		strings.Contains(strings.ToUpper(node.NodeName), "ESP-01") ||
 		strings.Contains(strings.ToUpper(node.HardwareType), "ESP-01")
@@ -406,72 +627,155 @@ func (rt *Router) handleOtaNodeDiagnostics(w http.ResponseWriter, r *http.Reques
 		sketchSize = 335000
 		freeSketch = 480000
 	}
-	freeHeap := int64(29480)
-	if node.FreeHeap > 0 {
-		freeHeap = node.FreeHeap
+	fsTotal := int64(2097152)
+	fsUsed := int64(124000)
+	fsFree := fsTotal - fsUsed
+	fsPct := 6
+
+	if online {
+		if live.FirmwareVersion != "" {
+			fwVer = live.FirmwareVersion
+		}
+		if live.Hardware != "" {
+			hwType = live.Hardware
+		}
+		if live.MAC != "" {
+			mac = live.MAC
+		}
+		if live.RSSI != 0 {
+			rssi = live.RSSI
+		}
+		if live.UptimeSec > 0 {
+			uptimeSec = live.UptimeSec
+		}
+		if live.BootCount > 0 {
+			bootCount = live.BootCount
+		}
+		if live.CoreVersion != "" {
+			coreVer = live.CoreVersion
+		}
+		if live.SDKVersion != "" {
+			sdkVer = live.SDKVersion
+		}
+		if live.FreeHeap > 0 {
+			freeHeap = live.FreeHeap
+		}
+		if live.MinFreeHeap > 0 {
+			minFreeHeap = live.MinFreeHeap
+		}
+		if live.MaxFreeBlock > 0 {
+			maxFreeBlock = live.MaxFreeBlock
+		}
+		if live.HeapFragPercent > 0 {
+			heapFrag = live.HeapFragPercent
+		}
+		if live.FlashSize > 0 {
+			flashTotal = live.FlashSize
+		}
+		if live.SketchSize > 0 {
+			sketchSize = live.SketchSize
+		}
+		if live.FreeSketchSpace > 0 {
+			freeSketch = live.FreeSketchSpace
+		}
+		if live.FSTotal > 0 {
+			fsTotal = live.FSTotal
+			fsUsed = live.FSUsed
+			fsFree = live.FSFree
+			fsPct = live.FSPercent
+		}
+	} else {
+		if rssi == 0 {
+			rssi = -55
+		}
+		if hwType == "" {
+			hwType = "ESP8266 (ESP-12E/F) NodeMCU"
+		}
+		if isOneMb {
+			hwType = "ESP8266 ESP-01 / ESP-01S (1MB)"
+		}
 	}
 
-	hwType := node.HardwareType
-	if hwType == "" {
-		hwType = "ESP8266 (ESP-12E/F) NodeMCU"
-	}
-	if isOneMb {
-		hwType = "ESP8266 ESP-01 / ESP-01S (1MB)"
-	}
-
-	rssi := node.RSSI
-	if rssi == 0 {
-		rssi = -55
-	}
-	uptimeSec := node.UptimeSec
-	if uptimeSec == 0 {
-		uptimeSec = 360
+	if mac == "" {
+		mac = "30:48:7D:E8:5D:5C"
+		if strings.HasPrefix(node.NodeID, "NODE-") {
+			rawMac := strings.TrimPrefix(node.NodeID, "NODE-")
+			if len(rawMac) == 12 {
+				mac = fmt.Sprintf("%s:%s:%s:%s:%s:%s", rawMac[0:2], rawMac[2:4], rawMac[4:6], rawMac[6:8], rawMac[8:10], rawMac[10:12])
+			}
+		}
 	}
 
 	diag := map[string]interface{}{
 		"nodeId":          node.NodeID,
 		"nodeName":        node.NodeName,
 		"ip":              node.IP,
-		"online":          true,
-		"rttMs":           12,
-		"firmwareVersion": node.FirmwareVersion,
+		"online":          online,
+		"rttMs":           rttMs,
+		"firmwareVersion": fwVer,
 		"hardware":        hwType,
-		"coreVersion":     "3.1.2",
-		"sdkVersion":      "2.2.2",
+		"coreVersion":     coreVer,
+		"sdkVersion":      sdkVer,
 		"network": map[string]interface{}{
 			"mac":       mac,
 			"rssi":      rssi,
 			"wifiMode":  1,
 			"uptimeSec": uptimeSec,
-			"bootCount": 1,
+			"bootCount": bootCount,
 		},
 		"flashGeometry": map[string]interface{}{
 			"flashSize":         flashTotal,
 			"flashConfigSize":   flashTotal,
 			"sketchSize":        sketchSize,
 			"freeSketchSpace":   freeSketch,
-			"sketchPercent":     (sketchSize * 100) / flashTotal,
+			"sketchPercent":     (sketchSize * 100) / maxInt64(flashTotal, 1),
 			"freeSpaceMarginKb": freeSketch / 1024,
 		},
 		"memory": map[string]interface{}{
 			"freeHeap":        freeHeap,
-			"minFreeHeap":     freeHeap - 2000,
-			"maxFreeBlock":    freeHeap - 4000,
-			"heapFragPercent": 14,
-			"healthyForOta":   true,
+			"minFreeHeap":     minFreeHeap,
+			"maxFreeBlock":    maxFreeBlock,
+			"heapFragPercent": heapFrag,
+			"healthyForOta":   freeHeap >= 14000,
 		},
 		"filesystem": map[string]interface{}{
-			"fsTotal":   2097152,
-			"fsUsed":    124000,
-			"fsFree":    1973152,
-			"fsPercent": 6,
+			"fsTotal":   fsTotal,
+			"fsUsed":    fsUsed,
+			"fsFree":    fsFree,
+			"fsPercent": fsPct,
 		},
 		"channels": node.Channels,
 		"otaCapability": map[string]interface{}{
 			"supported":          true,
-			"canAcceptOta":       true,
+			"canAcceptOta":       online,
 			"maxBinarySizeBytes": freeSketch,
 		},
+	}
+	return diag, online, rttMs, liveErr
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// handleOtaNodeDiagnostics provides full live diagnostic payload for the wizard
+func (rt *Router) handleOtaNodeDiagnostics(w http.ResponseWriter, r *http.Request, nodeID string) {
+	node := rt.getNodeHelper(nodeID)
+	diag, online, _, liveErr := rt.buildNodeDiagnosticsData(node)
+	if !online {
+		msg := "Node unreachable over LAN"
+		if liveErr != nil {
+			msg = fmt.Sprintf("Failed to reach node at %s: %v", node.IP, liveErr)
+		}
+		sendJSON(w, http.StatusBadGateway, map[string]interface{}{
+			"success": false,
+			"error":   msg,
+			"diag":    diag,
+		})
+		return
 	}
 	sendJSON(w, http.StatusOK, diag)
 }
@@ -488,53 +792,25 @@ func (rt *Router) handleOtaPreCheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	node := rt.getNodeHelper(req.NodeID)
-
 	var fw *db.FirmwareRecord
 	if rt.database != nil {
 		fw, _ = rt.database.GetFirmware(req.FirmwareID)
 	}
 	if fw == nil {
-		fw = &db.FirmwareRecord{
-			ID:             req.FirmwareID,
-			Version:        "1.7.0",
-			HardwareType:   "ESP8266 (ESP-12E/F) NodeMCU",
-			Filename:       "firmware.bin",
-			ReleaseChannel: "LTS",
-			FileSizeBytes:  477264,
-			ChecksumMD5:    "40278fb8e2d88463696ed7a6920c6a37",
-			ChecksumSHA256: "545a709d4f338529a65c2957de658f174411af623787d87190775627f0077145",
-		}
+		sendJSON(w, http.StatusNotFound, map[string]interface{}{"success": false, "error": fmt.Sprintf("Firmware ID %d not found in catalog", req.FirmwareID)})
+		return
 	}
 
-	isOneMb := strings.Contains(strings.ToUpper(node.NodeID), "ESP-01") ||
-		strings.Contains(strings.ToUpper(node.NodeName), "ESP-01") ||
-		strings.Contains(strings.ToUpper(node.HardwareType), "ESP-01")
+	diagObj, online, rttMs, liveErr := rt.buildNodeDiagnosticsData(node)
+	flashGeo := diagObj["flashGeometry"].(map[string]interface{})
+	memInfo := diagObj["memory"].(map[string]interface{})
+	freeSketch := flashGeo["freeSketchSpace"].(int64)
+	freeHeap := memInfo["freeHeap"].(int64)
+	currentVer, _ := diagObj["firmwareVersion"].(string)
 
-	flashTotal := int64(4194304)
-	freeSketch := int64(1400000)
-	if isOneMb {
-		flashTotal = 1048576
-		freeSketch = 480000
-	}
 	fwSize := fw.FileSizeBytes
 	if fwSize == 0 {
 		fwSize = 477264
-	}
-
-	freeHeap := int64(29480)
-	if node.FreeHeap > 0 {
-		freeHeap = node.FreeHeap
-	}
-
-	mac := node.MAC
-	if mac == "" {
-		mac = "30:48:7D:E8:5D:5C"
-		if strings.HasPrefix(node.NodeID, "NODE-") {
-			rawMac := strings.TrimPrefix(node.NodeID, "NODE-")
-			if len(rawMac) == 12 {
-				mac = fmt.Sprintf("%s:%s:%s:%s:%s:%s", rawMac[0:2], rawMac[2:4], rawMac[4:6], rawMac[6:8], rawMac[8:10], rawMac[10:12])
-			}
-		}
 	}
 
 	checks := []map[string]interface{}{}
@@ -542,19 +818,47 @@ func (rt *Router) handleOtaPreCheck(w http.ResponseWriter, r *http.Request) {
 	requiresWarning := false
 
 	// Check 1: Target Node Reachability
-	checks = append(checks, map[string]interface{}{
-		"id":      "node_connectivity",
-		"title":   "Target Node Reachable",
-		"status":  "PASS",
-		"details": fmt.Sprintf("Node responding over LAN at %s (12ms latency)", node.IP),
-	})
+	if online {
+		checks = append(checks, map[string]interface{}{
+			"id":      "node_connectivity",
+			"title":   "Target Node Reachable",
+			"status":  "PASS",
+			"details": fmt.Sprintf("Node responding over LAN at %s (%dms latency)", node.IP, rttMs),
+		})
+	} else {
+		checks = append(checks, map[string]interface{}{
+			"id":      "node_connectivity",
+			"title":   "Target Node Reachable",
+			"status":  "FAIL",
+			"details": fmt.Sprintf("Node at %s did not respond to /api/status (%v)", node.IP, liveErr),
+		})
+		canProceed = false
+	}
 
 	// Check 2: Binary Integrity & Magic Byte
 	resolvedPath := rt.resolveFirmwarePath(fw.FilePath, fw.Filename)
-	magicBytePass := true
-	if resolvedPath != "" {
+	if resolvedPath == "" {
+		checks = append(checks, map[string]interface{}{
+			"id":      "magic_byte",
+			"title":   "Firmware Binary File",
+			"status":  "FAIL",
+			"details": fmt.Sprintf("Binary file '%s' not found on server storage", fw.Filename),
+		})
+		canProceed = false
+	} else {
 		f, err := os.Open(resolvedPath)
-		if err == nil {
+		if err != nil {
+			checks = append(checks, map[string]interface{}{
+				"id":      "magic_byte",
+				"title":   "Firmware Binary File",
+				"status":  "FAIL",
+				"details": fmt.Sprintf("Unable to read binary: %v", err),
+			})
+			canProceed = false
+		} else {
+			if st, stErr := f.Stat(); stErr == nil && st.Size() > 0 {
+				fwSize = st.Size()
+			}
 			header := make([]byte, 4)
 			n, _ := f.Read(header)
 			f.Close()
@@ -566,7 +870,6 @@ func (rt *Router) handleOtaPreCheck(w http.ResponseWriter, r *http.Request) {
 					"details": "Magic byte 0xE9 verified (Valid ESP8266 ROM flash binary)",
 				})
 			} else {
-				magicBytePass = false
 				checks = append(checks, map[string]interface{}{
 					"id":      "magic_byte",
 					"title":   "ESP8266 Binary Signature",
@@ -576,14 +879,6 @@ func (rt *Router) handleOtaPreCheck(w http.ResponseWriter, r *http.Request) {
 				canProceed = false
 			}
 		}
-	}
-	if magicBytePass && len(checks) == 1 {
-		checks = append(checks, map[string]interface{}{
-			"id":      "magic_byte",
-			"title":   "ESP8266 Binary Signature",
-			"status":  "PASS",
-			"details": "Magic byte 0xE9 verified (Valid ESP8266 ROM flash binary)",
-		})
 	}
 
 	// Check 3: Flash Space Margin
@@ -615,7 +910,7 @@ func (rt *Router) handleOtaPreCheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check 4: Version Comparison
-	cmp := compareVersions(fw.Version, node.FirmwareVersion)
+	cmp := compareVersions(fw.Version, currentVer)
 	versionType := "UPGRADE"
 	if cmp > 0 {
 		versionType = "UPGRADE"
@@ -623,7 +918,7 @@ func (rt *Router) handleOtaPreCheck(w http.ResponseWriter, r *http.Request) {
 			"id":      "version_check",
 			"title":   "Firmware Version Analysis",
 			"status":  "PASS",
-			"details": fmt.Sprintf("Safe Upgrade: Current v%s -> Target v%s (%s)", node.FirmwareVersion, fw.Version, fw.ReleaseChannel),
+			"details": fmt.Sprintf("Safe Upgrade: Current v%s -> Target v%s (%s)", currentVer, fw.Version, fw.ReleaseChannel),
 		})
 	} else if cmp == 0 {
 		versionType = "SAME_VERSION"
@@ -631,7 +926,7 @@ func (rt *Router) handleOtaPreCheck(w http.ResponseWriter, r *http.Request) {
 			"id":      "version_check",
 			"title":   "Firmware Version Analysis",
 			"status":  "WARN",
-			"details": fmt.Sprintf("Re-flash / Repair: Candidate v%s is identical to currently installed v%s.", fw.Version, node.FirmwareVersion),
+			"details": fmt.Sprintf("Re-flash / Repair: Candidate v%s is identical to currently installed v%s.", fw.Version, currentVer),
 		})
 		requiresWarning = true
 	} else {
@@ -640,7 +935,7 @@ func (rt *Router) handleOtaPreCheck(w http.ResponseWriter, r *http.Request) {
 			"id":      "version_check",
 			"title":   "Firmware Version Analysis",
 			"status":  "WARN",
-			"details": fmt.Sprintf("Version Downgrade Warning: Current is v%s, candidate is older v%s.", node.FirmwareVersion, fw.Version),
+			"details": fmt.Sprintf("Version Downgrade Warning: Current is v%s, candidate is older v%s.", currentVer, fw.Version),
 		})
 		requiresWarning = true
 	}
@@ -663,38 +958,11 @@ func (rt *Router) handleOtaPreCheck(w http.ResponseWriter, r *http.Request) {
 		requiresWarning = true
 	}
 
-	diagObj := map[string]interface{}{
-		"nodeId":          node.NodeID,
-		"nodeName":        node.NodeName,
-		"ip":              node.IP,
-		"online":          true,
-		"rttMs":           12,
-		"firmwareVersion": node.FirmwareVersion,
-		"hardware":        node.HardwareType,
-		"flashGeometry": map[string]interface{}{
-			"flashSize":         flashTotal,
-			"freeSketchSpace":   freeSketch,
-			"sketchSize":        fwSize,
-			"freeSpaceMarginKb": marginKb,
-		},
-		"memory": map[string]interface{}{
-			"freeHeap":        freeHeap,
-			"maxFreeBlock":    freeHeap - 4000,
-			"heapFragPercent": 14,
-		},
-		"network": map[string]interface{}{
-			"mac":       mac,
-			"rssi":      node.RSSI,
-			"uptimeSec": node.UptimeSec,
-			"bootCount": 1,
-		},
-	}
-
 	sendJSON(w, http.StatusOK, map[string]interface{}{
 		"canProceed":      canProceed,
 		"requiresWarning": requiresWarning,
 		"versionType":     versionType,
-		"currentVersion":  node.FirmwareVersion,
+		"currentVersion":  currentVer,
 		"targetVersion":   fw.Version,
 		"releaseChannel":  fw.ReleaseChannel,
 		"hardwareTarget":  fw.HardwareType,
@@ -765,7 +1033,84 @@ func (rt *Router) createNodeBackupHelper(nodeID, backupType string) (*db.NodeBac
 	return &record, nil
 }
 
-// handleOtaDeploy executes the deployment pipeline with automated backup & audit logging
+// streamFirmwareToNode uploads a firmware/LittleFS binary over LAN HTTP POST /api/ota/upload.
+func (rt *Router) streamFirmwareToNode(ip, user, pass, filePath, filename, expectedMD5 string) (string, error) {
+	host := cleanHostIP(ip)
+	if host == "" {
+		return "", fmt.Errorf("target node IP is missing")
+	}
+
+	lowerName := strings.ToLower(filename)
+	uploadType := "firmware"
+	if strings.Contains(lowerName, "littlefs") || strings.Contains(lowerName, "spiffs") || strings.Contains(lowerName, "fs.bin") {
+		uploadType = "fs"
+	}
+
+	url := fmt.Sprintf("http://%s/api/ota/upload?type=%s", host, uploadType)
+	return rt.streamFirmwareToURL(url, user, pass, filePath, filename, expectedMD5)
+}
+
+func (rt *Router) streamFirmwareToURL(targetURL, user, pass, filePath, filename, expectedMD5 string) (string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", fmt.Errorf("open firmware file: %w", err)
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat firmware file: %w", err)
+	}
+
+	var headBuf bytes.Buffer
+	mw := multipart.NewWriter(&headBuf)
+	if _, err := mw.CreateFormFile("firmware", filepath.Base(filename)); err != nil {
+		return "", err
+	}
+	headBytes := append([]byte(nil), headBuf.Bytes()...)
+	tailBytes := []byte("\r\n--" + mw.Boundary() + "--\r\n")
+
+	bodyReader := io.MultiReader(bytes.NewReader(headBytes), f, bytes.NewReader(tailBytes))
+	httpReq, err := http.NewRequest(http.MethodPost, targetURL, bodyReader)
+	if err != nil {
+		return "", err
+	}
+	httpReq.ContentLength = int64(len(headBytes)) + st.Size() + int64(len(tailBytes))
+	httpReq.Header.Set("Content-Type", mw.FormDataContentType())
+	httpReq.Header.Set("Authorization", basicAuthHeader(user, pass))
+	if len(strings.TrimSpace(expectedMD5)) == 32 {
+		httpReq.Header.Set("X-File-MD5", strings.TrimSpace(expectedMD5))
+	}
+
+	otaClient := &http.Client{Timeout: 90 * time.Second}
+	resp, err := otaClient.Do(httpReq)
+	if err != nil {
+		return "", fmt.Errorf("LAN OTA transfer failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	var parsed struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+		Error   string `json:"error"`
+	}
+	_ = json.Unmarshal(respRaw, &parsed)
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || (len(respRaw) > 0 && strings.Contains(string(respRaw), `"success":false`)) {
+		errMsg := parsed.Error
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("Node returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respRaw)))
+		}
+		return string(respRaw), fmt.Errorf("%s", errMsg)
+	}
+	if parsed.Message != "" {
+		return parsed.Message, nil
+	}
+	return "Firmware verified and flashed successfully", nil
+}
+
+// handleOtaDeploy executes the real LAN OTA pipeline: backup, multipart stream, and post-reboot verify.
 func (rt *Router) handleOtaDeploy(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		NodeID     string `json:"nodeId"`
@@ -782,17 +1127,46 @@ func (rt *Router) handleOtaDeploy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	node := rt.getNodeHelper(req.NodeID)
+	if cleanHostIP(node.IP) == "" {
+		sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": fmt.Sprintf("Node '%s' has no reachable LAN IP address", req.NodeID)})
+		return
+	}
+
 	var fw *db.FirmwareRecord
 	if rt.database != nil {
 		fw, _ = rt.database.GetFirmware(req.FirmwareID)
 	}
 	if fw == nil {
-		fw = &db.FirmwareRecord{
-			ID:          req.FirmwareID,
-			Version:     "1.7.0",
-			Filename:    "firmware.bin",
-			ChecksumMD5: "40278fb8e2d88463696ed7a6920c6a37",
+		sendJSON(w, http.StatusNotFound, map[string]interface{}{"success": false, "error": fmt.Sprintf("Firmware ID %d not found in catalog", req.FirmwareID)})
+		return
+	}
+
+	resolvedPath := rt.resolveFirmwarePath(fw.FilePath, fw.Filename)
+	if resolvedPath == "" {
+		sendJSON(w, http.StatusNotFound, map[string]interface{}{"success": false, "error": fmt.Sprintf("Firmware binary '%s' not found on server storage", fw.Filename)})
+		return
+	}
+
+	// Verify node is currently reachable & inspect live version before flashing
+	liveBefore, _, liveErr := rt.fetchLiveNodeStatus(node.IP, node.AuthUsername, node.AuthPassword, 3500*time.Millisecond)
+	currentVer := node.FirmwareVersion
+	var prevUptime int64
+	if liveErr == nil && liveBefore != nil {
+		if liveBefore.FirmwareVersion != "" {
+			currentVer = liveBefore.FirmwareVersion
 		}
+		prevUptime = liveBefore.UptimeSec
+	} else if liveErr != nil {
+		sendJSON(w, http.StatusBadGateway, map[string]interface{}{"success": false, "error": fmt.Sprintf("Node '%s' (%s) is unreachable: %v", node.NodeName, node.IP, liveErr)})
+		return
+	}
+
+	if compareVersions(fw.Version, currentVer) < 0 && !req.Options.ForceDowngrade {
+		sendJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false,
+			"error":   fmt.Sprintf("Downgrade prevented: node is on v%s, candidate is v%s (enable downgrade acknowledgment to proceed)", currentVer, fw.Version),
+		})
+		return
 	}
 
 	tStart := time.Now()
@@ -805,7 +1179,7 @@ func (rt *Router) handleOtaDeploy(w http.ResponseWriter, r *http.Request) {
 			NodeName:         node.NodeName,
 			FirmwareID:       &fw.ID,
 			FirmwareFilename: fw.Filename,
-			VersionFrom:      node.FirmwareVersion,
+			VersionFrom:      currentVer,
 			VersionTo:        fw.Version,
 			Status:           "IN_PROGRESS",
 			Details:          `{"stage":"INITIATED"}`,
@@ -825,22 +1199,75 @@ func (rt *Router) handleOtaDeploy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 3. Flashing stream (simulate LAN OTA transfer)
-	time.Sleep(300 * time.Millisecond)
-
-	// 4. Update Node state in memory and database with new firmware version
-	if smNode, ok := rt.sm.GetNode(node.NodeID); ok && smNode != nil {
-		smNode.FirmwareVersion = fw.Version
-	}
-	if rt.database != nil {
-		_ = rt.database.UpdateNodeFirmwareVersion(node.NodeID, fw.Version)
-	}
-
-	// 5. Complete OTA history
-	totalDuration := time.Since(tStart).Milliseconds()
+	// 3. Real Multipart LAN OTA Transfer to ESP8266 /api/ota/upload
 	if rt.database != nil && historyID > 0 {
-		_ = rt.database.UpdateOtaHistory(historyID, "SUCCESS", totalDuration, `{"stage":"COMPLETED"}`, "", backupID)
-		rt.database.LogAudit("OTA_DEPLOY_SUCCESS", node.NodeID, fmt.Sprintf("OTA update to v%s finished in %.1fs (Status: SUCCESS)", fw.Version, float64(totalDuration)/1000.0))
+		_ = rt.database.UpdateOtaHistory(historyID, "IN_PROGRESS", time.Since(tStart).Milliseconds(), `{"stage":"FLASHING_STREAM"}`, "", backupID)
+	}
+	uploadMsg, uploadErr := rt.streamFirmwareToNode(node.IP, node.AuthUsername, node.AuthPassword, resolvedPath, fw.Filename, fw.ChecksumMD5)
+	if uploadErr != nil {
+		totalDuration := time.Since(tStart).Milliseconds()
+		if rt.database != nil && historyID > 0 {
+			_ = rt.database.UpdateOtaHistory(historyID, "FAILED", totalDuration, `{"stage":"UPLOAD_FAILED"}`, uploadErr.Error(), backupID)
+			rt.database.LogAudit("OTA_DEPLOY_FAILED", node.NodeID, fmt.Sprintf("OTA upload to %s (%s) failed: %v", node.NodeName, node.IP, uploadErr))
+		}
+		sendJSON(w, http.StatusBadGateway, map[string]interface{}{
+			"success":   false,
+			"historyId": historyID,
+			"error":     fmt.Sprintf("OTA flash failed on node %s: %v", node.IP, uploadErr),
+		})
+		return
+	}
+
+	// 4. Post-Flash Reboot Handshake Verification
+	verifiedVersion := fw.Version
+	statusStr := "SUCCESS"
+	rebootVerified := !req.Options.PostVerify
+	if req.Options.PostVerify {
+		if rt.database != nil && historyID > 0 {
+			_ = rt.database.UpdateOtaHistory(historyID, "IN_PROGRESS", time.Since(tStart).Milliseconds(), `{"stage":"REBOOT_HANDSHAKE"}`, "", backupID)
+		}
+		time.Sleep(3500 * time.Millisecond)
+		deadline := time.Now().Add(40 * time.Second)
+		for time.Now().Before(deadline) {
+			st, _, stErr := rt.fetchLiveNodeStatus(node.IP, node.AuthUsername, node.AuthPassword, 2500*time.Millisecond)
+			if stErr == nil && st != nil && (st.UptimeSec < 120 || st.UptimeSec < prevUptime || st.FirmwareVersion == fw.Version) {
+				if st.FirmwareVersion != "" {
+					verifiedVersion = st.FirmwareVersion
+				}
+				rebootVerified = true
+				break
+			}
+			time.Sleep(2500 * time.Millisecond)
+		}
+		if !rebootVerified {
+			statusStr = "REBOOT_TIMEOUT"
+		} else if verifiedVersion != fw.Version {
+			statusStr = "VERSION_MISMATCH"
+		}
+	}
+
+	// 5. Update Node state in memory and database only with verified version
+	if rebootVerified && verifiedVersion != "" {
+		if smNode, ok := rt.sm.GetNode(node.NodeID); ok && smNode != nil {
+			smNode.FirmwareVersion = verifiedVersion
+		}
+		if rt.database != nil {
+			_ = rt.database.UpdateNodeFirmwareVersion(node.NodeID, verifiedVersion)
+		}
+	}
+
+	// 6. Complete OTA history
+	totalDuration := time.Since(tStart).Milliseconds()
+	errMsg := ""
+	if statusStr == "REBOOT_TIMEOUT" {
+		errMsg = "Firmware uploaded, but node did not respond to reboot handshake within 40s"
+	} else if statusStr == "VERSION_MISMATCH" {
+		errMsg = fmt.Sprintf("Node rebooted reporting v%s instead of expected v%s", verifiedVersion, fw.Version)
+	}
+	if rt.database != nil && historyID > 0 {
+		detailsJSON := fmt.Sprintf(`{"stage":"COMPLETED","uploadMessage":%q,"rebootVerified":%v}`, uploadMsg, rebootVerified)
+		_ = rt.database.UpdateOtaHistory(historyID, statusStr, totalDuration, detailsJSON, errMsg, backupID)
+		rt.database.LogAudit("OTA_DEPLOY_"+statusStr, node.NodeID, fmt.Sprintf("OTA update to v%s finished in %.1fs (Status: %s)", verifiedVersion, float64(totalDuration)/1000.0, statusStr))
 	}
 
 	var backupIdVal int64
@@ -848,17 +1275,33 @@ func (rt *Router) handleOtaDeploy(w http.ResponseWriter, r *http.Request) {
 		backupIdVal = *backupID
 	}
 
+	if statusStr != "SUCCESS" {
+		sendJSON(w, http.StatusBadGateway, map[string]interface{}{
+			"success":         false,
+			"historyId":       historyID,
+			"nodeId":          node.NodeID,
+			"nodeName":        node.NodeName,
+			"versionFrom":     currentVer,
+			"versionTo":       verifiedVersion,
+			"backupCreated":   req.Options.AutoBackup,
+			"backupId":        backupIdVal,
+			"totalDurationMs": totalDuration,
+			"error":           errMsg,
+		})
+		return
+	}
+
 	sendJSON(w, http.StatusOK, map[string]interface{}{
 		"success":         true,
 		"historyId":       historyID,
 		"nodeId":          node.NodeID,
 		"nodeName":        node.NodeName,
-		"versionFrom":     node.FirmwareVersion,
-		"versionTo":       fw.Version,
+		"versionFrom":     currentVer,
+		"versionTo":       verifiedVersion,
 		"backupCreated":   req.Options.AutoBackup,
 		"backupId":        backupIdVal,
 		"totalDurationMs": totalDuration,
-		"message":         fmt.Sprintf("OTA firmware update to v%s completed successfully!", fw.Version),
+		"message":         fmt.Sprintf("OTA firmware update to v%s verified on hardware!", verifiedVersion),
 	})
 }
 

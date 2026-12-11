@@ -1916,6 +1916,88 @@ function createV1Router(nodeManager, db) {
     res.json(db.getFirmwareList());
   });
 
+  function inferHardwareTypeFromFilename(name) {
+    const lower = String(name || '').toLowerCase();
+    if (lower.includes('pcf8574')) return 'ESP8266 ESP-01 + PCF8574T (1MB)';
+    if (lower.includes('esp01') || lower.includes('esp-01')) return 'ESP8266 ESP-01 / ESP-01S (1MB)';
+    if (lower.includes('esp32')) return 'ESP32';
+    if (lower.includes('esp8266_4m') || lower.includes('nodemcu')) return 'ESP8266 (ESP-12E/F) NodeMCU';
+    return 'ESP8266 (Generic)';
+  }
+
+  router.post('/firmware/sync-releases', requirePermission(db, 'firmware:upload'), (req, res) => {
+    const candidates = [
+      path.resolve(__dirname, '..', '..', '..', 'node-firmware', 'releases'),
+      path.resolve(__dirname, '..', '..', 'node-firmware', 'releases'),
+      path.resolve(__dirname, '..', '..', 'data', 'releases'),
+    ];
+    const releasesRoot = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isDirectory());
+    if (!releasesRoot) {
+      const existing = db.getFirmwareList();
+      return res.json({
+        success: true,
+        added: 0,
+        skipped: 0,
+        total: existing.length,
+        message: 'No local node-firmware/releases archive found on this host.'
+      });
+    }
+
+    const existing = db.getFirmwareList();
+    const seenFile = new Set(existing.map((f) => String(f.filename || '').toLowerCase()));
+
+    let added = 0;
+    let skipped = 0;
+    const verDirs = fs.readdirSync(releasesRoot, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && /^v\d/i.test(d.name));
+
+    for (const dirEntry of verDirs) {
+      const ver = dirEntry.name.replace(/^v/i, '');
+      const verPath = path.join(releasesRoot, dirEntry.name);
+      const entries = fs.readdirSync(verPath, { withFileTypes: true });
+      for (const fe of entries) {
+        if (!fe.isFile()) continue;
+        const lower = fe.name.toLowerCase();
+        if (!lower.startsWith('firmware-') || !lower.endsWith('.bin')) continue;
+        if (seenFile.has(lower)) {
+          skipped++;
+          continue;
+        }
+        const fullPath = path.join(verPath, fe.name);
+        const buf = fs.readFileSync(fullPath);
+        if (buf.length < 16 || buf[0] !== 0xE9) {
+          skipped++;
+          continue;
+        }
+        const md5Hash = crypto.createHash('md5').update(buf).digest('hex');
+        const sha256Hash = crypto.createHash('sha256').update(buf).digest('hex');
+        const hwTarget = inferHardwareTypeFromFilename(fe.name);
+        db.addFirmwareRecord({
+          filename: fe.name,
+          version: ver,
+          hardware_type: hwTarget,
+          release_channel: 'LTS',
+          notes: `Official repository release v${ver} (${fe.name})`,
+          file_size_bytes: buf.length,
+          checksum_md5: md5Hash,
+          checksum_sha256: sha256Hash,
+          file_path: fullPath
+        });
+        seenFile.add(lower);
+        added++;
+      }
+    }
+
+    const totalAfter = db.getFirmwareList().length;
+    res.json({
+      success: true,
+      added,
+      skipped,
+      total: totalAfter,
+      message: `Synced repository releases: ${added} added, ${skipped} already cataloged.`
+    });
+  });
+
   router.post('/firmware/upload', requirePermission(db, 'firmware:upload'), fwUpload.single('firmware'), (req, res) => {
     if (!req.file) {
       return res.status(400).json({ success: false, error: 'No firmware binary file uploaded' });
@@ -2021,7 +2103,7 @@ function createV1Router(nodeManager, db) {
     const fw = db.getFirmware(req.params.id);
     if (!fw) return res.status(404).json({ success: false, error: 'Firmware not found' });
 
-    if (fw.file_path && fs.existsSync(fw.file_path)) {
+    if (fw.file_path && !fw.file_path.replace(/\\/g, '/').includes('node-firmware/releases') && fs.existsSync(fw.file_path)) {
       try { fs.unlinkSync(fw.file_path); } catch {}
     }
     db.deleteFirmware(req.params.id);
@@ -2310,12 +2392,11 @@ function createV1Router(nodeManager, db) {
         },
         tuya: {
           enabled: true,
-          portal_host: merged.tuya_portal_host || '127.0.0.1',
-          portal_port: merged.tuya_portal_port || 8085,
+          transport: 'direct_tuya_v35',
           poll_interval_ms: merged.tuya_poll_interval_ms || 2500,
-          node_id: 'NODE-30487DE85D5C',
-          device_ip: '192.168.1.164',
-          mac: '30:48:7d:e8:5d:5c',
+          node_id: nodeManager.tuyaBridge?.nodeId || 'NODE-30487DE85D5C',
+          device_ip: nodeManager.tuyaBridge?.defaultIp || '192.168.1.25',
+          mac: nodeManager.tuyaBridge?.macAddress || '30:48:7d:e8:5d:5c',
           voltage_limit: merged.breaker_voltage_limit || 275,
           current_limit: merged.breaker_current_limit || 63,
           power_limit: merged.breaker_power_limit || 15000
@@ -2381,8 +2462,8 @@ function createV1Router(nodeManager, db) {
       }
 
       if (tuya) {
-        currentCfg.tuya_portal_host = tuya.portal_host || '127.0.0.1';
-        currentCfg.tuya_portal_port = Number(tuya.portal_port || 8085);
+        delete currentCfg.tuya_portal_host;
+        delete currentCfg.tuya_portal_port;
         currentCfg.tuya_poll_interval_ms = Number(tuya.poll_interval_ms || 2500);
         currentCfg.breaker_voltage_limit = Number(tuya.voltage_limit || 275);
         currentCfg.breaker_current_limit = Number(tuya.current_limit || 63);
@@ -2728,6 +2809,9 @@ function createV1Router(nodeManager, db) {
     }
     const { state } = req.body;
     const result = await nodeManager.tuyaBridge.toggleSwitch(state);
+    if (result && result.statusCode === 400) {
+      return res.status(400).json(result);
+    }
     res.json(result);
   });
 

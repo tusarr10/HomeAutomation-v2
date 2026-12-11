@@ -84,9 +84,19 @@ function showLoginModal() {
   showLoginScreen();
 }
 
+function applyRoleNavVisibility(user) {
+  if (typeof document === 'undefined') return;
+  const roles = (user?.roles || []).map(r => String(r).toUpperCase());
+  const isAdmin = Boolean(user?.is_superuser) || roles.some(r => r.includes('ADMIN') || r.includes('OWNER'));
+  document.querySelectorAll('.admin-only-nav').forEach(el => {
+    el.style.display = isAdmin ? '' : 'none';
+  });
+}
+
 function updateTopbarUserBadge() {
   const nameEl = document.getElementById('topbar-username');
   const roleEl = document.getElementById('topbar-role');
+  applyRoleNavVisibility(currentUser);
   if (!nameEl || !roleEl) return;
 
   if (currentUser) {

@@ -107,3 +107,26 @@
   - Deployed full frontend UI parity in `web/assets/app.js` and `web/assets/style.css` (4 live KPI cards, interactive SVG 24h consumption profile chart, intervals table, and tariff modal). Verified live in browser.
 - [ ] **Task RS-F7: Two-Way Edge-to-Central Energy History Sync**
   - When Relay Server operates during WAN outages, sync the edge-calculated hourly energy summaries back to Central Server upon link restoration.
+
+### P6 — Remove Legacy Port `8085` Portal Fallback (Align with Central Server Direct Tuya)
+- [x] **Task RS-BRK1: Remove `:8085` Portal Fallback from Syncer & Config (`internal/syncer/syncer.go`, `internal/config/config.go`, `config/config.json`)** *(Completed & Unit-Tested)*
+  - Removed `PortalURL` (`http://192.168.1.10:8085`), `127.0.0.1:8085`, and `192.168.1.2:8085` candidate loops in `pollBreaker()`, replaced `/api/control` portal fallback in `SetBreakerDP()` with Central Server `POST /api/v1/breaker/control`, and removed `portal_url` from `config.json`.
+  - Keeps native Go Tuya v3.5 direct TCP (`6668`) as primary and Central Server `GET /api/v1/breaker/status` (port `9100`) as secondary fallback.
+- [x] **Task RS-BRK2: Remove Hardcoded `portalUrl` in HTTP API (`internal/httpapi/router.go`)** *(Completed)*
+  - Removed `"portalUrl": "http://127.0.0.1:8085"` from `/api/v1/breaker` / `/api/v1/breaker/status` and added `"transport": "direct_tuya_v35"` and `"fallbackTransport": "central_http"`.
+- [x] **Task RS-BRK3: Clean Up Edge Settings UI (`web/js/features/settings/settings.js`, `web/js/dist/app.bundle.js`)** *(Completed)*
+  - Removed `tuya-portal-host` and `tuya-portal-port` (`8085`) inputs from the Relay Server Settings UI (replaced with direct LAN IP & Device ID readouts matching `/api/v1/system/settings`) and rebuilt `web/js/dist/app.bundle.js`.
+- [x] **Task RS-BRK4: Rebuild Production Binaries & Sync `prod/relay-server/`** *(Completed)*
+  - Rebuilt Windows/ARM64/Linux production binaries (`build_production.ps1`), synced binaries + `settings.js` + `app.bundle.js` + cleaned `config.json` / `config.openwrt.json` into `prod/relay-server/`, and updated `CHECKSUMS.txt`.
+
+### P7 — Everyday Home Split-View, Multi-Board Switchboards, Scenes & Automation (`RS-UI1` – `RS-UI4`)
+- [x] **Task RS-UI1: Backend Room Layout Merge, Pin Sync Fix & Automation Execution (`internal/db/operations.go`, `internal/httpapi/router.go`)** *(Completed & Unit-Tested)*
+  - Added `MergeRoomLayout` (merges `appliances`, `scenes`, `boardMeta`, `boardOrder` safely in SQLite `rooms.layout_json` without `null` overwrites and emits `fleet_update`), wired SQLite persistence into `POST/PUT/toggle/DELETE /api/v1/automations`, and implemented `POST /api/v1/automations/:id/trigger` & `/api/v1/mobile/automations/:id/trigger` executing real relay/room actions.
+  - Fixed `SyncNodeRelaysFromHardware` (`overwriteMeta`) + `PollSingleNode` + added `POST /api/v1/relays/:nodeId/:channelId/advanced-config` & `POST /api/v1/nodes/:id/pins` pushing updates directly to ESP nodes (`192.168.1.31`).
+- [x] **Task RS-UI2: Modular Switchboard & Scene JS Modules (`web/js/features/rooms-homes/room-classifier.js`, `switchboards.js`, `room-scenes.js`)** *(Completed)*
+  - Split classification/board grouping (`room-classifier.js`), tactile board gang-panels + category pills + `Board ON/OFF` + `Rename Board` (`switchboards.js`), and per-room scenes (`🌙 Sleep Mode`, `🎬 Movie / TV`, `🚪 Leave Room`, `+ Save as Scene` in `room-scenes.js`).
+- [x] **Task RS-UI3: Everyday `Home` Split-View & Dedicated `Scenes` Screen (`home-control.js`, `scenes.js`, `automation.js`, `rooms-homes.js`, `index.html`, `style.css`)** *(Completed)*
+  - Added consumer-friendly 2-column `Home` Split-View (Left `My Home` room selector rail with live counts, quick icons & `All OFF`; Right active room panel with live breaker Voltage/Load/Status, `Switchboards | 2D Blueprint | 3D Isometric`, category filters, scenes strip, and switchboard gang cards).
+  - Upgraded `Automation` sub-tabs (`Automations`, `Scenes`, `Schedules`, `Templates`) + real condition/action rule editor, removed hardcoded `232V` / `1.45 kW` / fixed `IR` placeholders, and wired zero-flicker WebSocket DOM updates for switchboard tiles & mains bar.
+- [x] **Task RS-UI4: Rebundle ES Modules, Build Production Binaries & Deploy to `192.168.1.2`** *(Completed)*
+  - Rebuilt `app.bundle.js`, cross-compiled Windows/ARM64/Linux binaries, synced `prod/relay-server/`, and deployed live to `192.168.1.2:9200`.

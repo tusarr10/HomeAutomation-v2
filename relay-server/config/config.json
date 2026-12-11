@@ -28,7 +28,6 @@
   },
   "breaker": {
     "enabled": true,
-    "portal_url": "http://192.168.1.10:8085",
     "direct_ip": "192.168.1.25",
     "device_id": "d705ffaccaf4d0f1b1addg",
     "local_key": "gp->j2_X[Bx=.ovC",

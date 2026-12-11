@@ -91,19 +91,21 @@ func getClientIP(r *http.Request) string {
 }
 
 type Router struct {
-	cfg        *config.Config
-	sm         *state.StateManager
-	auth       *auth.Authenticator
-	hub        *websocket.Hub
-	syncer     *syncer.CentralSyncer
-	spool      *queue.EventSpool
-	database   *db.DB
-	limiter    *IPRateLimiter
-	startTime  time.Time
-	webDir     string
-	sseMu      sync.RWMutex
-	sseClients map[chan string]struct{}
-	pollHTTP   *http.Client
+	cfg             *config.Config
+	sm              *state.StateManager
+	auth            *auth.Authenticator
+	hub             *websocket.Hub
+	syncer          *syncer.CentralSyncer
+	spool           *queue.EventSpool
+	database        *db.DB
+	limiter         *IPRateLimiter
+	startTime       time.Time
+	webDir          string
+	sseMu           sync.RWMutex
+	sseClients      map[chan string]struct{}
+	pollHTTP        *http.Client
+	trig            triggerEngineState
+	taskRelaySender func(nodeID string, chID int, state bool) error
 }
 
 func NewRouter(
@@ -586,6 +588,33 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		var relaysPayload interface{}
+		liveRelays := rt.sm.GetAllRelays("", "", nil)
+		liveStateByKey := make(map[string]bool, len(liveRelays))
+		for _, lr := range liveRelays {
+			liveStateByKey[fmt.Sprintf("%s_%d", lr.NodeID, lr.ChannelID)] = lr.State
+		}
+		if rt.database != nil {
+			if dbRelays, err := rt.database.GetAllRelays(); err == nil && len(dbRelays) > 0 {
+				for i := range dbRelays {
+					key := fmt.Sprintf("%s_%d", dbRelays[i].NodeID, dbRelays[i].ChannelID)
+					if st, ok := liveStateByKey[key]; ok {
+						if st {
+							dbRelays[i].CurrentState = 1
+							dbRelays[i].State = 1
+						} else {
+							dbRelays[i].CurrentState = 0
+							dbRelays[i].State = 0
+						}
+					}
+				}
+				relaysPayload = dbRelays
+			}
+		}
+		if relaysPayload == nil {
+			relaysPayload = liveRelays
+		}
+
 		breaker := rt.sm.GetBreaker()
 
 		sendJSON(w, http.StatusOK, map[string]interface{}{
@@ -595,7 +624,7 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 			"homes":         homesPayload,
 			"rooms":         roomsPayload,
 			"nodes":         nodesPayload,
-			"relays":        rt.sm.GetAllRelays("", "", nil),
+			"relays":        relaysPayload,
 			"sensors":       rt.sm.GetAllSensors(),
 			"breaker": map[string]interface{}{
 				"online":      breaker.Reading.Online,
@@ -826,16 +855,10 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 	// Mobile Automation Trigger: POST /api/v1/mobile/automations/:id/trigger
 	if strings.HasPrefix(path, "/api/v1/mobile/automations/") && strings.HasSuffix(path, "/trigger") && r.Method == http.MethodPost {
 		parts := strings.Split(strings.Trim(path, "/"), "/")
-		autoID := parts[4]
-		_, _ = rt.spool.Push("AUTOMATION_TRIGGER", "EDGE", map[string]interface{}{
-			"automation_id": autoID,
-			"source":        "mobile_app",
-		})
-		sendJSON(w, http.StatusOK, map[string]interface{}{
-			"success": true,
-			"message": "Automation triggered successfully",
-		})
-		return
+		if len(parts) >= 5 {
+			rt.handleTriggerAutomation(w, parts[4], "mobile_app")
+			return
+		}
 	}
 
 	// 4. System Overview (Fleet Metrics)
@@ -1188,13 +1211,26 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 	if (path == "/api/v1/relays/sync" || path == "/api/relays/sync") && r.Method == http.MethodPost {
 		total, synced := rt.PollAllNodes()
-		relays := rt.sm.GetAllRelays("", "", nil)
+		var relays interface{}
+		relaysCount := 0
+		if rt.database != nil {
+			if dbRelays, err := rt.database.GetAllRelays(); err == nil {
+				relays = dbRelays
+				relaysCount = len(dbRelays)
+			}
+		}
+		if relays == nil {
+			memRelays := rt.sm.GetAllRelays("", "", nil)
+			relays = memRelays
+			relaysCount = len(memRelays)
+		}
+		rt.sm.EmitLiveEvent("fleet_update", map[string]interface{}{"reason": "relays_synced"})
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"status":      "ok",
 			"success":     true,
 			"syncedNodes": synced,
 			"totalNodes":  total,
-			"relaysCount": len(relays),
+			"relaysCount": relaysCount,
 			"relays":      relays,
 			"message":     fmt.Sprintf("Synchronized %d online hardware node(s) from hardware", synced),
 		})
@@ -1307,6 +1343,28 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Relay advanced configuration & rename: POST /api/v1/relays/:nodeId/:channelId/advanced-config
+	if (strings.HasPrefix(path, "/api/v1/relays/") || strings.HasPrefix(path, "/api/relays/")) && strings.HasSuffix(path, "/advanced-config") && (r.Method == http.MethodPost || r.Method == http.MethodPut) {
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		relIdx := -1
+		for i, p := range parts {
+			if p == "relays" {
+				relIdx = i
+				break
+			}
+		}
+		if relIdx >= 0 && len(parts) >= relIdx+4 {
+			nodeID := parts[relIdx+1]
+			chID, convErr := strconv.Atoi(parts[relIdx+2])
+			if convErr != nil || chID <= 0 {
+				sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "Invalid channel ID"})
+				return
+			}
+			rt.handleRelayAdvancedConfig(w, r, nodeID, chID)
+			return
+		}
+	}
+
 	// Relay history: /api/v1/relays/:nodeId/:channelId/history
 	if strings.HasPrefix(path, "/api/v1/relays/") && strings.HasSuffix(path, "/history") && r.Method == http.MethodGet {
 		parts := strings.Split(strings.Trim(path, "/"), "/")
@@ -1338,14 +1396,15 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 			energySummary = rt.database.GetEnergySummary(rt.cfg.Breaker.NodeID)
 		}
 		sendJSON(w, http.StatusOK, map[string]interface{}{
-			"success":       true,
-			"nodeId":        rt.cfg.Breaker.NodeID,
-			"macAddress":    b.Config.MacAddress,
-			"portalUrl":     "http://127.0.0.1:8085",
-			"config":        b.Config,
-			"reading":       b.Reading,
-			"energySummary": energySummary,
-			"centralOnline": rt.syncer.IsCentralOnline(),
+			"success":           true,
+			"nodeId":            rt.cfg.Breaker.NodeID,
+			"macAddress":        b.Config.MacAddress,
+			"transport":         "direct_tuya_v35",
+			"fallbackTransport": "central_http",
+			"config":            b.Config,
+			"reading":           b.Reading,
+			"energySummary":     energySummary,
+			"centralOnline":     rt.syncer.IsCentralOnline(),
 		})
 		return
 	}
@@ -1610,10 +1669,13 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 12. Automations
+	// 12. Automations & Scenes
 	if path == "/api/v1/automations" && r.Method == http.MethodGet {
 		if rt.database != nil {
-			if dbAutos, err := rt.database.GetAllAutomations(); err == nil && len(dbAutos) > 0 {
+			if dbAutos, err := rt.database.GetAllAutomations(); err == nil {
+				if dbAutos == nil {
+					dbAutos = make([]db.AutomationRecord, 0)
+				}
 				sendJSON(w, http.StatusOK, dbAutos)
 				return
 			}
@@ -1623,19 +1685,49 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if path == "/api/v1/automations" && r.Method == http.MethodPost {
-		var rule state.AutomationRule
-		_ = json.NewDecoder(r.Body).Decode(&rule)
-		created := rt.sm.AddAutomation(rule)
-		sendJSON(w, http.StatusOK, created)
+		rt.handleSaveAutomation(w, r, 0)
 		return
+	}
+
+	if strings.HasPrefix(path, "/api/v1/automations/") && r.Method == http.MethodPut {
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		if len(parts) >= 4 {
+			idInt, _ := strconv.Atoi(parts[3])
+			rt.handleSaveAutomation(w, r, idInt)
+			return
+		}
+	}
+
+	if strings.HasPrefix(path, "/api/v1/automations/") && strings.HasSuffix(path, "/trigger") && r.Method == http.MethodPost {
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		if len(parts) >= 4 {
+			rt.handleTriggerAutomation(w, parts[3], "web_ui")
+			return
+		}
 	}
 
 	if strings.HasPrefix(path, "/api/v1/automations/") && strings.HasSuffix(path, "/toggle") && r.Method == http.MethodPost {
 		parts := strings.Split(strings.Trim(path, "/"), "/")
 		if len(parts) >= 4 {
-			id := parts[3]
-			st := rt.sm.ToggleAutomation(id)
-			sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "enabled": st})
+			idStr := parts[3]
+			idInt, _ := strconv.Atoi(idStr)
+			var nextEnabled bool
+			if rt.database != nil && idInt > 0 {
+				if existing, err := rt.database.GetAutomationByID(idInt); err == nil {
+					newInt := 1
+					if existing.Enabled != 0 {
+						newInt = 0
+					}
+					_ = rt.database.ToggleAutomation(idInt, newInt)
+					nextEnabled = newInt == 1
+				} else {
+					nextEnabled = rt.sm.ToggleAutomation(idStr)
+				}
+			} else {
+				nextEnabled = rt.sm.ToggleAutomation(idStr)
+			}
+			rt.sm.EmitLiveEvent("fleet_update", map[string]interface{}{"reason": "automation_toggled", "id": idStr})
+			sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "enabled": nextEnabled})
 			return
 		}
 	}
@@ -1643,9 +1735,23 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(path, "/api/v1/automations/") && r.Method == http.MethodDelete {
 		parts := strings.Split(strings.Trim(path, "/"), "/")
 		if len(parts) >= 4 {
-			id := parts[3]
-			ok := rt.sm.DeleteAutomation(id)
+			idStr := parts[3]
+			idInt, _ := strconv.Atoi(idStr)
+			ok := rt.sm.DeleteAutomation(idStr)
+			if rt.database != nil && idInt > 0 {
+				if err := rt.database.DeleteAutomation(idInt); err == nil {
+					ok = true
+				}
+			}
+			rt.sm.EmitLiveEvent("fleet_update", map[string]interface{}{"reason": "automation_deleted", "id": idStr})
 			sendJSON(w, http.StatusOK, map[string]interface{}{"success": ok})
+			return
+		}
+	}
+
+	// 12b. Scheduled Pending Tasks & Retry Queue
+	if strings.HasPrefix(path, "/api/v1/tasks") {
+		if rt.handleTasksRoutes(w, r, path) {
 			return
 		}
 	}
@@ -1850,17 +1956,47 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(path, "/api/v1/rooms/") && strings.HasSuffix(path, "/layout") && r.Method == http.MethodPost {
 		parts := strings.Split(strings.Trim(path, "/"), "/")
 		roomID, _ := strconv.Atoi(parts[3])
-		var req struct {
-			Layout  interface{} `json:"layout"`
-			Remotes interface{} `json:"remotes"`
+		var raw map[string]interface{}
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+			sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "Invalid JSON payload"})
+			return
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		lBytes, _ := json.Marshal(req.Layout)
-		rBytes, _ := json.Marshal(req.Remotes)
+
+		patch := make(map[string]interface{})
+		if layoutObj, ok := raw["layout"].(map[string]interface{}); ok {
+			for k, v := range layoutObj {
+				patch[k] = v
+			}
+		}
+		for _, k := range []string{"view", "dimensions", "appliances", "furniture", "scenes", "boardMeta", "boardOrder", "pinned", "defaultView"} {
+			if v, exists := raw[k]; exists && v != nil {
+				patch[k] = v
+			}
+		}
+
+		remotesJSON := ""
+		if rem, ok := raw["remotes"]; ok && rem != nil {
+			if b, err := json.Marshal(rem); err == nil && string(b) != "null" {
+				remotesJSON = string(b)
+			}
+		}
+
+		mergedLayout := ""
 		if rt.database != nil {
-			_ = rt.database.UpdateRoomLayout(roomID, string(lBytes), string(rBytes))
+			var mergeErr error
+			mergedLayout, mergeErr = rt.database.MergeRoomLayout(roomID, patch, remotesJSON)
+			if mergeErr != nil {
+				sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": mergeErr.Error()})
+				return
+			}
 		}
-		sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": "Room layout saved"})
+		rt.sm.EmitLiveEvent("room_updated", map[string]interface{}{"action": "layout_updated", "roomId": roomID})
+		rt.sm.EmitLiveEvent("fleet_update", map[string]interface{}{"reason": "room_layout_saved", "roomId": roomID})
+		sendJSON(w, http.StatusOK, map[string]interface{}{
+			"success":     true,
+			"message":     "Room layout saved",
+			"layout_json": mergedLayout,
+		})
 		return
 	}
 
@@ -2402,12 +2538,18 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// GET /api/v1/nodes/{id}/pins
-			if len(parts) == 5 && parts[4] == "pins" && r.Method == http.MethodGet {
+			if len(parts) == nodeIdx+2 && parts[nodeIdx+1] == "pins" && r.Method == http.MethodGet {
 				if node, ok := rt.sm.GetNode(nodeID); ok {
 					sendJSON(w, http.StatusOK, node.Channels)
 					return
 				}
 				sendJSON(w, http.StatusOK, []interface{}{})
+				return
+			}
+
+			// POST /api/v1/nodes/{id}/pins (Assign new pin or update existing channel & push to node)
+			if len(parts) == nodeIdx+2 && parts[nodeIdx+1] == "pins" && r.Method == http.MethodPost {
+				rt.handleAssignNodePin(w, r, nodeID)
 				return
 			}
 
@@ -2487,21 +2629,30 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// DELETE /api/v1/nodes/{id}/pins/{channelId}
-			if len(parts) == 6 && parts[4] == "pins" && r.Method == http.MethodDelete {
-				chID, err := strconv.Atoi(parts[5])
+			if len(parts) == nodeIdx+3 && parts[nodeIdx+1] == "pins" && r.Method == http.MethodDelete {
+				chID, err := strconv.Atoi(parts[nodeIdx+2])
 				if err != nil {
 					sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid channel ID"})
 					return
 				}
 				ok := rt.sm.DeleteRelay(nodeID, chID)
+				syncErr := rt.syncPinToNode(nodeID, chID)
 				if ok {
+					if rt.database != nil {
+						rt.database.LogAudit("PIN_DELETE", nodeID, fmt.Sprintf("Unassigned pin channel %d", chID))
+					}
 					rt.sm.EmitLiveEvent("fleet_update", map[string]interface{}{"reason": "pin_deleted", "nodeId": nodeID, "channelId": chID})
 				}
-				sendJSON(w, http.StatusOK, map[string]interface{}{
-					"status":  "ok",
-					"success": ok,
-					"message": fmt.Sprintf("Channel %d removed", chID),
-				})
+				resp := map[string]interface{}{
+					"status":         "ok",
+					"success":        ok,
+					"hardwareSynced": syncErr == nil,
+					"message":        fmt.Sprintf("Channel %d removed", chID),
+				}
+				if syncErr != nil {
+					resp["hardwareWarning"] = syncErr.Error()
+				}
+				sendJSON(w, http.StatusOK, resp)
 				return
 			}
 
@@ -2834,6 +2985,11 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 	if (path == "/api/v1/firmware/upload" || path == "/api/v1/firmware") && r.Method == http.MethodPost {
 		rt.handleFirmwareUpload(w, r)
+		return
+	}
+
+	if path == "/api/v1/firmware/sync-releases" && r.Method == http.MethodPost {
+		rt.handleFirmwareSyncReleases(w, r)
 		return
 	}
 
@@ -3558,29 +3714,6 @@ func (rt *Router) PollSingleNode(node *state.Node) error {
 		"timestamp": time.Now().Unix(),
 	}
 
-	if len(rawChannels) > 0 {
-		normalizedChannels := make([]map[string]interface{}, len(rawChannels))
-		for i, ch := range rawChannels {
-			chID := parseChannelID(ch, i+1)
-			pin := parseChannelPin(ch)
-			st := parseChannelState(ch)
-			name, _ := ch["name"].(string)
-			room, _ := ch["room"].(string)
-			fn, _ := ch["function"].(string)
-
-			normalizedChannels[i] = map[string]interface{}{
-				"id":        chID,
-				"channelId": chID,
-				"pin":       pin,
-				"name":      name,
-				"room":      room,
-				"function":  fn,
-				"state":     st,
-			}
-		}
-		payload["channels"] = normalizedChannels
-	}
-
 	if statusData != nil {
 		if v, ok := statusData["deviceName"].(string); ok && v != "" {
 			payload["nodeName"] = v
@@ -3610,7 +3743,397 @@ func (rt *Router) PollSingleNode(node *state.Node) error {
 
 	rawBytes, _ := json.Marshal(payload)
 	_, err := rt.sm.IngestRawTelemetry(rawBytes, node.IP, "HTTP_POLL")
-	return err
+	if err != nil {
+		return err
+	}
+
+	if len(rawChannels) > 0 {
+		syncChannels := make([]state.Channel, len(rawChannels))
+		for i, ch := range rawChannels {
+			chID := parseChannelID(ch, i+1)
+			pin := parseChannelPin(ch)
+			st := parseChannelState(ch)
+			name, _ := ch["name"].(string)
+			room, _ := ch["room"].(string)
+			fn, _ := ch["function"].(string)
+
+			activeLowVal := true
+			if v, ok := ch["activeLow"].(bool); ok {
+				activeLowVal = v
+			}
+			initMode := 0
+			if v, ok := ch["initialMode"].(float64); ok {
+				initMode = int(v)
+			}
+			enabledVal := true
+			if v, ok := ch["enabled"].(bool); ok {
+				enabledVal = v
+			}
+
+			syncChannels[i] = state.Channel{
+				ID:          chID,
+				ChannelID:   chID,
+				Pin:         pin,
+				Name:        name,
+				Room:        room,
+				Function:    fn,
+				State:       st,
+				ActiveLow:   &activeLowVal,
+				InitialMode: initMode,
+				Enabled:     &enabledVal,
+			}
+		}
+		rt.sm.SyncNodeChannelsFromHardware(node.NodeID, syncChannels)
+	}
+	return nil
+}
+
+func (rt *Router) applyRelayConfigAndPush(nodeID string, chID int, bodyBytes []byte) (*db.RelayRecord, error, error) {
+	var body struct {
+		Name             *string     `json:"name"`
+		Pin              *int        `json:"pin"`
+		ActiveLow        *bool       `json:"active_low"`
+		ActiveLowCamel   *bool       `json:"activeLow"`
+		InitialMode      *int        `json:"initial_mode"`
+		InitialModeCamel *int        `json:"initialMode"`
+		Enabled          *bool       `json:"enabled"`
+		Icon             *string     `json:"icon"`
+		Room             *string     `json:"room"`
+		Function         *string     `json:"function"`
+		PinMode          *string     `json:"pin_mode"`
+		SensorType       *string     `json:"sensor_type"`
+		SensorUnit       *string     `json:"sensor_unit"`
+		SensorConfig     interface{} `json:"sensor_config"`
+		SensorConfigJSON *string     `json:"sensor_config_json"`
+	}
+	if err := json.Unmarshal(bodyBytes, &body); err != nil {
+		return nil, nil, err
+	}
+
+	activeLow := body.ActiveLow
+	if activeLow == nil {
+		activeLow = body.ActiveLowCamel
+	}
+	initMode := body.InitialMode
+	if initMode == nil {
+		initMode = body.InitialModeCamel
+	}
+
+	sensorConfigJSON := body.SensorConfigJSON
+	if body.SensorConfig != nil {
+		if b, err := json.Marshal(body.SensorConfig); err == nil {
+			s := string(b)
+			sensorConfigJSON = &s
+		}
+	}
+
+	upd := db.RelayAdvancedUpdate{
+		Name:             body.Name,
+		Pin:              body.Pin,
+		ActiveLow:        activeLow,
+		InitialMode:      initMode,
+		Enabled:          body.Enabled,
+		Icon:             body.Icon,
+		Room:             body.Room,
+		Function:         body.Function,
+		PinMode:          body.PinMode,
+		SensorType:       body.SensorType,
+		SensorUnit:       body.SensorUnit,
+		SensorConfigJSON: sensorConfigJSON,
+	}
+
+	var updated *db.RelayRecord
+	var dbErr error
+	if rt.database != nil {
+		updated, dbErr = rt.database.UpdateRelayAdvancedConfig(nodeID, chID, upd)
+		if dbErr != nil {
+			return nil, nil, dbErr
+		}
+	}
+
+	ch := state.Channel{
+		ID:        chID,
+		ChannelID: chID,
+	}
+	if updated != nil {
+		ch.Pin = updated.Pin
+		ch.Name = updated.Name
+		ch.Room = updated.Room
+		ch.Function = updated.Function
+		al := updated.ActiveLow != 0
+		ch.ActiveLow = &al
+		en := updated.Enabled != 0
+		ch.Enabled = &en
+		ch.InitialMode = updated.InitialMode
+	} else {
+		if upd.Pin != nil {
+			ch.Pin = *upd.Pin
+		}
+		if upd.Name != nil {
+			ch.Name = *upd.Name
+		}
+		if upd.Room != nil {
+			ch.Room = *upd.Room
+		}
+		if upd.Function != nil {
+			ch.Function = *upd.Function
+		}
+		ch.ActiveLow = activeLow
+		ch.Enabled = body.Enabled
+	}
+	rt.sm.UpsertChannelMetadata(nodeID, ch)
+
+	syncErr := rt.syncPinToNode(nodeID, chID)
+	rt.sm.EmitLiveEvent("fleet_update", map[string]interface{}{
+		"reason":    "pin_configured",
+		"nodeId":    nodeID,
+		"channelId": chID,
+	})
+	return updated, syncErr, nil
+}
+
+func (rt *Router) handleRelayAdvancedConfig(w http.ResponseWriter, r *http.Request, nodeID string, chID int) {
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 64*1024))
+	if err != nil {
+		sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "Failed to read request body"})
+		return
+	}
+
+	updated, syncErr, err := rt.applyRelayConfigAndPush(nodeID, chID, bodyBytes)
+	if err != nil {
+		sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": err.Error()})
+		return
+	}
+
+	if rt.database != nil {
+		rt.database.LogAudit("RELAY_CONFIG_UPDATE", nodeID, fmt.Sprintf("Updated config for pin channel %d", chID))
+	}
+
+	// Best-effort forward to Central Server if online
+	if rt.syncer != nil && rt.syncer.IsCentralOnline() && rt.cfg != nil && rt.cfg.Central.URL != "" {
+		go func(payload []byte) {
+			url := fmt.Sprintf("%s/api/v1/relays/%s/%d/advanced-config", strings.TrimRight(rt.cfg.Central.URL, "/"), nodeID, chID)
+			client := &http.Client{Timeout: 3 * time.Second}
+			req, reqErr := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
+			if reqErr == nil {
+				req.Header.Set("Content-Type", "application/json")
+				resp, doErr := client.Do(req)
+				if doErr == nil && resp != nil {
+					_ = resp.Body.Close()
+				}
+			}
+		}(append([]byte(nil), bodyBytes...))
+	}
+
+	resp := map[string]interface{}{
+		"success":        true,
+		"message":        fmt.Sprintf("Pin channel %d configuration updated", chID),
+		"relay":          updated,
+		"hardwareSynced": syncErr == nil,
+	}
+	if syncErr != nil {
+		resp["hardwareWarning"] = syncErr.Error()
+		resp["message"] = fmt.Sprintf("Pin channel %d saved locally (node push warning: %v)", chID, syncErr)
+	} else {
+		resp["message"] = fmt.Sprintf("Pin channel %d configuration updated and pushed to node", chID)
+	}
+	sendJSON(w, http.StatusOK, resp)
+}
+
+func (rt *Router) handleAssignNodePin(w http.ResponseWriter, r *http.Request, nodeID string) {
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 64*1024))
+	if err != nil {
+		sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "Failed to read request body"})
+		return
+	}
+	var peek struct {
+		ChannelID int `json:"channel_id"`
+		Channel   int `json:"channelId"`
+		ID        int `json:"id"`
+	}
+	if err := json.Unmarshal(bodyBytes, &peek); err != nil {
+		sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "Invalid JSON body"})
+		return
+	}
+	chID := peek.ChannelID
+	if chID == 0 {
+		chID = peek.Channel
+	}
+	if chID == 0 {
+		chID = peek.ID
+	}
+	if chID == 0 {
+		if node, ok := rt.sm.GetNode(nodeID); ok {
+			maxID := 0
+			for _, c := range node.Channels {
+				id := c.ChannelID
+				if id == 0 {
+					id = c.ID
+				}
+				if id > maxID {
+					maxID = id
+				}
+			}
+			chID = maxID + 1
+		} else {
+			chID = 1
+		}
+	}
+
+	updated, syncErr, err := rt.applyRelayConfigAndPush(nodeID, chID, bodyBytes)
+	if err != nil {
+		sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": err.Error()})
+		return
+	}
+	if rt.database != nil {
+		rt.database.LogAudit("PIN_ASSIGN", nodeID, fmt.Sprintf("Assigned pin channel %d on node %s", chID, nodeID))
+	}
+
+	resp := map[string]interface{}{
+		"success":        true,
+		"relay":          updated,
+		"hardwareSynced": syncErr == nil,
+		"message":        fmt.Sprintf("Pin CH%d assigned and pushed to node %s", chID, nodeID),
+	}
+	if syncErr != nil {
+		resp["hardwareWarning"] = syncErr.Error()
+		resp["message"] = fmt.Sprintf("Pin CH%d saved locally (node push warning: %v)", chID, syncErr)
+	}
+	sendJSON(w, http.StatusOK, resp)
+}
+
+func (rt *Router) syncPinToNode(nodeID string, channelID int) error {
+	if strings.Contains(nodeID, "30487D") || strings.Contains(strings.ToUpper(nodeID), "BREAKER") {
+		return nil
+	}
+
+	node := rt.getTargetNode(nodeID)
+	if node == nil || node.IP == "" || node.IP == "0.0.0.0" || node.IP == "127.0.0.1" {
+		return fmt.Errorf("node %s unreachable or missing IP", nodeID)
+	}
+
+	var relay *db.RelayRecord
+	if rt.database != nil {
+		relay, _ = rt.database.GetRelay(nodeID, channelID)
+	}
+	if relay == nil {
+		if memNode, ok := rt.sm.GetNode(nodeID); ok {
+			for _, ch := range memNode.Channels {
+				id := ch.ChannelID
+				if id == 0 {
+					id = ch.ID
+				}
+				if id == channelID {
+					al := 1
+					if ch.ActiveLow != nil && !*ch.ActiveLow {
+						al = 0
+					}
+					en := 1
+					if ch.Enabled != nil && !*ch.Enabled {
+						en = 0
+					}
+					relay = &db.RelayRecord{
+						NodeID:      nodeID,
+						ChannelID:   id,
+						Pin:         ch.Pin,
+						Name:        ch.Name,
+						Room:        ch.Room,
+						Function:    ch.Function,
+						ActiveLow:   al,
+						InitialMode: ch.InitialMode,
+						Enabled:     en,
+					}
+					break
+				}
+			}
+		}
+	}
+
+	client := rt.pollHTTP
+	if client == nil {
+		client = &http.Client{Timeout: 2500 * time.Millisecond}
+	}
+	u, p := rt.getNodeAuth(node)
+
+	postNodeJSON := func(endpoint string, payload interface{}) (int, string, error) {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return 0, "", err
+		}
+		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(b))
+		if err != nil {
+			return 0, "", err
+		}
+		req.SetBasicAuth(u, p)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, "", err
+		}
+		defer resp.Body.Close()
+		respBytes, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(respBytes), nil
+	}
+
+	if relay == nil {
+		code, respText, err := postNodeJSON(fmt.Sprintf("http://%s/api/gpio/delete", node.IP), map[string]interface{}{
+			"id": channelID,
+		})
+		if err != nil {
+			return err
+		}
+		if code >= 400 && code != http.StatusNotFound {
+			return fmt.Errorf("node /api/gpio/delete HTTP %d: %s", code, respText)
+		}
+		return nil
+	}
+
+	room := relay.Room
+	if room == "" {
+		room = "General"
+	}
+	fn := relay.Function
+	if fn == "" {
+		fn = "Relay"
+	}
+	updatePayload := map[string]interface{}{
+		"id":          channelID,
+		"name":        relay.Name,
+		"room":        room,
+		"function":    fn,
+		"activeLow":   relay.ActiveLow != 0,
+		"initialMode": relay.InitialMode,
+		"enabled":     relay.Enabled != 0,
+	}
+	code, respText, err := postNodeJSON(fmt.Sprintf("http://%s/api/gpio/update", node.IP), updatePayload)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusBadRequest || code == http.StatusNotFound {
+		low := strings.ToLower(respText)
+		if strings.Contains(low, "not found") && relay.Pin > 0 {
+			addPayload := map[string]interface{}{
+				"pin":         relay.Pin,
+				"name":        relay.Name,
+				"room":        room,
+				"function":    fn,
+				"activeLow":   relay.ActiveLow != 0,
+				"initialMode": relay.InitialMode,
+			}
+			code2, respText2, err2 := postNodeJSON(fmt.Sprintf("http://%s/api/gpio", node.IP), addPayload)
+			if err2 != nil {
+				return err2
+			}
+			if code2 >= 400 {
+				return fmt.Errorf("node /api/gpio HTTP %d: %s", code2, respText2)
+			}
+			return nil
+		}
+	}
+	if code >= 400 {
+		return fmt.Errorf("node /api/gpio/update HTTP %d: %s", code, respText)
+	}
+	return nil
 }
 
 func (rt *Router) PollAllNodes() (int, int) {
@@ -3702,4 +4225,131 @@ func (rt *Router) triggerHardwarePinSync(nodeID string) {
 		return
 	}
 	_ = rt.PollSingleNode(node)
+}
+
+func (rt *Router) handleSaveAutomation(w http.ResponseWriter, r *http.Request, forcedID int) {
+	var body struct {
+		ID             int           `json:"id"`
+		Name           string        `json:"name"`
+		Description    string        `json:"description"`
+		TriggerType    string        `json:"trigger_type"`
+		Type           string        `json:"type"`
+		ConditionLogic string        `json:"condition_logic"`
+		Conditions     []interface{} `json:"conditions"`
+		Actions        []interface{} `json:"actions"`
+		Enabled        interface{}   `json:"enabled"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 128*1024)).Decode(&body); err != nil {
+		sendJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "Invalid JSON body"})
+		return
+	}
+	if strings.TrimSpace(body.Name) == "" {
+		body.Name = "Smart Rule"
+	}
+	trType := body.TriggerType
+	if trType == "" {
+		trType = body.Type
+	}
+	if trType == "" {
+		trType = "RULE"
+	}
+	logic := body.ConditionLogic
+	if logic == "" {
+		logic = "ALL"
+	}
+	enabledInt := 1
+	switch v := body.Enabled.(type) {
+	case bool:
+		if !v {
+			enabledInt = 0
+		}
+	case float64:
+		if v == 0 {
+			enabledInt = 0
+		}
+	}
+	id := forcedID
+	if id == 0 {
+		id = body.ID
+	}
+
+	if rt.database != nil {
+		rec := &db.AutomationRecord{
+			ID:             id,
+			Name:           strings.TrimSpace(body.Name),
+			Description:    body.Description,
+			TriggerType:    trType,
+			ConditionLogic: logic,
+			Conditions:     body.Conditions,
+			Actions:        body.Actions,
+			Enabled:        enabledInt,
+		}
+		savedID, err := rt.database.SaveAutomation(rec)
+		if err != nil {
+			sendJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": err.Error()})
+			return
+		}
+		rec.ID = int(savedID)
+		if fetched, err := rt.database.GetAutomationByID(rec.ID); err == nil {
+			rec = fetched
+		}
+		scheduled := rt.enqueueTimerRuleIfNeeded(rec)
+		rt.sm.EmitLiveEvent("fleet_update", map[string]interface{}{"reason": "automation_saved", "id": rec.ID})
+		sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "automation": rec, "id": rec.ID, "scheduled": scheduled})
+		return
+	}
+
+	created := rt.sm.AddAutomation(state.AutomationRule{
+		Name:    body.Name,
+		Trigger: trType,
+		Enabled: enabledInt == 1,
+	})
+	sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "automation": created, "id": created.ID})
+}
+
+func (rt *Router) handleTriggerAutomation(w http.ResponseWriter, idStr, source string) {
+	idInt, _ := strconv.Atoi(idStr)
+	var actions []interface{}
+	autoName := idStr
+	triggerType := "AUTOMATION"
+
+	if rt.database != nil && idInt > 0 {
+		autoRec, err := rt.database.GetAutomationByID(idInt)
+		if err == nil && autoRec != nil {
+			autoName = autoRec.Name
+			actions = autoRec.Actions
+			if autoRec.TriggerType != "" {
+				triggerType = autoRec.TriggerType
+			}
+			_ = rt.database.IncrementAutomationExecution(idInt)
+		}
+	}
+
+	executed, scheduled := rt.dispatchAutomationActions(triggerType, idInt, autoName, actions)
+
+	if rt.spool != nil {
+		_, _ = rt.spool.Push("AUTOMATION_TRIGGER", "EDGE", map[string]interface{}{
+			"automation_id": idStr,
+			"name":          autoName,
+			"executed":      executed,
+			"scheduled":     scheduled,
+			"source":        source,
+		})
+	}
+	if rt.database != nil {
+		rt.database.LogAudit("SCENE_RUN", idStr, fmt.Sprintf("Executed '%s' (%d immediate, %d scheduled tasks) via %s", autoName, executed, scheduled, source))
+	}
+
+	msg := fmt.Sprintf("Executed '%s' (%d action(s))", autoName, executed)
+	if scheduled > 0 {
+		msg = fmt.Sprintf("Executed '%s' (%d now, %d scheduled in Tasks)", autoName, executed, scheduled)
+	}
+
+	sendJSON(w, http.StatusOK, map[string]interface{}{
+		"success":   true,
+		"executed":  executed,
+		"scheduled": scheduled,
+		"name":      autoName,
+		"message":   msg,
+	})
 }

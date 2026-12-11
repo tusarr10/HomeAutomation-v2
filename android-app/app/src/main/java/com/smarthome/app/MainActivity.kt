@@ -118,6 +118,9 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onNavigateToFloorPlan = { roomName ->
                                     navController.navigate(Screen.FloorPlan.createRoute(roomName))
+                                },
+                                onNavigateToRoomControl = { roomName ->
+                                    navController.navigate(Screen.RoomControl.createRoute(roomName))
                                 }
                             )
                         }

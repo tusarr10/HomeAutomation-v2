@@ -110,6 +110,7 @@ func main() {
 	log.Printf("[Web UI] Serving static files from: %s", webDir)
 	httpRouter := httpapi.NewRouter(cfg, stateMgr, authenticator, wsHub, centralSyncer, spool, webDir, database)
 	httpRouter.StartHardwarePoller()
+	httpRouter.StartTaskScheduler()
 
 	httpServer := &http.Server{
 		Addr:              cfg.Server.HTTPListen,

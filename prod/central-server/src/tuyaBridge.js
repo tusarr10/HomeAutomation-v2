@@ -1,26 +1,25 @@
-const http = require('node:http');
-const path = require('node:path');
-const fs = require('node:fs');
-const { spawn } = require('node:child_process');
+const { TuyaClient } = require('./tuyaClient');
+const { decodeDPS } = require('./tuyaDecoder');
 
+/**
+ * Direct LAN Tuya Smart Circuit Breaker bridge using native Node.js Tuya Protocol v3.5.
+ * Replaces the legacy external Python :8085 HTTP microservice.
+ */
 class TuyaBreakerBridge {
   constructor(nodeManager, db, config = {}) {
     this.nodeManager = nodeManager;
     this.db = db;
     this.config = config;
 
-    this.portalPort = Number(config.tuya_portal_port || 8085);
-    this.portalHost = config.tuya_portal_host || '127.0.0.1';
-    this.portalUrl = `http://${this.portalHost}:${this.portalPort}`;
-
     this.nodeId = 'NODE-30487DE85D5C';
     this.macAddress = '30:48:7d:e8:5d:5c';
-    this.defaultIp = '192.168.1.164';
+    this.defaultIp = '192.168.1.25';
 
     this.pollIntervalMs = Number(config.tuya_poll_interval_ms || 2500);
     this.timer = null;
     this.isPolling = false;
-    this.childProcess = null;
+    this.client = null;
+    this.activeDeviceId = null;
     this.lastReading = null;
     this.lastConfig = null;
     this.failedAttempts = 0;
@@ -38,7 +37,6 @@ class TuyaBreakerBridge {
     this.prevWarns = {};
     this.voltageOutageActive = false;
 
-    // Attach reference to nodeManager
     if (this.nodeManager) {
       this.nodeManager.tuyaBridge = this;
     }
@@ -50,18 +48,12 @@ class TuyaBreakerBridge {
   }
 
   start() {
-    console.log(`[TuyaBridge] Starting Tuya Smart Breaker Bridge (Portal: ${this.portalUrl}, Poll: ${this.pollIntervalMs}ms)`);
     this.initDevices();
-    this.ensurePollerServiceRunning();
-    
-    // First poll after 1s
-    setTimeout(() => this.poll(), 1000);
+    console.log(`[TuyaBridge] Starting Direct Tuya v3.5 LAN Bridge (${this.defaultIp}:6668, Poll: ${this.pollIntervalMs}ms)`);
 
-    // Periodic poll
+    setTimeout(() => this.poll(), 1000);
     this.timer = setInterval(() => {
-      this.poll().catch(err => {
-        // silent catch
-      });
+      this.poll().catch(() => {});
     }, this.pollIntervalMs);
   }
 
@@ -70,87 +62,72 @@ class TuyaBreakerBridge {
       clearInterval(this.timer);
       this.timer = null;
     }
-    if (this.childProcess) {
-      try {
-        this.childProcess.kill();
-      } catch (e) {}
-      this.childProcess = null;
-    }
-    console.log('[TuyaBridge] Stopped Tuya Smart Breaker Bridge.');
+    console.log('[TuyaBridge] Stopped Direct Tuya v3.5 LAN Bridge.');
   }
 
-  async ensurePollerServiceRunning() {
-    try {
-      const isAlive = await this.pingPortal();
-      if (!isAlive) {
-        this.spawnPollerService();
-      }
-    } catch (e) {
-      this.spawnPollerService();
-    }
+  _buildConfigPayload(dev) {
+    return {
+      device_name: dev?.name || 'Wi-Fi Smart Circuit Breaker (Main)',
+      device_id: dev?.id || 'd705ffaccaf4d0f1b1addg',
+      local_key: dev?.local_key || 'gp->j2_X[Bx=.ovC',
+      ip_address: dev?.ip || this.defaultIp,
+      protocol_version: Number(dev?.protocol_version || 3.5),
+      mac_address: dev?.mac || this.macAddress,
+      model_sn: dev?.model || 'B-B1-M',
+      poll_interval_sec: Math.max(1, Math.round(this.pollIntervalMs / 1000)),
+      simulation_mode: false
+    };
   }
 
-  pingPortal() {
-    return new Promise((resolve) => {
-      const req = http.get(`${this.portalUrl}/api/status`, { timeout: 1500 }, (res) => {
-        resolve(res.statusCode === 200);
-      });
-      req.on('error', () => resolve(false));
-      req.on('timeout', () => {
-        req.destroy();
-        resolve(false);
-      });
-    });
-  }
-
-  spawnPollerService() {
-    let pythonScript = path.join(__dirname, '..', '..', 'smart_breaker_portal', 'server.py');
-    if (!fs.existsSync(pythonScript)) {
-      pythonScript = path.join(__dirname, '..', '..', '..', 'smart_breaker_portal', 'server.py');
-    }
-    if (!fs.existsSync(pythonScript)) {
-      console.warn(`[TuyaBridge] Python poller script not found at ${pythonScript}`);
-      return;
-    }
-
-    try {
-      console.log(`[TuyaBridge] Spawning background Python poller server: ${pythonScript}`);
-      this.childProcess = spawn('python', [pythonScript], {
-        detached: true,
-        stdio: 'ignore'
-      });
-      this.childProcess.unref();
-    } catch (err) {
-      console.error(`[TuyaBridge] Failed to spawn poller service: ${err.message}`);
-    }
+  _formatTimestamp(date = new Date()) {
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
   }
 
   async poll() {
     if (this.isPolling) return;
+    if (!this.client) this.initDevices();
+    if (!this.client) return;
     this.isPolling = true;
 
     try {
-      const data = await this.httpGet('/api/status');
-      if (data && data.reading) {
-        this.failedAttempts = 0;
-        this.lastReading = data.reading;
-        this.lastConfig = data.config || {};
-        await this.syncToFleet(data);
-      }
+      const dps = await this.client.queryStatus();
+      const decoded = decodeDPS(dps);
+      const active = (typeof this.db.getActiveTuyaDevice === 'function' && this.db.getActiveTuyaDevice()) || null;
+      const cfg = this.lastConfig || this._buildConfigPayload(active);
+      const reading = {
+        online: true,
+        source: 'direct_socket',
+        timestamp: this._formatTimestamp(),
+        dps,
+        decoded,
+        errors: []
+      };
+
+      this.failedAttempts = 0;
+      this.lastReading = reading;
+      this.lastConfig = cfg;
+      await this.syncToFleet({ config: cfg, reading });
     } catch (err) {
       this.failedAttempts++;
       if (this.failedAttempts >= 3) {
-        this.handlePortalOffline(err.message);
-      }
-      if (this.failedAttempts % 10 === 0) {
-        this.ensurePollerServiceRunning();
+        const cachedDps = { ...(this.client?.cachedDPS || this.lastReading?.dps || {}) };
+        this.lastReading = {
+          online: false,
+          source: 'direct_socket_error',
+          timestamp: this._formatTimestamp(),
+          dps: cachedDps,
+          decoded: this.lastReading?.decoded || decodeDPS(cachedDps),
+          errors: [err.message]
+        };
+        this.handleBreakerOffline(err.message);
       }
     } finally {
       this.isPolling = false;
     }
   }
 
-  handlePortalOffline(reason = 'Portal unreachable') {
+  handleBreakerOffline(reason = 'Direct socket unreachable') {
     const devName = this.lastConfig?.device_name || 'Wi-Fi Smart Circuit Breaker';
     const ip = this.lastConfig?.ip_address || this.defaultIp;
     this.db.setNodeOnline(this.nodeId, false);
@@ -229,7 +206,6 @@ class TuyaBreakerBridge {
     const currentLimit = Number(decoded.overcurrent_limit_a) || 63;
     const noticeRaw = Number(dps['126'] !== undefined ? dps['126'] : (decoded.notice_display_raw || 0));
 
-    // Build active warning map
     const warns = {};
     if (!isLive) {
       warns.offline = `${deviceName} (${ip}) is offline / unreachable${reason ? ` (${reason})` : ''} — hardware fault or mains power loss suspected.`;
@@ -267,7 +243,6 @@ class TuyaBreakerBridge {
         { nodeId: this.nodeId, ip, isOnline: false, suspectedPowerLoss: true }
       );
     } else if (!this.prevBreakerOnline && isLive) {
-      // 2. Breaker Back Online -> Power Restored
       this.voltageOutageActive = false;
       const msg = `${deviceName} is back online (${voltage.toFixed(1)} V • Breaker ${switchState ? 'ON' : 'OFF'}). Power/LAN connectivity restored.`;
       this.db.logSystemEvent(this.nodeId, 'BREAKER_POWER_RESTORED', 'INFO', msg);
@@ -280,7 +255,7 @@ class TuyaBreakerBridge {
       );
     }
 
-    // 3. Mains Voltage Outage while breaker stays reachable
+    // 2. Mains Voltage Outage while breaker stays reachable
     if (isLive) {
       if (!this.voltageOutageActive && this.prevVoltage >= 80 && voltage < 50) {
         this.voltageOutageActive = true;
@@ -309,7 +284,7 @@ class TuyaBreakerBridge {
       this.voltageOutageActive = false;
     }
 
-    // 4. Hardware Faults (DP 26)
+    // 3. Hardware Faults (DP 26)
     const newlyTriggeredFaults = Object.keys(faultMap)
       .filter((k) => faultMap[k] && !this.prevFaults[k])
       .map((k) => faultLabels[k] || k);
@@ -336,7 +311,7 @@ class TuyaBreakerBridge {
       );
     }
 
-    // 5. Contact Switch Trip / Recovery (only compare switch changes across consecutive online readings)
+    // 4. Contact Switch Trip / Recovery
     if (this.prevBreakerOnline && isLive && this.prevSwitchState !== switchState) {
       if (!switchState) {
         const msg = `Main Circuit Breaker TRIPPED / OPENED (V=${voltage.toFixed(1)}V, I=${currentA.toFixed(2)}A, P=${powerW.toFixed(0)}W)`;
@@ -349,7 +324,7 @@ class TuyaBreakerBridge {
       }
     }
 
-    // 6. Power / Safety Warnings (excluding offline which is already handled above)
+    // 5. Power / Safety Warnings
     for (const [k, msg] of Object.entries(warns)) {
       if (k === 'offline' || this.prevWarns[k]) continue;
       const isCritLeak = k === 'leakage' && leakageLimit > 0 && leakageMa > leakageLimit;
@@ -380,7 +355,6 @@ class TuyaBreakerBridge {
     const switchState = Boolean(decoded.switch_state);
     const uptimeSec = Math.floor((Date.now() - this.startTime) / 1000);
 
-    // 1. Upsert into Nodes table
     const channels = [
       {
         id: 1,
@@ -398,12 +372,12 @@ class TuyaBreakerBridge {
       name: deviceName,
       hardware: 'Tuya Smart Breaker (Single Phase + Earth Leakage)',
       firmwareVersion: `v${config.protocol_version || '3.5'}`,
-      ip: ip,
+      ip,
       mac: this.macAddress,
       rssi: -55,
-      uptimeSec: uptimeSec,
+      uptimeSec,
       freeHeap: 48120,
-      channels: channels,
+      channels,
       device_group: 'PROTECTION',
       room: 'Main DB',
       category: 'Power & Breakers'
@@ -431,7 +405,6 @@ class TuyaBreakerBridge {
       });
     }
 
-    // 2. Upsert Sensors into sensors table
     const sensorReadings = [
       { sensorType: 'VOLTAGE', name: 'Mains Voltage', value: Number(decoded.voltage_v) || 0, unit: 'V' },
       { sensorType: 'CURRENT', name: 'Load Current', value: Number(decoded.current_a) || 0, unit: 'A' },
@@ -455,8 +428,7 @@ class TuyaBreakerBridge {
       }
     }
 
-    // 2.5 Record Long-Term Energy & Power History Snapshot (P3 / CS-F1)
-    if (typeof this.db.recordEnergySnapshot === 'function') {
+    if (isLive && typeof this.db.recordEnergySnapshot === 'function') {
       this.db.recordEnergySnapshot({
         nodeId: this.nodeId,
         source: 'tuya_breaker',
@@ -471,12 +443,7 @@ class TuyaBreakerBridge {
       });
     }
 
-    // 3. Serial Packet Stream Logging
-    const now = new Date();
-    const timeStr = now.toTimeString().split(' ')[0] + '.' + String(now.getMilliseconds()).padStart(3, '0');
-    
-    // Log frame summary
-    this.logSerial('RX', 'FRAME', `[LAN ${ip}:6668] Protocol v${config.protocol_version || '3.5'} AES-128 Socket Frame Received (${Object.keys(dps).length} DPs)`);
+    this.logSerial('RX', 'FRAME', `[LAN ${ip}:6668] Protocol v${config.protocol_version || '3.5'} AES-GCM Socket Frame Received (${Object.keys(dps).length} DPs)`);
     if (dps['102']) {
       this.logSerial('RX', 'DP102', `Stream: "${dps['102']}" -> V=${decoded.voltage_v}V | I=${decoded.current_a}A | P=${decoded.power_w}W | PF=${decoded.power_factor || '0.99'}`);
     }
@@ -484,35 +451,34 @@ class TuyaBreakerBridge {
     this.logSerial('RX', 'PROTECT', `EarthLeakage=${decoded.leakage_current_ma}mA (DP 107, Limit=${decoded.leakage_threshold_ma || 30}mA) | NoticeBit(DP 126)=${dps['126'] ?? 0} | PF(DP 115)=${decoded.power_factor}`);
     this.logSerial('RX', 'RAW_DPS', JSON.stringify(dps));
 
-    // 4. Broadcast real-time WebSocket event
     if (this.nodeManager && typeof this.nodeManager.broadcast === 'function') {
       let energySummary = null;
       try {
         if (typeof this.db.getEnergySummary === 'function') {
           energySummary = this.db.getEnergySummary(this.nodeId);
         }
-      } catch (e) {}
+      } catch {}
 
       this.nodeManager.broadcast('breaker_telemetry', {
         nodeId: this.nodeId,
         isOnline: isLive,
         timestamp: reading.timestamp || new Date().toISOString(),
-        config: config,
-        decoded: decoded,
-        dps: dps,
+        config,
+        decoded,
+        dps,
         source: reading.source,
-        energySummary: energySummary
+        energySummary
       });
 
       this.nodeManager.broadcast('telemetry_update', {
         node_id: this.nodeId,
         nodeId: this.nodeId,
         name: deviceName,
-        ip: ip,
+        ip,
         rssi: -55,
         uptime_sec: uptimeSec,
         free_heap: 48120,
-        channels: channels,
+        channels,
         eventType: 'tuya_telemetry',
         timestamp: Date.now()
       });
@@ -525,8 +491,8 @@ class TuyaBreakerBridge {
     const entry = {
       id: ++this.serialCounter,
       time: timeStr,
-      direction, // 'RX', 'TX', 'SYS', 'ERR'
-      type,      // 'FRAME', 'DP102', 'STATUS', 'PROTECT', 'RAW_DPS', 'COMMAND', 'ACK'
+      direction,
+      type,
       message,
       raw
     };
@@ -570,7 +536,7 @@ class TuyaBreakerBridge {
 
       if (verb === 'refresh' || verb === 'poll') {
         const res = await this.refresh();
-        this.logSerial('RX', 'ACK', `< Poll completed successfully. Device status: ${res.reading?.online ? 'ONLINE' : 'OFFLINE'}`);
+        this.logSerial('RX', 'ACK', `< Poll completed. Device status: ${res.reading?.online ? 'ONLINE' : 'OFFLINE'}`);
         return { success: true, message: 'Polled', result: res };
       }
 
@@ -595,15 +561,14 @@ class TuyaBreakerBridge {
           return { success: false, error: 'Usage: set <dpId> <value>' };
         }
 
-        // Auto-cast booleans and numbers
         if (val.toLowerCase() === 'true' || val.toLowerCase() === 'on') val = true;
         else if (val.toLowerCase() === 'false' || val.toLowerCase() === 'off') val = false;
         else if (!isNaN(Number(val)) && !val.includes('.')) val = parseInt(val, 10);
         else if (!isNaN(Number(val))) val = parseFloat(val);
 
-        if (dp === '103') {
+        if (dp === '108' || dp === '103') {
           const res = await this.toggleSwitch(Boolean(val));
-          this.logSerial('RX', 'ACK', `< Contact switch (DP 103) -> ${val ? 'ON' : 'OFF'}: ${JSON.stringify(res)}`);
+          this.logSerial('RX', 'ACK', `< Contact switch (DP ${dp}) -> ${val ? 'ON' : 'OFF'}: ${JSON.stringify(res)}`);
           return res;
         }
 
@@ -634,16 +599,35 @@ class TuyaBreakerBridge {
   // --- ACTIONS ---
 
   async toggleSwitch(targetState = null) {
+    if (!this.client) this.initDevices();
     try {
-      const body = {};
-      if (targetState !== null && targetState !== undefined) {
-        body.state = Boolean(targetState);
+      const currentState = Boolean(this.lastReading?.decoded?.switch_state);
+      const nextState = (targetState === null || targetState === undefined) ? !currentState : Boolean(targetState);
+
+      if (this.lastReading?.decoded?.child_lock && nextState === true) {
+        const msg = 'Action blocked: Maintenance Lock (DP 40) is currently ACTIVE!';
+        this.logSerial('ERR', 'LOCKED', msg);
+        return { success: false, statusCode: 400, detail: msg, error: msg };
       }
-      this.logSerial('TX', 'COMMAND', `> Breaker Contact Switch -> ${targetState ? 'CLOSED (ON)' : 'TRIPPED (OFF)'}`);
-      const res = await this.httpPost('/api/toggle', body);
-      this.logSerial('RX', 'ACK', `< Breaker Contact Response: ${JSON.stringify(res)}`);
-      await this.poll(); // Trigger immediate sync
-      return { success: true, ...res };
+
+      this.logSerial('TX', 'COMMAND', `> Breaker Contact Switch (DP 108) -> ${nextState ? 'CLOSED (ON)' : 'TRIPPED (OFF)'}`);
+      try {
+        await this.client.setDP('108', nextState);
+      } catch {
+        await this.client.setDP('103', nextState);
+      }
+
+      if (this.lastReading) {
+        if (!this.lastReading.dps) this.lastReading.dps = {};
+        this.lastReading.dps['108'] = nextState;
+        this.lastReading.dps['103'] = nextState;
+        if (this.lastReading.decoded) this.lastReading.decoded.switch_state = nextState;
+        this.lastReading.timestamp = this._formatTimestamp();
+      }
+
+      this.logSerial('RX', 'ACK', `< Breaker Contact Response: state=${nextState}`);
+      await this.poll();
+      return { success: true, status: 'success', new_state: nextState };
     } catch (err) {
       this.logSerial('ERR', 'COMMAND_FAIL', `Failed to switch contact: ${err.message}`);
       return { success: false, error: err.message };
@@ -651,12 +635,20 @@ class TuyaBreakerBridge {
   }
 
   async setDp(dp, value) {
+    if (!this.client) this.initDevices();
     try {
-      this.logSerial('TX', 'COMMAND', `> LAN Socket set_value(DP ${dp}, ${JSON.stringify(value)})`);
-      const res = await this.httpPost('/api/control', { dp, value });
-      this.logSerial('RX', 'ACK', `< ACK DP ${dp} = ${JSON.stringify(value)} -> ${JSON.stringify(res)}`);
-      await this.poll(); // Trigger immediate sync
-      return { success: true, ...res };
+      const dpKey = String(dp);
+      this.logSerial('TX', 'COMMAND', `> Direct Socket setDP(DP ${dpKey}, ${JSON.stringify(value)})`);
+      const res = await this.client.setDP(dpKey, value);
+
+      if (this.lastReading && this.lastReading.dps) {
+        this.lastReading.dps[dpKey] = value;
+        this.lastReading.decoded = decodeDPS(this.lastReading.dps);
+      }
+
+      this.logSerial('RX', 'ACK', `< ACK DP ${dpKey} = ${JSON.stringify(value)}`);
+      await this.poll();
+      return { success: true, status: 'ok', ...res };
     } catch (err) {
       this.logSerial('ERR', 'COMMAND_FAIL', `Failed to set DP ${dp}: ${err.message}`);
       return { success: false, error: err.message };
@@ -664,22 +656,22 @@ class TuyaBreakerBridge {
   }
 
   async refresh() {
-    try {
-      const res = await this.httpPost('/api/refresh', {});
-      if (res && res.reading) {
-        this.lastReading = res.reading;
-        await this.syncToFleet({ config: this.lastConfig, reading: res.reading });
-      }
-      return { success: true, reading: this.lastReading };
-    } catch (err) {
-      return { success: false, error: err.message };
-    }
+    this.isPolling = false;
+    await this.poll();
+    return {
+      success: Boolean(this.lastReading?.online),
+      reading: this.lastReading
+    };
   }
 
   async getHistory() {
     try {
-      return await this.httpGet('/api/history');
-    } catch (err) {
+      if (typeof this.db.getRecentEnergySamples === 'function') {
+        const samples = this.db.getRecentEnergySamples(this.nodeId, 40);
+        return { count: samples.length, samples };
+      }
+      return { count: 0, samples: [] };
+    } catch {
       return { count: 0, samples: [] };
     }
   }
@@ -697,12 +689,12 @@ class TuyaBreakerBridge {
       if (typeof this.db.getEnergySummary === 'function') {
         energySummary = this.db.getEnergySummary(this.nodeId);
       }
-    } catch (e) {}
+    } catch {}
 
     return {
       nodeId: this.nodeId,
       macAddress: this.macAddress,
-      portalUrl: this.portalUrl,
+      transport: 'direct_tuya_v35',
       config: this.lastConfig,
       reading: this.lastReading,
       energySummary
@@ -731,29 +723,33 @@ class TuyaBreakerBridge {
       const active = this.db.getActiveTuyaDevice() || this.db.getTuyaDevices()[0];
       if (active) {
         this.activeDeviceId = active.id;
-        this.applyDeviceConfigToPoller(active);
+        this.applyDeviceConfig(active);
       }
     } catch (err) {
       console.error('[TuyaBridge] Error initializing devices from DB:', err.message);
     }
   }
 
-  async applyDeviceConfigToPoller(dev) {
+  applyDeviceConfig(dev) {
     if (!dev) return;
-    try {
-      await this.httpPost('/api/config', {
-        device_name: dev.name,
-        device_id: dev.id,
-        local_key: dev.local_key,
-        ip_address: dev.ip,
-        protocol_version: Number(dev.protocol_version || 3.5),
-        mac_address: dev.mac || '30:48:7d:e8:5d:5c',
-        model_sn: dev.model || 'B-B1-M'
+    this.defaultIp = dev.ip;
+    this.macAddress = dev.mac || this.macAddress || '30:48:7d:e8:5d:5c';
+    this.nodeId = `NODE-${(dev.mac || dev.id).replace(/[^a-zA-Z0-9]/g, '').toUpperCase()}`;
+    this.lastConfig = this._buildConfigPayload(dev);
+
+    if (!this.client) {
+      this.client = new TuyaClient({
+        ip: dev.ip,
+        deviceId: dev.id,
+        localKey: dev.local_key,
+        timeoutMs: 2500
       });
-      this.defaultIp = dev.ip;
-      this.nodeId = `NODE-${(dev.mac || dev.id).replace(/[^a-zA-Z0-9]/g, '').toUpperCase()}`;
-    } catch (err) {
-      console.warn('[TuyaBridge] Failed to apply config to poller:', err.message);
+    } else {
+      this.client.updateConfig({
+        ip: dev.ip,
+        deviceId: dev.id,
+        localKey: dev.local_key
+      });
     }
   }
 
@@ -771,7 +767,7 @@ class TuyaBreakerBridge {
     const saved = this.db.upsertTuyaDevice(devData);
     if (saved.is_active) {
       this.activeDeviceId = saved.id;
-      await this.applyDeviceConfigToPoller(saved);
+      this.applyDeviceConfig(saved);
       this.logSerial('SYS', 'CONFIG', `Active breaker configuration updated: ${saved.name} (IP: ${saved.ip})`);
       await this.refresh();
     }
@@ -785,7 +781,7 @@ class TuyaBreakerBridge {
     const updated = this.db.setActiveTuyaDevice(id);
     if (!updated) throw new Error('Device not found');
     this.activeDeviceId = updated.id;
-    await this.applyDeviceConfigToPoller(updated);
+    this.applyDeviceConfig(updated);
     this.logSerial('SYS', 'DEVICE_SWITCH', `Switched active breaker to: ${updated.name} (IP: ${updated.ip})`);
     await this.refresh();
     if (this.nodeManager && typeof this.nodeManager.broadcast === 'function') {
@@ -803,7 +799,7 @@ class TuyaBreakerBridge {
     const newActive = this.db.getActiveTuyaDevice();
     if (newActive) {
       this.activeDeviceId = newActive.id;
-      await this.applyDeviceConfigToPoller(newActive);
+      this.applyDeviceConfig(newActive);
       await this.refresh();
     }
     if (this.nodeManager && typeof this.nodeManager.broadcast === 'function') {
@@ -815,13 +811,13 @@ class TuyaBreakerBridge {
   async testConnection(testData = {}) {
     try {
       const active = this.db.getActiveTuyaDevice() || {};
-      const payload = {
-        ip_address: testData.ip || testData.ip_address || active.ip,
-        device_id: testData.id || testData.device_id || active.id,
-        local_key: testData.local_key || testData.key || active.local_key,
-        protocol_version: Number(testData.protocol_version || active.protocol_version || 3.5)
-      };
-      return await this.httpPost('/api/test-connection', payload);
+      const probe = new TuyaClient({
+        ip: testData.ip || testData.ip_address || active.ip || this.defaultIp,
+        deviceId: testData.id || testData.device_id || active.id,
+        localKey: testData.local_key || testData.key || active.local_key,
+        timeoutMs: 2500
+      });
+      return await probe.testConnection();
     } catch (err) {
       return { status: 'error', online: false, error: err.message };
     }
@@ -829,72 +825,10 @@ class TuyaBreakerBridge {
 
   async scanLan() {
     try {
-      return await this.httpPost('/api/scan', {});
+      return await TuyaClient.scanLan(2200);
     } catch (err) {
       return { status: 'error', devices: [], error: err.message };
     }
-  }
-
-  // --- HTTP HELPERS ---
-
-  httpGet(endpoint) {
-    return new Promise((resolve, reject) => {
-      const req = http.get(`${this.portalUrl}${endpoint}`, { timeout: 3000 }, (res) => {
-        let raw = '';
-        res.on('data', chunk => raw += chunk);
-        res.on('end', () => {
-          if (res.statusCode >= 200 && res.statusCode < 300) {
-            try {
-              resolve(JSON.parse(raw));
-            } catch (e) {
-              resolve(raw);
-            }
-          } else {
-            reject(new Error(`HTTP ${res.statusCode}: ${raw}`));
-          }
-        });
-      });
-      req.on('error', reject);
-      req.on('timeout', () => {
-        req.destroy();
-        reject(new Error('Request timed out'));
-      });
-    });
-  }
-
-  httpPost(endpoint, bodyObj) {
-    return new Promise((resolve, reject) => {
-      const payload = JSON.stringify(bodyObj || {});
-      const req = http.request(`${this.portalUrl}${endpoint}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(payload)
-        },
-        timeout: 4000
-      }, (res) => {
-        let raw = '';
-        res.on('data', chunk => raw += chunk);
-        res.on('end', () => {
-          if (res.statusCode >= 200 && res.statusCode < 300) {
-            try {
-              resolve(JSON.parse(raw));
-            } catch (e) {
-              resolve(raw);
-            }
-          } else {
-            reject(new Error(`HTTP ${res.statusCode}: ${raw}`));
-          }
-        });
-      });
-      req.on('error', reject);
-      req.on('timeout', () => {
-        req.destroy();
-        reject(new Error('Request timed out'));
-      });
-      req.write(payload);
-      req.end();
-    });
   }
 }
 

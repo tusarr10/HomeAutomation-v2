@@ -23,34 +23,50 @@ class SmartHomeMonitorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        startForegroundNotification()
+        if (!startForegroundNotification()) {
+            stopSelf()
+            return
+        }
         observeSystemState()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent == null || intent.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
         }
-        startForegroundNotification()
-        return START_STICKY
+        if (!startForegroundNotification()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return START_NOT_STICKY
     }
 
-    private fun startForegroundNotification() {
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        monitorJob?.cancel()
+        stopSelf(startId)
+    }
+
+    private fun startForegroundNotification(): Boolean {
         val notifManager = SmartHomeApplication.instance.notificationManager
         val initialNotification = notifManager.buildMonitorNotification(
             statusTitle = "SmartHome Live Monitor Active",
             statusBody = "Watching nodes, circuit breaker & mains power status"
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(
-                this,
-                SmartHomeNotificationManager.MONITOR_NOTIFICATION_ID,
-                initialNotification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(SmartHomeNotificationManager.MONITOR_NOTIFICATION_ID, initialNotification)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceCompat.startForeground(
+                    this,
+                    SmartHomeNotificationManager.MONITOR_NOTIFICATION_ID,
+                    initialNotification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(SmartHomeNotificationManager.MONITOR_NOTIFICATION_ID, initialNotification)
+            }
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 

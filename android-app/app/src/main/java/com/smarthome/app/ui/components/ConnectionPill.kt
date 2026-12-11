@@ -30,16 +30,21 @@ fun ConnectionPill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "pulse")
-    val alphaAnim by infiniteTransition.animateFloat(
-        initialValue = 0.4f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "alpha"
-    )
+    val alphaAnim = if (profile.connectionState == ConnectionState.CONNECTING) {
+        val infiniteTransition = rememberInfiniteTransition(label = "pulse")
+        val animated by infiniteTransition.animateFloat(
+            initialValue = 0.4f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(900, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "alpha"
+        )
+        animated
+    } else {
+        1f
+    }
 
     val (dotColor, textLabel) = when (profile.connectionState) {
         ConnectionState.CONNECTED_LAN -> Pair(BrandGreen, if (profile.latencyMs >= 0) "LAN • ${profile.latencyMs}ms" else "LAN")

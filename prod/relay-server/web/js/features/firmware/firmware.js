@@ -14,8 +14,30 @@ let otaWizardState = {
   nodeId: null,
   firmwareId: null,
   diagnostics: null,
-  preCheck: null
+  preCheck: null,
+  showAllVersions: false
 };
+let otaCatalogState = {
+  hardware: 'all',
+  showAllVersions: true,
+  search: ''
+};
+
+function parseFirmwareSemver(ver) {
+  const clean = String(ver || '0.0.0').replace(/^v/i, '').split('-')[0];
+  const parts = clean.split('.').map(p => parseInt(p, 10) || 0);
+  while (parts.length < 3) parts.push(0);
+  return parts.slice(0, 3);
+}
+
+function compareFirmwareSemverDesc(a, b) {
+  const pa = parseFirmwareSemver(a.version);
+  const pb = parseFirmwareSemver(b.version);
+  for (let i = 0; i < 3; i++) {
+    if (pb[i] !== pa[i]) return pb[i] - pa[i];
+  }
+  return (b.is_latest ? 1 : 0) - (a.is_latest ? 1 : 0) || (b.id || 0) - (a.id || 0);
+}
 
 async function loadFirmware(activeTab = null) {
   if (activeTab) otaActiveTab = activeTab;
@@ -66,52 +88,156 @@ async function loadFirmware(activeTab = null) {
 }
 
 // === SUB-VIEW 1: FIRMWARE CATALOG ===
+function drawFirmwareCatalogTable() {
+  const content = document.getElementById("ota-tab-content");
+  if (!content) return;
+
+  const allFiles = (window._cachedFirmwares || []).slice().sort(compareFirmwareSemverDesc);
+
+  // Track highest SemVer per hardware category so older versions are clearly marked
+  const latestIdByHw = new Map();
+  for (const f of allFiles) {
+    const cat = getFirmwareHardwareCategory(f);
+    if (!latestIdByHw.has(cat)) {
+      latestIdByHw.set(cat, f.id);
+    }
+  }
+
+  const hwCategories = Array.from(new Set(allFiles.map(f => getFirmwareHardwareCategory(f))));
+  const q = (otaCatalogState.search || '').trim().toLowerCase();
+
+  const filtered = allFiles.filter(f => {
+    const cat = getFirmwareHardwareCategory(f);
+    if (otaCatalogState.hardware !== 'all' && cat !== otaCatalogState.hardware) return false;
+    if (!otaCatalogState.showAllVersions && latestIdByHw.get(cat) !== f.id) return false;
+    if (q) {
+      const hay = `${f.version || ''} ${f.filename || ''} ${f.hardware_type || ''} ${f.notes || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  content.innerHTML = `
+    <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; padding: 12px 14px; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 8px;">
+      <div id="catalog-hw-filters" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+        <button class="btn ${otaCatalogState.hardware === 'all' ? 'btn-primary' : 'btn-secondary'}" style="font-size: 12px; padding: 5px 10px;" onclick="filterCatalogByHw('all')">
+          All Hardware (${allFiles.length})
+        </button>
+        ${hwCategories.map(cat => {
+          const prof = getHardwareProfileDetails(cat);
+          const count = allFiles.filter(f => getFirmwareHardwareCategory(f) === cat).length;
+          return `
+            <button class="btn ${otaCatalogState.hardware === cat ? 'btn-primary' : 'btn-secondary'}" style="font-size: 12px; padding: 5px 10px;" onclick="filterCatalogByHw('${cat}')">
+              ${escapeHtml(prof.title)} (${count})
+            </button>
+          `;
+        }).join('')}
+      </div>
+
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+        <label style="display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; cursor: pointer; padding: 5px 10px; border-radius: 6px; background: var(--bg-primary); border: 1px solid var(--border-color);">
+          <input type="checkbox" id="cat-show-all-versions" ${otaCatalogState.showAllVersions ? 'checked' : ''} onchange="toggleCatalogShowAllVersions(this.checked)">
+          <span>Show All Versions (include older builds)</span>
+        </label>
+        <input type="text" class="form-control" style="width: 190px; padding: 5px 10px; font-size: 12px;" placeholder="Filter version / notes..." value="${escapeHtml(otaCatalogState.search)}" oninput="onCatalogSearchChanged(this.value)">
+        <button class="btn btn-secondary" id="btn-sync-repo-fw" style="font-size: 12px; padding: 5px 10px;" onclick="syncRepoFirmwareReleases()">
+          📥 Sync Repo Releases
+        </button>
+      </div>
+    </div>
+
+    <div style="font-size: 12px; color: var(--text-secondary); margin-bottom: 8px;">
+      Showing <strong>${filtered.length}</strong> of <strong>${allFiles.length}</strong> firmware version(s)
+      ${otaCatalogState.showAllVersions ? '(All versions visible)' : '(Latest version per hardware only)'}
+    </div>
+
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Filename</th>
+          <th>Version</th>
+          <th>Channel</th>
+          <th>Target Hardware</th>
+          <th>Size</th>
+          <th>Checksum (MD5)</th>
+          <th>Release Notes</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${filtered.length === 0 ? '<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 30px;">No matching firmware binaries. Toggle "Show All Versions", click "Sync Repo Releases", or "+ Upload Firmware (.bin)".</td></tr>' : ''}
+        ${filtered.map(f => {
+          const cat = getFirmwareHardwareCategory(f);
+          const isTopVer = latestIdByHw.get(cat) === f.id;
+          return `
+          <tr>
+            <td><strong>${escapeHtml(f.filename)}</strong></td>
+            <td>
+              <span class="status-badge ${isTopVer ? 'badge-online' : 'badge-sync'}">v${escapeHtml(f.version)}</span>
+              ${isTopVer ? '<span style="font-size: 10px; color: var(--accent-green); font-weight: 700; margin-left: 4px;">LATEST</span>' : ''}
+            </td>
+            <td><span class="status-badge badge-lts">${escapeHtml(f.release_channel || 'LTS')}</span></td>
+            <td><span class="status-badge badge-sync">${escapeHtml(f.hardware_type)}</span></td>
+            <td>${(Number(f.file_size_bytes || 0) / 1024).toFixed(1)} KB</td>
+            <td><code style="font-size: 11px;">${escapeHtml(f.checksum_md5 || '')}</code></td>
+            <td style="max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-secondary);" title="${escapeHtml(f.notes || 'Official Release')}">
+              ${escapeHtml(f.notes || 'Official Release')}
+            </td>
+            <td>
+              <div style="display: flex; gap: 6px;">
+                <button class="btn btn-primary" style="font-size: 11px; padding: 4px 8px;" onclick="launchWizardForFirmware(${f.id})">🚀 Deploy OTA</button>
+                <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px; color: var(--accent-red);" onclick="deleteFirmwareFile(${f.id}, '${escapeHtml(f.filename)}')">🗑️</button>
+              </div>
+            </td>
+          </tr>
+        `; }).join("")}
+      </tbody>
+    </table>
+  `;
+}
+
 async function renderFirmwareCatalog() {
   const content = document.getElementById("ota-tab-content");
   try {
     const res = await fetch(`${API_BASE}/firmware`);
-    const files = await res.json();
-
-    content.innerHTML = `
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>Filename</th>
-            <th>Version</th>
-            <th>Channel</th>
-            <th>Target Hardware</th>
-            <th>Size</th>
-            <th>Checksum (MD5)</th>
-            <th>Release Notes</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${files.length === 0 ? '<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 30px;">No firmware binaries in catalog. Click "+ Upload Firmware" to add one.</td></tr>' : ''}
-          ${files.map(f => `
-            <tr>
-              <td><strong>${f.filename}</strong></td>
-              <td><span class="status-badge badge-online">v${f.version}</span></td>
-              <td><span class="status-badge badge-lts">${f.release_channel || 'LTS'}</span></td>
-              <td><span class="status-badge badge-sync">${f.hardware_type}</span></td>
-              <td>${(f.file_size_bytes / 1024).toFixed(1)} KB</td>
-              <td><code style="font-size: 11px;">${f.checksum_md5}</code></td>
-              <td style="max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-secondary);">
-                ${f.notes || 'Official Release'}
-              </td>
-              <td>
-                <div style="display: flex; gap: 6px;">
-                  <button class="btn btn-primary" style="font-size: 11px; padding: 4px 8px;" onclick="launchWizardForFirmware(${f.id})">🚀 Deploy OTA</button>
-                  <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px; color: var(--accent-red);" onclick="deleteFirmwareFile(${f.id}, '${f.filename}')">🗑️</button>
-                </div>
-              </td>
-            </tr>
-          `).join("")}
-        </tbody>
-      </table>
-    `;
+    const raw = await res.json();
+    const files = Array.isArray(raw) ? raw : (raw.firmware || raw.firmwares || []);
+    window._cachedFirmwares = files;
+    drawFirmwareCatalogTable();
   } catch (e) {
     content.innerHTML = `<div style="color: var(--accent-red); padding: 20px;">Error loading catalog: ${e.message}</div>`;
+  }
+}
+
+function toggleCatalogShowAllVersions(showAll) {
+  otaCatalogState.showAllVersions = Boolean(showAll);
+  drawFirmwareCatalogTable();
+}
+
+function onCatalogSearchChanged(val) {
+  otaCatalogState.search = val || '';
+  drawFirmwareCatalogTable();
+}
+
+async function syncRepoFirmwareReleases() {
+  const btn = document.getElementById("btn-sync-repo-fw");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "⏳ Syncing...";
+  }
+  try {
+    const res = await fetchWithAuth(`${API_BASE}/firmware/sync-releases`, { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to sync releases');
+    showToast(data.message || `Synced firmware releases (${data.total || 0} total)`, data.added > 0 ? 'success' : 'info');
+    await renderFirmwareCatalog();
+  } catch (e) {
+    showToast(`Release sync failed: ${e.message}`, 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "📥 Sync Repo Releases";
+    }
   }
 }
 
@@ -1154,36 +1280,50 @@ function getHardwareProfileDetails(cat) {
   }
 }
 
-// Strictly populates candidate firmware options for the target device ONLY
+// Populates candidate firmware options for the target device, with an explicit toggle to show ALL firmware versions
 function updateWizardFirmwareOptions(node) {
   const container = document.getElementById("wiz-fw-selector-container");
   if (!container) return;
 
-  const firmwares = window._cachedFirmwares || [];
+  const firmwares = (window._cachedFirmwares || []).slice().sort(compareFirmwareSemverDesc);
   const nodeCat = getNodeHardwareCategory(node);
   const profile = getHardwareProfileDetails(nodeCat);
 
-  // STRICT FILTER: Keep ONLY binaries belonging to this device type!
-  const deviceFirmwares = firmwares.filter(f => getFirmwareHardwareCategory(f) === nodeCat);
+  const matchedFirmwares = firmwares.filter(f => getFirmwareHardwareCategory(f) === nodeCat);
+  const otherFirmwares = firmwares.filter(f => getFirmwareHardwareCategory(f) !== nodeCat);
+  const showAll = Boolean(otaWizardState.showAllVersions);
+  const candidateFirmwares = showAll ? firmwares : matchedFirmwares;
 
-  // Sort: Latest version first, then descending version/id
-  deviceFirmwares.sort((a, b) => (b.is_latest ? 1 : 0) - (a.is_latest ? 1 : 0) || b.id - a.id);
+  const toggleHtml = `
+    <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; cursor: pointer; padding: 4px 10px; border-radius: 6px; background: var(--bg-primary); border: 1px solid var(--border-color);">
+      <input type="checkbox" id="wiz-show-all-fw" ${showAll ? 'checked' : ''} onchange="toggleWizardShowAllFirmware(this.checked)">
+      <span>Show all firmware versions (${firmwares.length})</span>
+    </label>
+  `;
 
-  if (deviceFirmwares.length === 0) {
+  if (candidateFirmwares.length === 0) {
     otaWizardState.firmwareId = null;
     container.innerHTML = `
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px;">
         <label class="form-label" style="margin: 0;">Target Hardware Profile: ${profile.badge}</label>
+        ${toggleHtml}
       </div>
       <div style="padding: 16px; background: rgba(245, 158, 11, 0.1); border: 1px dashed rgba(245, 158, 11, 0.4); border-radius: 8px; margin-bottom: 12px;">
         <div style="display: flex; gap: 12px; align-items: flex-start;">
           <span style="font-size: 22px;">⚠️</span>
           <div style="flex: 1;">
-            <strong style="color: #fde047;">No Firmware Binaries Available for ${profile.title}</strong>
+            <strong style="color: #fde047;">No Exact Match for ${profile.title}</strong>
             <div style="font-size: 12px; color: var(--text-secondary); margin-top: 4px; line-height: 1.5;">
-              Binaries from other hardware devices are strictly hidden to prevent cross-flashing or partition bricking. Please upload a binary compiled for this specific device.
+              ${firmwares.length > 0
+                ? `${firmwares.length} firmware version(s) exist under other hardware labels. Enable <strong>"Show all firmware versions"</strong> to browse &amp; select them, or upload a dedicated binary.`
+                : 'No firmware binaries in catalog yet. Upload a compiled .bin or sync repository releases.'}
             </div>
-            <div style="margin-top: 10px;">
+            <div style="margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px;">
+              ${firmwares.length > 0 ? `
+                <button class="btn btn-secondary" style="font-size: 12px; padding: 6px 14px;" onclick="toggleWizardShowAllFirmware(true)">
+                  🔓 Show All Firmware Versions (${firmwares.length})
+                </button>
+              ` : ''}
               <button class="btn btn-primary" style="font-size: 12px; padding: 6px 14px;" onclick="showUploadFirmwareModalForHw('${profile.uploadHw}')">
                 + Upload ${profile.title} Firmware (.bin)
               </button>
@@ -1199,7 +1339,7 @@ function updateWizardFirmwareOptions(node) {
       preCheckView.innerHTML = `
         <div class="check-item check-warn">
           <span>⚠️</span>
-          <div><strong>Awaiting Dedicated Binary:</strong> No firmware uploaded for ${profile.title} yet. Click "+ Upload Firmware" above.</div>
+          <div><strong>Awaiting Selection:</strong> ${firmwares.length > 0 ? 'Click "Show All Firmware Versions" above or upload a dedicated binary.' : `No firmware uploaded for ${profile.title} yet.`}</div>
         </div>
       `;
     }
@@ -1208,47 +1348,56 @@ function updateWizardFirmwareOptions(node) {
     return;
   }
 
-  // Auto-select latest version
-  const defaultSelected = deviceFirmwares.find(f => f.is_latest) || deviceFirmwares[0];
+  // Keep user's selected firmware if still visible in current list, otherwise pick highest matched/available
+  const existingSel = otaWizardState.firmwareId
+    ? candidateFirmwares.find(f => Number(f.id) === Number(otaWizardState.firmwareId))
+    : null;
+  const defaultSelected = existingSel || candidateFirmwares[0];
   otaWizardState.firmwareId = defaultSelected.id;
 
-  const latestList = deviceFirmwares.filter(f => f.is_latest);
-  const historicalList = deviceFirmwares.filter(f => !f.is_latest);
+  const renderOpt = (f, idx, groupPrefix = '') => `
+    <option value="${f.id}" ${Number(f.id) === Number(otaWizardState.firmwareId) ? 'selected' : ''}>
+      ${groupPrefix}${idx === 0 ? '🌟 ' : '📦 '}v${escapeHtml(f.version)} • ${escapeHtml(f.hardware_type || 'ESP8266')} (${escapeHtml(f.filename)}) — ${(Number(f.file_size_bytes || 0)/1024).toFixed(1)} KB [${escapeHtml(f.release_channel || 'LTS')}]
+    </option>
+  `;
 
   container.innerHTML = `
-    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+    <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px;">
       <label class="form-label" style="margin: 0;">
-        Dedicated Firmware for: ${profile.badge}
+        Target Device: ${profile.badge}
       </label>
-      <span style="font-size: 12px; color: var(--text-secondary);">
-        <strong>${deviceFirmwares.length}</strong> version(s) available for this device
-      </span>
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <span style="font-size: 12px; color: var(--text-secondary);">
+          Showing <strong>${candidateFirmwares.length}</strong> of <strong>${firmwares.length}</strong> version(s)
+        </span>
+        ${toggleHtml}
+      </div>
     </div>
 
     <div class="form-group" style="margin-bottom: 16px;">
       <select id="wiz-fw-select" class="form-control" onchange="onWizardFirmwareChanged()" style="font-size: 13px; font-weight: 500;">
-        ${latestList.length > 0 ? `
-          <optgroup label="⭐ Latest Release for ${profile.title}">
-            ${latestList.map(f => `
-              <option value="${f.id}" selected>
-                🌟 [RECOMMENDED LATEST] v${escapeHtml(f.version)} (${escapeHtml(f.filename)}) — ${(f.file_size_bytes/1024).toFixed(1)} KB [${escapeHtml(f.release_channel || 'LTS')}]
-              </option>
-            `).join('')}
+        ${matchedFirmwares.length > 0 ? `
+          <optgroup label="✅ Matched for ${escapeHtml(profile.title)} (${matchedFirmwares.length})">
+            ${matchedFirmwares.map((f, idx) => renderOpt(f, idx)).join('')}
           </optgroup>
         ` : ''}
 
-        ${historicalList.length > 0 ? `
-          <optgroup label="📦 Historical Versions for ${profile.title} (Rollback / Downgrade)">
-            ${historicalList.map(f => `
-              <option value="${f.id}">
-                📦 [ROLLBACK] v${escapeHtml(f.version)} (${escapeHtml(f.filename)}) — ${(f.file_size_bytes/1024).toFixed(1)} KB [${escapeHtml(f.release_channel || 'LTS')}]
-              </option>
-            `).join('')}
+        ${showAll && otherFirmwares.length > 0 ? `
+          <optgroup label="📦 All Other Hardware Builds / Versions (${otherFirmwares.length})">
+            ${otherFirmwares.map((f, idx) => renderOpt(f, idx, '[ALL] ')).join('')}
           </optgroup>
         ` : ''}
       </select>
     </div>
   `;
+}
+
+function toggleWizardShowAllFirmware(enabled) {
+  otaWizardState.showAllVersions = Boolean(enabled);
+  const nodes = window._cachedNodes || [];
+  const currentNode = nodes.find(n => n.node_id === otaWizardState.nodeId) || otaWizardState.diagnostics || nodes[0] || null;
+  updateWizardFirmwareOptions(otaWizardState.diagnostics || currentNode);
+  onWizardFirmwareChanged();
 }
 
 // Helper: Open upload modal with preselected hardware type
@@ -1269,29 +1418,8 @@ function showUploadFirmwareModalForHw(preselectedHw) {
 
 // Helper: Filter catalog table by hardware target
 function filterCatalogByHw(targetHw) {
-  const rows = document.querySelectorAll("#ota-tab-content table.data-table tbody tr");
-  const buttons = document.querySelectorAll("#catalog-hw-filters button");
-
-  buttons.forEach(b => {
-    b.className = (b.textContent.includes(targetHw) || (targetHw === 'all' && b.textContent.includes('All')))
-      ? 'btn btn-primary'
-      : 'btn btn-secondary';
-  });
-
-  rows.forEach(r => {
-    if (targetHw === 'all') {
-      r.style.display = '';
-      return;
-    }
-    const hwCell = r.querySelector("td:nth-child(2)");
-    if (!hwCell) return;
-    const txt = hwCell.textContent || '';
-    if (txt.includes(targetHw) || targetHw.includes(txt)) {
-      r.style.display = '';
-    } else {
-      r.style.display = 'none';
-    }
-  });
+  otaCatalogState.hardware = targetHw || 'all';
+  drawFirmwareCatalogTable();
 }
 
 // === SUB-VIEW 5: COMPREHENSIVE OTA DEVELOPER GUIDE ===
@@ -1479,6 +1607,7 @@ export {
   getNodeHardwareCategory,
   launchWizardForFirmware,
   loadFirmware,
+  onCatalogSearchChanged,
   onFwFileSelected,
   onUploadDeviceSelectionChanged,
   onWizardFirmwareChanged,
@@ -1493,7 +1622,10 @@ export {
   showUploadFirmwareModalForHw,
   startGuidedOtaDeployment,
   submitUploadFirmware,
+  syncRepoFirmwareReleases,
+  toggleCatalogShowAllVersions,
   toggleCustomDeviceInput,
+  toggleWizardShowAllFirmware,
   updateWizardFirmwareOptions
 };
 
@@ -1508,6 +1640,7 @@ if (typeof window !== 'undefined') {
   getNodeHardwareCategory,
   launchWizardForFirmware,
   loadFirmware,
+  onCatalogSearchChanged,
   onFwFileSelected,
   onUploadDeviceSelectionChanged,
   onWizardFirmwareChanged,
@@ -1522,7 +1655,10 @@ if (typeof window !== 'undefined') {
   showUploadFirmwareModalForHw,
   startGuidedOtaDeployment,
   submitUploadFirmware,
+  syncRepoFirmwareReleases,
+  toggleCatalogShowAllVersions,
   toggleCustomDeviceInput,
+  toggleWizardShowAllFirmware,
   updateWizardFirmwareOptions
   });
 }

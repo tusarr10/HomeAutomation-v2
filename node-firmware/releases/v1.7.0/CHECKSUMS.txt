@@ -1,3 +1,4 @@
-firmware-esp8266_4m-v1.7.0.bin | size=533904 bytes (521.39 KB) | magic=0xE9 | md5=5884da5ad9f93cf9869b8f91e27ef2f4 | sha256=ac2450e9967d6f20f3d1f6ed211afac2f04fc1c994546d70ce703720ea8e4011
-firmware-nodemcu_pcf8574-v1.7.0.bin | size=533904 bytes (521.39 KB) | magic=0xE9 | md5=5884da5ad9f93cf9869b8f91e27ef2f4 | sha256=ac2450e9967d6f20f3d1f6ed211afac2f04fc1c994546d70ce703720ea8e4011
-littlefs-esp8266_4m-v1.7.0.bin | size=2072576 bytes (2024.00 KB) | magic=0x01 | md5=b41fd0ca6189fcfbf4f710af311df60d | sha256=5c898a8105ef59c84ad420b3080eac0805343ed8ab8d80e01256b74ddc8e3f42
+firmware-esp8266_4m-v1.7.0.bin | size=534768 bytes (522.23 KB) | magic=0xE9 | md5=5af6a66d392ca74f9dc44566cb4d4ef3 | sha256=bf8d107355876b890763d88f92ff33a2585258bbe255036d895a1d22a481da74
+firmware-nodemcu_pcf8574-v1.7.0.bin | size=534768 bytes (522.23 KB) | magic=0xE9 | md5=5af6a66d392ca74f9dc44566cb4d4ef3 | sha256=bf8d107355876b890763d88f92ff33a2585258bbe255036d895a1d22a481da74
+littlefs-esp8266_4m-v1.7.0.bin | size=2072576 bytes (2024.00 KB) | magic=0x01 | md5=ff50edba237520f9cf44f2527f2d494d | sha256=ca59c35a889188d9925e8d16d0847e3d1044f2fc5db89b48193bf4f4feda5cc1
+littlefs-nodemcu_pcf8574-v1.7.0.bin | size=2072576 bytes (2024.00 KB) | magic=0x01 | md5=f5b711ae6d78a0aefbb1e9337fabb2d8 | sha256=7bf8c6d05ba028b316f90b38cbe2747a95ef7383d85e5015a0eb2dc2e0d8c386

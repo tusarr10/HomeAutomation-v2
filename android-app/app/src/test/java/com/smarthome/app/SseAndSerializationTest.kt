@@ -4,6 +4,7 @@ import com.smarthome.app.data.model.BootstrapResponse
 import com.smarthome.app.data.model.BreakerTelemetryEvent
 import com.smarthome.app.data.model.NodeStatusEvent
 import com.smarthome.app.data.model.ServerNotificationEvent
+import com.smarthome.app.data.model.TasksListResponse
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -98,5 +99,47 @@ class SseAndSerializationTest {
         assertTrue(resp.nodes.first().resolvedOnline)
         assertTrue(resp.relays.first().state)
         assertEquals(1.5, resp.breaker.displayLeakage, 0.01)
+    }
+
+    @Test
+    fun tasksListResponseParsesScheduledTasksAndCounts() {
+        val raw = """
+            {
+              "success": true,
+              "nowEpoch": 1700000100,
+              "pending_count": 1,
+              "retrying_count": 1,
+              "failed_count": 0,
+              "completed_count": 2,
+              "tasks": [
+                {
+                  "id": 7,
+                  "title": "Turn OFF Fan",
+                  "source_type": "TIMER",
+                  "node_id": "esp1",
+                  "channel_id": 2,
+                  "target_state": 0,
+                  "execute_at": 1700003700,
+                  "delay_seconds": 3600,
+                  "attempt": 0,
+                  "max_attempts": 2,
+                  "status": "PENDING",
+                  "notify_on_fail": 1
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val resp = json.decodeFromString<TasksListResponse>(raw)
+        assertTrue(resp.success)
+        assertEquals(1, resp.pendingCount)
+        assertEquals(1, resp.retryingCount)
+        assertEquals(2, resp.completedCount)
+        assertEquals(1, resp.tasks.size)
+        val t = resp.tasks.first()
+        assertEquals(7L, t.id)
+        assertFalse(t.targetState)
+        assertTrue(t.notifyOnFail)
+        assertEquals("PENDING", t.status)
     }
 }

@@ -63,6 +63,19 @@ interface SmartHomeApiService {
         @Body request: AssignRoomDevicesRequest
     ): Response<GenericSuccessResponse>
 
+    @POST("/api/v1/rooms/{roomId}/layout")
+    suspend fun saveRoomLayout(
+        @Path("roomId") roomId: Int,
+        @Body request: kotlinx.serialization.json.JsonObject
+    ): Response<SaveRoomLayoutResponse>
+
+    @POST("/api/v1/relays/{nodeId}/{channelId}/advanced-config")
+    suspend fun updateRelayAdvancedConfig(
+        @Path("nodeId") nodeId: String,
+        @Path("channelId") channelId: Int,
+        @Body request: RelayAdvancedConfigRequest
+    ): Response<GenericSuccessResponse>
+
     // Node Configuration & Hardware Controls
     @PUT("/api/v1/nodes/{nodeId}/settings")
     suspend fun updateNodeSettings(
@@ -178,6 +191,28 @@ interface SmartHomeApiService {
     suspend fun triggerAutomation(
         @Path("id") id: String
     ): Response<GenericSuccessResponse>
+
+    // Scheduled / Pending Tasks Queue
+    @GET("/api/v1/tasks")
+    suspend fun getTasks(): Response<TasksListResponse>
+
+    @POST("/api/v1/tasks")
+    suspend fun createTask(
+        @Body request: CreateScheduledTaskRequest
+    ): Response<CreateTaskResponse>
+
+    @POST("/api/v1/tasks/{id}/run")
+    suspend fun runTaskNow(
+        @Path("id") id: Long
+    ): Response<GenericSuccessResponse>
+
+    @DELETE("/api/v1/tasks/{id}")
+    suspend fun deleteTask(
+        @Path("id") id: Long
+    ): Response<GenericSuccessResponse>
+
+    @DELETE("/api/v1/tasks/clear")
+    suspend fun clearTasks(): Response<GenericSuccessResponse>
 
     @GET("/api/v1/analytics/energy/history")
     suspend fun getEnergyHistory(

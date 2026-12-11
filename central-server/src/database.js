@@ -1059,21 +1059,24 @@ class FleetDatabase {
     const name = ch.name || `Output ${chId}`;
     const room = ch.room || 'General';
     const func = ch.function || 'Relay';
-    const activeLow = ch.activeLow === false ? 0 : 1;
-    const initialMode = Number(ch.initialMode) || 0;
+    const hasActiveLow = ch.activeLow !== undefined || ch.active_low !== undefined;
+    const activeLow = hasActiveLow ? ((ch.activeLow === false || ch.active_low === 0 || ch.active_low === false) ? 0 : 1) : 1;
+    const hasInitialMode = ch.initialMode !== undefined || ch.initial_mode !== undefined;
+    const initialMode = hasInitialMode ? (Number(ch.initialMode ?? ch.initial_mode) || 0) : 0;
     const enabled = ch.enabled === false ? 0 : 1;
     const state = ch.state ? 1 : 0;
     const nowStr = new Date().toISOString();
 
+    const funcLower = func.toLowerCase();
     const isSensor = Boolean(
       ch.isSensor ||
       ch.direction === 'INPUT' ||
-      (ch.type && (ch.type.includes('SENSOR') || ch.type.includes('ADC') || ch.type.includes('RECEIVER') || ch.type.includes('TRANSMITTER') || ch.type.includes('IR'))) ||
-      func.toLowerCase().includes('sensor') ||
-      func.toLowerCase().includes('receiver') ||
-      func.toLowerCase().includes('transmitter') ||
-      func.toLowerCase().includes('voltage') ||
-      func.toLowerCase().includes('ir')
+      (ch.type && (ch.type.includes('SENSOR') || ch.type.includes('ADC') || ch.type.includes('RECEIVER') || ch.type.includes('TRANSMITTER') || /\bIR\b/i.test(ch.type))) ||
+      funcLower.includes('sensor') ||
+      funcLower.includes('receiver') ||
+      funcLower.includes('transmitter') ||
+      funcLower.includes('voltage') ||
+      /\bir\b/.test(funcLower)
     );
     const pinMode = isSensor ? 'SENSOR_INPUT' : (ch.pin_mode || 'RELAY_OUTPUT');
     const sensorType = isSensor ? (ch.type || ch.sensor_type || ch.function || 'Sensor') : null;
@@ -1100,7 +1103,7 @@ class FleetDatabase {
       });
     }
 
-    const existingRelay = this.db.prepare('SELECT current_state, name, room, pin, function, icon, pin_mode, active_low, enabled, sensor_config_json FROM relays WHERE node_id = ? AND channel_id = ?').get(nodeId, chId);
+    const existingRelay = this.db.prepare('SELECT current_state, name, room, pin, function, icon, pin_mode, active_low, initial_mode, enabled, sensor_config_json FROM relays WHERE node_id = ? AND channel_id = ?').get(nodeId, chId);
 
     let changed = false;
     let oldState = 0;
@@ -1112,11 +1115,15 @@ class FleetDatabase {
         this.logRelayEvent(nodeId, chId, existingRelay.current_state, state, 'TELEMETRY_SYNC');
       }
 
-      // Hardware is authoritative for pin, name and capabilities
+      // Hardware is authoritative for pin, name, function, and activeLow; preserve server-assigned room over raw node telemetry defaults
       const finalPin = (pin != null && pin > 0) ? pin : existingRelay.pin;
       const finalName = name || existingRelay.name;
-      const finalRoom = (room && room !== 'General') ? room : (existingRelay.room || room);
+      const finalRoom = (existingRelay.room && existingRelay.room !== 'General')
+        ? existingRelay.room
+        : ((room && room !== 'General') ? room : (existingRelay.room || room));
       const finalFunc = func || existingRelay.function;
+      const finalActiveLow = hasActiveLow ? activeLow : (existingRelay.active_low ?? 1);
+      const finalInitialMode = hasInitialMode ? initialMode : (existingRelay.initial_mode ?? 0);
       const finalIcon = existingRelay.icon || (isSensor ? (sensorType?.includes('ADC') ? 'voltage' : 'sensor') : 'light');
 
       // Merge incoming telemetry sensorMetaJson into existing calibration without wiping user config
@@ -1150,7 +1157,7 @@ class FleetDatabase {
       `);
       updateStmt.run(
         finalPin, finalName, finalRoom, finalFunc, finalIcon,
-        activeLow, initialMode, enabled,
+        finalActiveLow, finalInitialMode, enabled,
         state, state, nowStr,
         pinMode, sensorType, sensorUnit,
         sensorVal, sensorStr,
@@ -1501,7 +1508,8 @@ class FleetDatabase {
     const room = (relayData.room || 'General').trim();
     const func = (relayData.function || 'Relay').trim();
     const icon = relayData.icon || 'light';
-    const pinMode = relayData.pin_mode || relayData.pinMode || (func === 'Relay' ? 'RELAY_OUTPUT' : 'SENSOR_INPUT');
+    const isSensorPin = Boolean(relayData.sensor_type || relayData.sensorType || func.toLowerCase() === 'sensor');
+    const pinMode = relayData.pin_mode || relayData.pinMode || (isSensorPin ? 'SENSOR_INPUT' : 'RELAY_OUTPUT');
     const sensorType = relayData.sensor_type || relayData.sensorType || null;
     const sensorUnit = relayData.sensor_unit || relayData.sensorUnit || null;
     const sensorConfigJson = typeof relayData.sensor_config === 'object' ? JSON.stringify(relayData.sensor_config) : (relayData.sensor_config_json || '{}');
@@ -3867,6 +3875,27 @@ class FleetDatabase {
       return result;
     }
     return [];
+  }
+
+  getRecentEnergySamples(nodeId = null, limit = 40) {
+    const lim = Math.max(1, Math.min(Number(limit) || 40, 500));
+    if (nodeId) {
+      return this.db.prepare(`
+        SELECT timestamp, node_id, source, voltage_v, current_a, power_w, power_factor,
+               frequency_hz, total_energy_kwh, delta_energy_kwh, leakage_current_ma, temperature_c
+        FROM energy_history
+        WHERE node_id = ?
+        ORDER BY id DESC
+        LIMIT ?
+      `).all(nodeId, lim).reverse();
+    }
+    return this.db.prepare(`
+      SELECT timestamp, node_id, source, voltage_v, current_a, power_w, power_factor,
+             frequency_hz, total_energy_kwh, delta_energy_kwh, leakage_current_ma, temperature_c
+      FROM energy_history
+      ORDER BY id DESC
+      LIMIT ?
+    `).all(lim).reverse();
   }
 
   // =========================================================================

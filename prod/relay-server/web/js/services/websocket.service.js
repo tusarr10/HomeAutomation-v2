@@ -136,23 +136,46 @@ function updateRelayUiState(nodeId, channelId, state) {
     const bubble = document.getElementById(`room-bubble-${nodeId}-${channelId}`);
     if (bubble) {
       const isLight = bubble.getAttribute('data-is-light') === 'true';
+      bubble.classList.remove('on-light', 'on-power');
       if (boolState) {
-        bubble.style.border = isLight ? '2px solid #f59e0b' : '2px solid #38bdf8';
-        bubble.style.boxShadow = isLight 
-          ? '0 0 25px rgba(245, 158, 11, 0.7), 0 8px 20px rgba(0,0,0,0.6)' 
-          : '0 0 25px rgba(56, 189, 248, 0.6), 0 8px 20px rgba(0,0,0,0.6)';
-      } else {
-        bubble.style.border = '2px solid rgba(255, 255, 255, 0.15)';
-        bubble.style.boxShadow = '0 8px 20px rgba(0,0,0,0.6)';
+        bubble.classList.add(isLight ? 'on-light' : 'on-power');
       }
     }
 
-    // Name label
+    // Name label & 3D state badge
     const lblBadge = document.getElementById(`room-lbl-${nodeId}-${channelId}`);
     if (lblBadge) {
-      lblBadge.style.color = boolState ? '#ffffff' : '#94a3b8';
-      lblBadge.style.borderColor = boolState ? 'rgba(56, 189, 248, 0.4)' : 'rgba(255, 255, 255, 0.1)';
+      lblBadge.classList.toggle('on', boolState);
+      const stateTag = lblBadge.querySelector('.room-stage-state-tag');
+      if (stateTag) {
+        stateTag.className = `room-stage-state-tag ${boolState ? 'on' : 'off'}`;
+        stateTag.textContent = boolState ? 'ON' : 'OFF';
+      }
     }
+  }
+
+  // 5d. Switchboard Gang Tile (Home Control & Room Switchboards View)
+  const sbTile = document.getElementById(`sb-tile-${nodeId}-${channelId}`);
+  if (sbTile) {
+    const cat = sbTile.getAttribute('data-cat') || 'socket';
+    sbTile.classList.remove('sb-tile-on-fan', 'sb-tile-on-light', 'sb-tile-on-power');
+    if (boolState) {
+      sbTile.classList.add(cat === 'fan' ? 'sb-tile-on-fan' : (cat === 'light' ? 'sb-tile-on-light' : 'sb-tile-on-power'));
+    }
+  }
+  const sbIcon = document.getElementById(`sb-tile-icon-${nodeId}-${channelId}`);
+  if (sbIcon && sbIcon.getAttribute('data-is-fan') === 'true') {
+    sbIcon.classList.toggle('room-fan-spin', boolState);
+  }
+  const sbPill = document.getElementById(`sb-tile-pill-${nodeId}-${channelId}`);
+  if (sbPill) {
+    sbPill.className = `sb-toggle-pill ${boolState ? 'on' : 'off'}`;
+    const txtSpan = sbPill.querySelector('span:last-child');
+    if (txtSpan) txtSpan.textContent = boolState ? 'ON' : 'OFF';
+  }
+  const hcQuick = document.getElementById(`hc-quick-${nodeId}-${channelId}`);
+  if (hcQuick) {
+    hcQuick.classList.toggle('on', boolState);
   }
 
   // 5c. Active room devices badge
@@ -239,10 +262,25 @@ function handleLiveEvent(type, data) {
       updateBreakerDom(data);
     }
     updateBreakerTilesSilently(data);
+    const dec = data?.reading?.decoded || {};
+    const onl = Boolean(data?.reading?.online);
+    const vEl = document.getElementById("hc-mains-voltage");
+    if (vEl && dec.voltage_v != null) vEl.textContent = onl ? `${Number(dec.voltage_v).toFixed(1)} V` : "Offline";
+    const pEl = document.getElementById("hc-mains-power");
+    if (pEl && dec.power_w != null) pEl.textContent = onl ? `${(Number(dec.power_w) / 1000).toFixed(2)} kW` : "-- kW";
+    const sEl = document.getElementById("hc-mains-state");
+    if (sEl) sEl.textContent = !onl ? "○ Offline" : (dec.has_alarm ? "⚠ FAULT" : (dec.switch_state ? "● ACTIVE" : "○ TRIPPED"));
+  } else if (type === "fleet_update" || type === "room_updated" || type === "home_updated" || type === "node_updated") {
+    if (currentView === "home-control" && typeof window.loadHomeControl === "function") window.loadHomeControl();
+    else if (currentView === "rooms-homes" && typeof window.loadRoomsAndHomes === "function") window.loadRoomsAndHomes();
+    else if (currentView === "scenes" && typeof window.loadScenes === "function") window.loadScenes();
   } else if (type === "breaker_serial_log") {
     if (currentView === "breaker") {
       handleIncomingSerialLog(data);
     }
+  } else if (type === "task_update") {
+    if (typeof window.refreshPendingTasksBadge === "function") window.refreshPendingTasksBadge();
+    if (currentView === "tasks" && typeof window.loadTasks === "function") window.loadTasks();
   }
 }
 

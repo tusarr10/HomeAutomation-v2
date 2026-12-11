@@ -61,32 +61,50 @@ type NodeRecord struct {
 }
 
 type RelayRecord struct {
-	ID             int     `json:"id"`
-	NodeID         string  `json:"node_id"`
-	NodeId         string  `json:"nodeId"`
-	NodeName       string  `json:"node_name"`
-	NodeOnline     bool    `json:"node_online"`
-	NodeIP         string  `json:"node_ip"`
-	HomeID         *int    `json:"home_id"`
-	HomeName       string  `json:"home_name"`
-	ChannelID      int     `json:"channel_id"`
-	IdChannel      int     `json:"id_channel"`
-	Pin            int     `json:"pin"`
-	Name           string  `json:"name"`
-	Room           string  `json:"room"`
-	Function       string  `json:"function"`
-	ActiveLow      int     `json:"active_low"`
-	InitialMode    int     `json:"initial_mode"`
-	Enabled        int     `json:"enabled"`
-	CurrentState   int     `json:"current_state"`
-	State          int     `json:"state"`
-	RequestedState int     `json:"requested_state"`
-	IsSyncing      int     `json:"is_syncing"`
-	LastChangedAt  string  `json:"last_changed_at"`
-	Icon           string  `json:"icon"`
-	PinMode        string  `json:"pin_mode"`
-	PosX           *int    `json:"pos_x"`
-	PosY           *int    `json:"pos_y"`
+	ID               int     `json:"id"`
+	NodeID           string  `json:"node_id"`
+	NodeId           string  `json:"nodeId"`
+	NodeName         string  `json:"node_name"`
+	NodeOnline       bool    `json:"node_online"`
+	NodeIP           string  `json:"node_ip"`
+	HomeID           *int    `json:"home_id"`
+	HomeName         string  `json:"home_name"`
+	ChannelID        int     `json:"channel_id"`
+	IdChannel        int     `json:"id_channel"`
+	Pin              int     `json:"pin"`
+	Name             string  `json:"name"`
+	Room             string  `json:"room"`
+	Function         string  `json:"function"`
+	ActiveLow        int     `json:"active_low"`
+	InitialMode      int     `json:"initial_mode"`
+	Enabled          int     `json:"enabled"`
+	CurrentState     int     `json:"current_state"`
+	State            int     `json:"state"`
+	RequestedState   int     `json:"requested_state"`
+	IsSyncing        int     `json:"is_syncing"`
+	LastChangedAt    string  `json:"last_changed_at"`
+	Icon             string  `json:"icon"`
+	PinMode          string  `json:"pin_mode"`
+	SensorType       string  `json:"sensor_type,omitempty"`
+	SensorUnit       string  `json:"sensor_unit,omitempty"`
+	SensorConfigJSON string  `json:"sensor_config_json,omitempty"`
+	PosX             *int    `json:"pos_x"`
+	PosY             *int    `json:"pos_y"`
+}
+
+type RelayAdvancedUpdate struct {
+	Name             *string `json:"name"`
+	Pin              *int    `json:"pin"`
+	ActiveLow        *bool   `json:"active_low"`
+	InitialMode      *int    `json:"initial_mode"`
+	Enabled          *bool   `json:"enabled"`
+	Icon             *string `json:"icon"`
+	Room             *string `json:"room"`
+	Function         *string `json:"function"`
+	PinMode          *string `json:"pin_mode"`
+	SensorType       *string `json:"sensor_type"`
+	SensorUnit       *string `json:"sensor_unit"`
+	SensorConfigJSON *string `json:"sensor_config_json"`
 }
 
 type SensorRecord struct {
@@ -500,11 +518,55 @@ func (db *DB) GetAllRelays() ([]RelayRecord, error) {
 	return relays, nil
 }
 
-func (db *DB) UpsertRelay(r *RelayRecord) error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-
+func (db *DB) upsertRelayUnlocked(r *RelayRecord, overwriteMeta bool) error {
 	nowStr := time.Now().UTC().Format(time.RFC3339)
+	icon := r.Icon
+	if icon == "" {
+		icon = "light"
+	}
+	pinMode := r.PinMode
+	if pinMode == "" {
+		pinMode = "RELAY_OUTPUT"
+	}
+	room := r.Room
+	if room == "" {
+		room = "General"
+	}
+	fn := r.Function
+	if fn == "" {
+		fn = "Relay"
+	}
+
+	if overwriteMeta {
+		_, err := db.Exec(`
+			INSERT INTO relays (
+				node_id, channel_id, pin, name, room, function, active_low,
+				initial_mode, enabled, current_state, requested_state, is_syncing,
+				last_changed_at, icon, pin_mode
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(node_id, channel_id) DO UPDATE SET
+				pin = CASE WHEN excluded.pin > 0 THEN excluded.pin ELSE relays.pin END,
+				name = CASE WHEN excluded.name IS NOT NULL AND excluded.name != '' THEN excluded.name ELSE relays.name END,
+				room = CASE
+					WHEN relays.room IS NULL OR relays.room = '' OR LOWER(relays.room) IN ('general', 'unassigned')
+					THEN COALESCE(NULLIF(excluded.room, ''), relays.room)
+					ELSE relays.room
+				END,
+				function = CASE WHEN excluded.function IS NOT NULL AND excluded.function != '' THEN excluded.function ELSE relays.function END,
+				active_low = excluded.active_low,
+				initial_mode = excluded.initial_mode,
+				enabled = excluded.enabled,
+				current_state = excluded.current_state,
+				requested_state = excluded.requested_state,
+				is_syncing = excluded.is_syncing,
+				last_changed_at = excluded.last_changed_at
+		`,
+			r.NodeID, r.ChannelID, r.Pin, r.Name, room, fn, r.ActiveLow,
+			r.InitialMode, r.Enabled, r.CurrentState, r.RequestedState, r.IsSyncing,
+			nowStr, icon, pinMode,
+		)
+		return err
+	}
 
 	_, err := db.Exec(`
 		INSERT INTO relays (
@@ -513,21 +575,27 @@ func (db *DB) UpsertRelay(r *RelayRecord) error {
 			last_changed_at, icon, pin_mode
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(node_id, channel_id) DO UPDATE SET
-			pin = excluded.pin,
+			pin = CASE WHEN excluded.pin > 0 THEN excluded.pin ELSE relays.pin END,
 			name = CASE WHEN relays.name IS NULL OR relays.name = '' THEN excluded.name ELSE relays.name END,
 			current_state = excluded.current_state,
 			requested_state = excluded.requested_state,
 			is_syncing = excluded.is_syncing,
 			last_changed_at = excluded.last_changed_at
 	`,
-		r.NodeID, r.ChannelID, r.Pin, r.Name, r.Room, r.Function, r.ActiveLow,
+		r.NodeID, r.ChannelID, r.Pin, r.Name, room, fn, r.ActiveLow,
 		r.InitialMode, r.Enabled, r.CurrentState, r.RequestedState, r.IsSyncing,
-		nowStr, r.Icon, r.PinMode,
+		nowStr, icon, pinMode,
 	)
 	return err
 }
 
-func (db *DB) SyncNodeRelays(nodeID string, channels []RelayRecord) error {
+func (db *DB) UpsertRelay(r *RelayRecord) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.upsertRelayUnlocked(r, false)
+}
+
+func (db *DB) syncNodeRelaysInternal(nodeID string, channels []RelayRecord, overwriteMeta bool) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
@@ -549,29 +617,173 @@ func (db *DB) SyncNodeRelays(nodeID string, channels []RelayRecord) error {
 		_, _ = db.Exec(query, args...)
 	}
 
-	// Upsert active relays
+	for i := range channels {
+		if err := db.upsertRelayUnlocked(&channels[i], overwriteMeta); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (db *DB) SyncNodeRelays(nodeID string, channels []RelayRecord) error {
+	return db.syncNodeRelaysInternal(nodeID, channels, false)
+}
+
+func (db *DB) SyncNodeRelaysFromHardware(nodeID string, channels []RelayRecord) error {
+	return db.syncNodeRelaysInternal(nodeID, channels, true)
+}
+
+func (db *DB) GetRelay(nodeID string, channelID int) (*RelayRecord, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	row := db.QueryRow(`
+		SELECT r.id, r.node_id, COALESCE(n.name, r.node_id), COALESCE(n.is_online, 0), COALESCE(n.ip_address, ''),
+		       r.channel_id, r.pin, r.name, r.room, r.function, r.active_low,
+		       r.initial_mode, r.enabled, r.current_state, r.requested_state, r.is_syncing,
+		       r.last_changed_at, r.icon, r.pin_mode, COALESCE(r.sensor_type, ''), COALESCE(r.sensor_unit, ''), COALESCE(r.sensor_config_json, '{}')
+		FROM relays r
+		LEFT JOIN nodes n ON n.node_id = r.node_id
+		WHERE r.node_id = ? AND r.channel_id = ?
+	`, nodeID, channelID)
+
+	var r RelayRecord
+	var nodeName, nodeIP, rName, room, fn, lastChanged, icon, pinMode, sType, sUnit, sCfg sql.NullString
+	var nodeOnline sql.NullInt64
+	if err := row.Scan(
+		&r.ID, &r.NodeID, &nodeName, &nodeOnline, &nodeIP,
+		&r.ChannelID, &r.Pin, &rName, &room, &fn, &r.ActiveLow,
+		&r.InitialMode, &r.Enabled, &r.CurrentState, &r.RequestedState, &r.IsSyncing,
+		&lastChanged, &icon, &pinMode, &sType, &sUnit, &sCfg,
+	); err != nil {
+		return nil, err
+	}
+	r.NodeId = r.NodeID
+	r.IdChannel = r.ChannelID
+	r.State = r.CurrentState
+	r.NodeName = nodeName.String
+	r.NodeOnline = nodeOnline.Valid && nodeOnline.Int64 == 1
+	r.NodeIP = nodeIP.String
+	r.Name = rName.String
+	r.Room = room.String
+	r.Function = fn.String
+	r.LastChangedAt = lastChanged.String
+	r.Icon = icon.String
+	r.PinMode = pinMode.String
+	r.SensorType = sType.String
+	r.SensorUnit = sUnit.String
+	r.SensorConfigJSON = sCfg.String
+	return &r, nil
+}
+
+func (db *DB) UpdateRelayAdvancedConfig(nodeID string, channelID int, upd RelayAdvancedUpdate) (*RelayRecord, error) {
+	db.mu.Lock()
+	var exists int
+	_ = db.QueryRow("SELECT COUNT(*) FROM relays WHERE node_id = ? AND channel_id = ?", nodeID, channelID).Scan(&exists)
+
 	nowStr := time.Now().UTC().Format(time.RFC3339)
-	for _, r := range channels {
-		_, _ = db.Exec(`
+	if exists == 0 {
+		name := fmt.Sprintf("Channel %d", channelID)
+		if upd.Name != nil && strings.TrimSpace(*upd.Name) != "" {
+			name = strings.TrimSpace(*upd.Name)
+		}
+		pin := 0
+		if upd.Pin != nil {
+			pin = *upd.Pin
+		}
+		activeLow := 1
+		if upd.ActiveLow != nil && !*upd.ActiveLow {
+			activeLow = 0
+		}
+		initMode := 0
+		if upd.InitialMode != nil {
+			initMode = *upd.InitialMode
+		}
+		enabled := 1
+		if upd.Enabled != nil && !*upd.Enabled {
+			enabled = 0
+		}
+		room := "General"
+		if upd.Room != nil && strings.TrimSpace(*upd.Room) != "" {
+			room = strings.TrimSpace(*upd.Room)
+		}
+		fn := "Relay"
+		if upd.Function != nil && strings.TrimSpace(*upd.Function) != "" {
+			fn = strings.TrimSpace(*upd.Function)
+		}
+		icon := "light"
+		if upd.Icon != nil && strings.TrimSpace(*upd.Icon) != "" {
+			icon = strings.TrimSpace(*upd.Icon)
+		}
+		pinMode := "RELAY_OUTPUT"
+		if upd.PinMode != nil && strings.TrimSpace(*upd.PinMode) != "" {
+			pinMode = strings.TrimSpace(*upd.PinMode)
+		}
+		var sType, sUnit, sCfg interface{}
+		if upd.SensorType != nil {
+			sType = *upd.SensorType
+		}
+		if upd.SensorUnit != nil {
+			sUnit = *upd.SensorUnit
+		}
+		if upd.SensorConfigJSON != nil {
+			sCfg = *upd.SensorConfigJSON
+		} else {
+			sCfg = "{}"
+		}
+		_, err := db.Exec(`
 			INSERT INTO relays (
 				node_id, channel_id, pin, name, room, function, active_low,
 				initial_mode, enabled, current_state, requested_state, is_syncing,
-				last_changed_at, icon, pin_mode
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(node_id, channel_id) DO UPDATE SET
-				pin = excluded.pin,
-				name = CASE WHEN relays.name IS NULL OR relays.name = '' THEN excluded.name ELSE relays.name END,
-				current_state = excluded.current_state,
-				requested_state = excluded.requested_state,
-				is_syncing = excluded.is_syncing,
-				last_changed_at = excluded.last_changed_at
-		`,
-			r.NodeID, r.ChannelID, r.Pin, r.Name, r.Room, r.Function, r.ActiveLow,
-			r.InitialMode, r.Enabled, r.CurrentState, r.RequestedState, r.IsSyncing,
-			nowStr, r.Icon, r.PinMode,
-		)
+				last_changed_at, icon, pin_mode, sensor_type, sensor_unit, sensor_config_json
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?)
+		`, nodeID, channelID, pin, name, room, fn, activeLow, initMode, enabled, nowStr, icon, pinMode, sType, sUnit, sCfg)
+		db.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return db.GetRelay(nodeID, channelID)
 	}
-	return nil
+
+	var activeLowInt *int
+	if upd.ActiveLow != nil {
+		v := 0
+		if *upd.ActiveLow {
+			v = 1
+		}
+		activeLowInt = &v
+	}
+	var enabledInt *int
+	if upd.Enabled != nil {
+		v := 0
+		if *upd.Enabled {
+			v = 1
+		}
+		enabledInt = &v
+	}
+
+	_, err := db.Exec(`
+		UPDATE relays
+		SET name = COALESCE(NULLIF(?, ''), name),
+		    pin = COALESCE(?, pin),
+		    active_low = COALESCE(?, active_low),
+		    initial_mode = COALESCE(?, initial_mode),
+		    enabled = COALESCE(?, enabled),
+		    icon = COALESCE(NULLIF(?, ''), icon),
+		    room = COALESCE(NULLIF(?, ''), room),
+		    function = COALESCE(NULLIF(?, ''), function),
+		    pin_mode = COALESCE(NULLIF(?, ''), pin_mode),
+		    sensor_type = COALESCE(?, sensor_type),
+		    sensor_unit = COALESCE(?, sensor_unit),
+		    sensor_config_json = COALESCE(?, sensor_config_json),
+		    last_changed_at = ?
+		WHERE node_id = ? AND channel_id = ?
+	`, upd.Name, upd.Pin, activeLowInt, upd.InitialMode, enabledInt, upd.Icon, upd.Room, upd.Function, upd.PinMode, upd.SensorType, upd.SensorUnit, upd.SensorConfigJSON, nowStr, nodeID, channelID)
+	db.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return db.GetRelay(nodeID, channelID)
 }
 
 func (db *DB) DeleteRelay(nodeID string, channelID int) error {
@@ -988,6 +1200,43 @@ func (db *DB) UpdateRoomLayout(roomID int, layoutJSON, remotesJSON string) error
 		WHERE id = ?
 	`, layoutJSON, remotesJSON, nowEpoch, roomID)
 	return err
+}
+
+func (db *DB) MergeRoomLayout(roomID int, patch map[string]any, remotesJSON string) (string, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	var existingStr sql.NullString
+	err := db.QueryRow("SELECT layout_json FROM rooms WHERE id = ?", roomID).Scan(&existingStr)
+	if err != nil {
+		return "", err
+	}
+
+	merged := make(map[string]any)
+	if existingStr.Valid && strings.TrimSpace(existingStr.String) != "" && strings.TrimSpace(existingStr.String) != "null" {
+		_ = json.Unmarshal([]byte(existingStr.String), &merged)
+	}
+	for k, v := range patch {
+		if v == nil {
+			continue
+		}
+		merged[k] = v
+	}
+
+	outBytes, err := json.Marshal(merged)
+	if err != nil {
+		return "", err
+	}
+	layoutOut := string(outBytes)
+	nowEpoch := float64(time.Now().Unix())
+	_, err = db.Exec(`
+		UPDATE rooms
+		SET layout_json = ?,
+		    remotes_json = COALESCE(NULLIF(?, ''), remotes_json),
+		    updated_at = ?
+		WHERE id = ?
+	`, layoutOut, remotesJSON, nowEpoch, roomID)
+	return layoutOut, err
 }
 
 func (db *DB) AssignNodeToRoom(nodeID string, homeID, roomID int, targetRoom string, isCommon bool) (*NodeRecord, error) {
@@ -1459,6 +1708,52 @@ func (db *DB) ToggleAutomation(id int, enabled int) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	_, err := db.Exec("UPDATE automations SET enabled = ? WHERE id = ?", enabled, id)
+	return err
+}
+
+func (db *DB) GetAutomationByID(id int) (*AutomationRecord, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	row := db.QueryRow(`
+		SELECT id, name, description, trigger_type, condition_logic, conditions_json, actions_json,
+		       execution_count, enabled, created_at
+		FROM automations WHERE id = ?
+	`, id)
+
+	var a AutomationRecord
+	var name, desc, trType, condLogic, condJSON, actJSON, cAt sql.NullString
+	var exCount, enabled sql.NullInt64
+	if err := row.Scan(
+		&a.ID, &name, &desc, &trType, &condLogic,
+		&condJSON, &actJSON, &exCount, &enabled, &cAt,
+	); err != nil {
+		return nil, err
+	}
+	a.Name = name.String
+	a.Description = desc.String
+	a.TriggerType = trType.String
+	a.ConditionLogic = condLogic.String
+	a.ConditionsJSON = condJSON.String
+	a.ActionsJSON = actJSON.String
+	a.ExecutionCount = int(exCount.Int64)
+	a.Enabled = int(enabled.Int64)
+	a.CreatedAt = cAt.String
+	a.Conditions = make([]any, 0)
+	if condJSON.Valid && condJSON.String != "" {
+		_ = json.Unmarshal([]byte(condJSON.String), &a.Conditions)
+	}
+	a.Actions = make([]any, 0)
+	if actJSON.Valid && actJSON.String != "" {
+		_ = json.Unmarshal([]byte(actJSON.String), &a.Actions)
+	}
+	return &a, nil
+}
+
+func (db *DB) IncrementAutomationExecution(id int) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	_, err := db.Exec("UPDATE automations SET execution_count = execution_count + 1 WHERE id = ?", id)
 	return err
 }
 
@@ -2697,6 +2992,71 @@ func (db *DB) GetFirmware(id int64) (*FirmwareRecord, error) {
 	return &f, nil
 }
 
+func parseFirmwareSemver(v string) [3]int {
+	clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(v)), "v")
+	if idx := strings.IndexByte(clean, '-'); idx >= 0 {
+		clean = clean[:idx]
+	}
+	parts := strings.Split(clean, ".")
+	var out [3]int
+	for i := 0; i < 3 && i < len(parts); i++ {
+		out[i], _ = strconv.Atoi(parts[i])
+	}
+	return out
+}
+
+func (db *DB) updateLatestFirmwareFlagsLocked() {
+	rows, err := db.Query("SELECT id, version, COALESCE(hardware_type, 'ESP8266') FROM firmware")
+	if err != nil {
+		return
+	}
+	type fwLite struct {
+		id  int64
+		ver [3]int
+		hw  string
+	}
+	var all []fwLite
+	for rows.Next() {
+		var item fwLite
+		var vStr string
+		if err := rows.Scan(&item.id, &vStr, &item.hw); err == nil {
+			item.ver = parseFirmwareSemver(vStr)
+			all = append(all, item)
+		}
+	}
+	rows.Close()
+
+	bestByHw := make(map[string]fwLite)
+	for _, it := range all {
+		best, exists := bestByHw[it.hw]
+		if !exists {
+			bestByHw[it.hw] = it
+			continue
+		}
+		newer := false
+		for i := 0; i < 3; i++ {
+			if it.ver[i] != best.ver[i] {
+				newer = it.ver[i] > best.ver[i]
+				break
+			}
+			if i == 2 && it.id > best.id {
+				newer = true
+			}
+		}
+		if newer {
+			bestByHw[it.hw] = it
+		}
+	}
+
+	for _, it := range all {
+		latest := 0
+		if bestByHw[it.hw].id == it.id {
+			latest = 1
+		}
+		_, _ = db.Exec("UPDATE firmware SET is_latest = ? WHERE id = ?", latest, it.id)
+	}
+}
+
 func (db *DB) AddFirmware(f FirmwareRecord) (int64, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -2712,7 +3072,9 @@ func (db *DB) AddFirmware(f FirmwareRecord) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	id, _ := res.LastInsertId()
+	db.updateLatestFirmwareFlagsLocked()
+	return id, nil
 }
 
 func (db *DB) DeleteFirmware(id int64) error {
@@ -2895,4 +3257,241 @@ func (db *DB) UpdateOtaHistory(id int64, status string, durationMs int64, detail
 
 	_, err := db.Exec(query, args...)
 	return err
+}
+
+// ------------------- Scheduled Pending Tasks & Retries -------------------
+
+type ScheduledTaskRecord struct {
+	ID            int64  `json:"id"`
+	Title         string `json:"title"`
+	SourceType    string `json:"source_type"`
+	SourceID      int    `json:"source_id"`
+	NodeID        string `json:"node_id"`
+	ChannelID     int    `json:"channel_id"`
+	TargetState   bool   `json:"target_state"`
+	ExecuteAt     int64  `json:"execute_at"`
+	DelaySeconds  int    `json:"delay_seconds"`
+	Attempt       int    `json:"attempt"`
+	MaxAttempts   int    `json:"max_attempts"`
+	RetryDelaySec int    `json:"retry_delay_sec"`
+	Status        string `json:"status"`
+	LastError     string `json:"last_error"`
+	NotifyOnFail  bool   `json:"notify_on_fail"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedAt     string `json:"updated_at"`
+	CompletedAt   string `json:"completed_at,omitempty"`
+}
+
+func scanScheduledTaskRow(scanner interface{ Scan(...any) error }) (*ScheduledTaskRecord, error) {
+	var t ScheduledTaskRecord
+	var tgt, notify int
+	var title, srcType, lastErr, cAt, uAt, compAt sql.NullString
+	err := scanner.Scan(
+		&t.ID, &title, &srcType, &t.SourceID, &t.NodeID, &t.ChannelID, &tgt,
+		&t.ExecuteAt, &t.DelaySeconds, &t.Attempt, &t.MaxAttempts, &t.RetryDelaySec,
+		&t.Status, &lastErr, &notify, &cAt, &uAt, &compAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	t.Title = title.String
+	t.SourceType = srcType.String
+	t.TargetState = tgt > 0
+	t.LastError = lastErr.String
+	t.NotifyOnFail = notify > 0
+	t.CreatedAt = cAt.String
+	t.UpdatedAt = uAt.String
+	t.CompletedAt = compAt.String
+	return &t, nil
+}
+
+func (db *DB) CreateScheduledTask(t *ScheduledTaskRecord) (int64, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	if t.CreatedAt == "" {
+		t.CreatedAt = nowStr
+	}
+	if t.UpdatedAt == "" {
+		t.UpdatedAt = nowStr
+	}
+	if t.SourceType == "" {
+		t.SourceType = "MANUAL"
+	}
+	if t.MaxAttempts <= 0 {
+		t.MaxAttempts = 2
+	}
+	if t.RetryDelaySec <= 0 {
+		t.RetryDelaySec = 15
+	}
+	if t.Status == "" {
+		t.Status = "PENDING"
+	}
+	tgt := 0
+	if t.TargetState {
+		tgt = 1
+	}
+	notify := 0
+	if t.NotifyOnFail {
+		notify = 1
+	}
+
+	res, err := db.Exec(`
+		INSERT INTO scheduled_tasks (
+			title, source_type, source_id, node_id, channel_id, target_state,
+			execute_at, delay_seconds, attempt, max_attempts, retry_delay_sec,
+			status, last_error, notify_on_fail, created_at, updated_at, completed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+	`, t.Title, t.SourceType, t.SourceID, t.NodeID, t.ChannelID, tgt,
+		t.ExecuteAt, t.DelaySeconds, t.Attempt, t.MaxAttempts, t.RetryDelaySec,
+		t.Status, t.LastError, notify, t.CreatedAt, t.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err == nil {
+		t.ID = id
+	}
+	return id, err
+}
+
+func (db *DB) GetScheduledTasks(limit int) ([]ScheduledTaskRecord, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := db.Query(`
+		SELECT id, title, source_type, source_id, node_id, channel_id, target_state,
+		       execute_at, delay_seconds, attempt, max_attempts, retry_delay_sec,
+		       status, last_error, notify_on_fail, created_at, updated_at, completed_at
+		FROM scheduled_tasks
+		ORDER BY
+			CASE WHEN status IN ('PENDING', 'RETRYING') THEN 0 ELSE 1 END ASC,
+			CASE WHEN status IN ('PENDING', 'RETRYING') THEN execute_at ELSE -id END ASC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	list := make([]ScheduledTaskRecord, 0)
+	for rows.Next() {
+		if rec, scanErr := scanScheduledTaskRow(rows); scanErr == nil {
+			list = append(list, *rec)
+		}
+	}
+	return list, nil
+}
+
+func (db *DB) GetScheduledTaskByID(id int64) (*ScheduledTaskRecord, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	row := db.QueryRow(`
+		SELECT id, title, source_type, source_id, node_id, channel_id, target_state,
+		       execute_at, delay_seconds, attempt, max_attempts, retry_delay_sec,
+		       status, last_error, notify_on_fail, created_at, updated_at, completed_at
+		FROM scheduled_tasks WHERE id = ?
+	`, id)
+	return scanScheduledTaskRow(row)
+}
+
+func (db *DB) GetDueScheduledTasks(nowUnix int64) ([]ScheduledTaskRecord, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	rows, err := db.Query(`
+		SELECT id, title, source_type, source_id, node_id, channel_id, target_state,
+		       execute_at, delay_seconds, attempt, max_attempts, retry_delay_sec,
+		       status, last_error, notify_on_fail, created_at, updated_at, completed_at
+		FROM scheduled_tasks
+		WHERE status IN ('PENDING', 'RETRYING') AND execute_at <= ?
+		ORDER BY execute_at ASC, id ASC
+		LIMIT 30
+	`, nowUnix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	list := make([]ScheduledTaskRecord, 0)
+	for rows.Next() {
+		if rec, scanErr := scanScheduledTaskRow(rows); scanErr == nil {
+			list = append(list, *rec)
+		}
+	}
+	return list, nil
+}
+
+func (db *DB) FindActiveTaskForTarget(sourceType string, sourceID int, nodeID string, channelID int, targetState bool) (*ScheduledTaskRecord, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	tgt := 0
+	if targetState {
+		tgt = 1
+	}
+	row := db.QueryRow(`
+		SELECT id, title, source_type, source_id, node_id, channel_id, target_state,
+		       execute_at, delay_seconds, attempt, max_attempts, retry_delay_sec,
+		       status, last_error, notify_on_fail, created_at, updated_at, completed_at
+		FROM scheduled_tasks
+		WHERE status IN ('PENDING', 'RETRYING')
+		  AND source_type = ? AND source_id = ? AND node_id = ? AND channel_id = ? AND target_state = ?
+		LIMIT 1
+	`, sourceType, sourceID, nodeID, channelID, tgt)
+	return scanScheduledTaskRow(row)
+}
+
+func (db *DB) UpdateScheduledTask(t *ScheduledTaskRecord) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	t.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	_, err := db.Exec(`
+		UPDATE scheduled_tasks
+		SET status = ?, attempt = ?, execute_at = ?, last_error = ?, updated_at = ?, completed_at = ?
+		WHERE id = ?
+	`, t.Status, t.Attempt, t.ExecuteAt, t.LastError, t.UpdatedAt, t.CompletedAt, t.ID)
+	return err
+}
+
+func (db *DB) DeleteScheduledTask(id int64) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	_, err := db.Exec("DELETE FROM scheduled_tasks WHERE id = ?", id)
+	return err
+}
+
+func (db *DB) ClearFinishedScheduledTasks() (int64, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	res, err := db.Exec("DELETE FROM scheduled_tasks WHERE status NOT IN ('PENDING', 'RETRYING')")
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (db *DB) PruneOldScheduledTasks(keepFinished int) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if keepFinished <= 0 {
+		keepFinished = 60
+	}
+	_, _ = db.Exec(`
+		DELETE FROM scheduled_tasks
+		WHERE status NOT IN ('PENDING', 'RETRYING')
+		  AND id NOT IN (
+			SELECT id FROM scheduled_tasks
+			WHERE status NOT IN ('PENDING', 'RETRYING')
+			ORDER BY id DESC LIMIT ?
+		  )
+	`, keepFinished)
 }

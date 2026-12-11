@@ -121,6 +121,7 @@ data class RoomModel(
     val icon: String? = null,
     @SerialName("nodes_count") val nodesCount: Int = 0,
     @SerialName("relays_count") val relaysCount: Int = 0,
+    @SerialName("layout_json") val layoutJson: String? = null,
     @Serializable(with = FlexibleStringSerializer::class)
     @SerialName("created_at") val createdAt: String? = null
 )
@@ -193,7 +194,11 @@ data class RelayModel(
     @SerialName("current_state") val currentState: Int = 0,
     @Serializable(with = FlexibleBooleanSerializer::class)
     @SerialName("node_online") val nodeOnline: Boolean = false,
-    @SerialName("node_ip") val nodeIp: String? = null
+    @SerialName("node_ip") val nodeIp: String? = null,
+    val icon: String? = null,
+    @SerialName("pin_mode") val pinMode: String? = null,
+    @SerialName("pos_x") val posX: Double? = null,
+    @SerialName("pos_y") val posY: Double? = null
 ) {
     val resolvedNodeId: String get() = nodeId.ifBlank { nodeIdSnake }
     val resolvedChannelId: Int get() = if (channelId > 0) channelId else channelIdSnake
@@ -592,3 +597,60 @@ data class UnreadCountResponse(
 ) {
     val resolvedCount: Int get() = if (unreadCount > 0) unreadCount else if (unread > 0) unread else count
 }
+
+@Serializable
+data class ScheduledTaskModel(
+    val id: Long = 0,
+    val title: String = "",
+    @SerialName("source_type") val sourceType: String = "TIMER",
+    @SerialName("source_id") val sourceId: Int = 0,
+    @SerialName("node_id") val nodeId: String = "",
+    @SerialName("channel_id") val channelId: Int = 1,
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("target_state") val targetState: Boolean = false,
+    @SerialName("execute_at") val executeAt: Long = 0,
+    @SerialName("delay_seconds") val delaySeconds: Int = 0,
+    val attempt: Int = 0,
+    @SerialName("max_attempts") val maxAttempts: Int = 2,
+    @SerialName("retry_delay_sec") val retryDelaySec: Int = 15,
+    val status: String = "PENDING",
+    @SerialName("last_error") val lastError: String = "",
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("notify_on_fail") val notifyOnFail: Boolean = true,
+    @SerialName("created_at") val createdAt: String = "",
+    @SerialName("updated_at") val updatedAt: String = "",
+    @SerialName("completed_at") val completedAt: String? = null
+)
+
+@Serializable
+data class TasksListResponse(
+    val success: Boolean = false,
+    val tasks: List<ScheduledTaskModel> = emptyList(),
+    val nowEpoch: Long = 0,
+    @SerialName("pending_count") val pendingCount: Int = 0,
+    @SerialName("retrying_count") val retryingCount: Int = 0,
+    @SerialName("failed_count") val failedCount: Int = 0,
+    @SerialName("completed_count") val completedCount: Int = 0
+)
+
+@Serializable
+data class CreateScheduledTaskRequest(
+    val title: String = "",
+    @SerialName("source_type") val sourceType: String = "TIMER",
+    @SerialName("node_id") val nodeId: String,
+    @SerialName("channel_id") val channelId: Int,
+    val state: Boolean,
+    @SerialName("delay_seconds") val delaySeconds: Int = 0,
+    @SerialName("execute_at_time") val executeAtTime: String = "",
+    @SerialName("max_attempts") val maxAttempts: Int = 2,
+    @SerialName("retry_delay_sec") val retryDelaySec: Int = 15,
+    @SerialName("notify_on_fail") val notifyOnFail: Boolean = true
+)
+
+@Serializable
+data class CreateTaskResponse(
+    val success: Boolean = false,
+    val task: ScheduledTaskModel? = null,
+    val message: String? = null,
+    val error: String? = null
+)

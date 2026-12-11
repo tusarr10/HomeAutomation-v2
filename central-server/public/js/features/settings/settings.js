@@ -132,21 +132,21 @@ function renderActiveSettingsPanel(data) {
       <div class="settings-tab-panel">
         <div class="settings-card">
           <div class="settings-card-header">
-            <div class="settings-card-title">⚡ Tuya LAN Bridge & Smart Circuit Breaker</div>
-            <div class="settings-card-desc">Local LAN microservice integration for smart circuit breaker energy monitoring & safety trips.</div>
+            <div class="settings-card-title">⚡ Tuya Direct LAN Socket &amp; Smart Circuit Breaker</div>
+            <div class="settings-card-desc">Native Node.js Tuya Protocol v3.5 LAN socket (TCP 6668) for smart circuit breaker monitoring &amp; safety trips.</div>
           </div>
 
           <div class="settings-grid-2col">
             <div class="settings-field-group">
-              <label class="settings-field-label">Tuya Local Microservice URL</label>
-              <input type="text" id="tuya-portal-host" class="settings-input" value="${escapeHtml(t.portal_host || '127.0.0.1')}">
-              <span class="settings-field-hint">Host IP of the Python LAN poller portal</span>
+              <label class="settings-field-label">Transport Protocol</label>
+              <input type="text" class="settings-input" value="Direct Tuya v3.5 LAN Socket (TCP 6668)" readonly style="opacity: 0.75;">
+              <span class="settings-field-hint">Native Node.js encrypted AES-GCM connection (no external portal)</span>
             </div>
 
             <div class="settings-field-group">
-              <label class="settings-field-label">Microservice Port</label>
-              <input type="number" id="tuya-portal-port" class="settings-input" value="${t.portal_port || 8085}">
-              <span class="settings-field-hint">Default local gateway port is 8085</span>
+              <label class="settings-field-label">Active Breaker LAN IP</label>
+              <input type="text" class="settings-input" value="${escapeHtml(t.device_ip || '192.168.1.25')}" readonly style="opacity: 0.75;">
+              <span class="settings-field-hint">Manage active breaker IP &amp; Local Key in the Smart Breaker tab</span>
             </div>
 
             <div class="settings-field-group">
@@ -381,8 +381,6 @@ async function saveMqttSettings() {
 }
 
 async function saveTuyaSettings() {
-  const portal_host = document.getElementById("tuya-portal-host").value.trim();
-  const portal_port = Number(document.getElementById("tuya-portal-port").value);
   const poll_interval_ms = Number(document.getElementById("tuya-poll-interval").value);
   const voltage_limit = Number(document.getElementById("tuya-v-limit").value);
   const current_limit = Number(document.getElementById("tuya-c-limit").value);
@@ -392,7 +390,7 @@ async function saveTuyaSettings() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        tuya: { portal_host, portal_port, poll_interval_ms, voltage_limit, current_limit }
+        tuya: { poll_interval_ms, voltage_limit, current_limit }
       })
     });
     const data = await res.json();
@@ -406,7 +404,9 @@ async function testTuyaBreakerConnection() {
   try {
     const res = await fetchWithAuth(`${API_BASE}/breaker/status`);
     const data = await res.json();
-    alert(`Tuya Breaker LAN Status: ${data.status || 'Online'} (Voltage: ${data.telemetry?.voltage || 256}V, Current: ${data.telemetry?.current || 2.23}A, Power: ${data.telemetry?.power || 491}W)`);
+    const dec = data.reading?.decoded || {};
+    const statusLabel = data.reading?.online ? 'Online' : 'Offline';
+    alert(`Tuya Breaker LAN Status: ${statusLabel} (Voltage: ${dec.voltage_v ?? 0}V, Current: ${dec.current_a ?? 0}A, Power: ${dec.power_w ?? 0}W, Leakage: ${dec.leakage_current_ma ?? 0}mA)`);
   } catch (err) {
     alert('Breaker query: ' + err.message);
   }

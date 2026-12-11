@@ -6,7 +6,7 @@ import { eventBus } from './event-bus.js';
 export const state = {
   authToken: (typeof localStorage !== 'undefined' ? localStorage.getItem('smarthome_token') : '') || '',
   currentUser: null,
-  currentView: 'overview',
+  currentView: 'home-control',
   ws: null,
   fleetData: {
     nodes: [],
