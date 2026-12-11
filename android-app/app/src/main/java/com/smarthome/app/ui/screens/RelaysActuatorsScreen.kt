@@ -275,7 +275,7 @@ fun RelaysActuatorsScreen(
                                 checked = relay.state,
                                 onCheckedChange = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    viewModel.toggleRelay(relay.nodeId, relay.channelId)
+                                    viewModel.toggleRelay(relay.resolvedNodeId, relay.resolvedChannelId)
                                 },
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = BgDark,

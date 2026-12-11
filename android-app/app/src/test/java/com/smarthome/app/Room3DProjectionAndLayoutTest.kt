@@ -141,5 +141,9 @@ class Room3DProjectionAndLayoutTest {
         assertEquals("bed_lamp.glb", RoomModelLibrary.resolveApplianceModel(RelayModel(name = "Bedside Lamp")).assetPath.substringAfterLast('/'))
         assertEquals("ceiling_light.glb", RoomModelLibrary.resolveApplianceModel(RelayModel(name = "PCF Relay 1", function = "Light")).assetPath.substringAfterLast('/'))
         assertEquals("wall_socket.glb", RoomModelLibrary.resolveApplianceModel(RelayModel(name = "PCF Relay 1", function = "Socket")).assetPath.substringAfterLast('/'))
+
+        val bulbRelay = RelayModel(nodeId = "n1", channelId = 11, name = "Bulb windows", function = "Light", icon = "bulb")
+        assertEquals("wall_bulb.glb", RoomModelLibrary.resolveRenderModel(bulbRelay, AppliancePlacement3D("n1", 11, 3.55f, 2.4f, 0.2f)).assetPath.substringAfterLast('/'))
+        assertEquals("ceiling_light.glb", RoomModelLibrary.resolveRenderModel(bulbRelay, AppliancePlacement3D("n1", 11, 2.5f, 2.4f, 2.0f)).assetPath.substringAfterLast('/'))
     }
 }

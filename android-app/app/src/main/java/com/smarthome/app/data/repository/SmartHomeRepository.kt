@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 class SmartHomeRepository(
     val networkClient: NetworkClient,
@@ -34,6 +36,10 @@ class SmartHomeRepository(
     private var hasLiveBootstrap = false
     @Volatile
     private var hasFullHierarchyLoaded = false
+
+    private data class RelayStateOverride(val desiredState: Boolean, val expiresAtMs: Long)
+    private val relayMutationEpoch = AtomicLong(0L)
+    private val pendingRelayOverrides = ConcurrentHashMap<String, RelayStateOverride>()
 
     val sseStreamManager = SseStreamManager(networkClient)
     private val alertTracker = PowerNodeAlertTracker(notificationManager)
@@ -293,6 +299,7 @@ class SmartHomeRepository(
 
     suspend fun refreshFullHierarchy() = withContext(Dispatchers.IO) {
         try {
+            val epochAtStart = relayMutationEpoch.get()
             coroutineScope {
                 val nodesDeferred = async { runCatching { networkClient.apiService.getNodesFull() }.getOrNull() }
                 val relaysDeferred = async { runCatching { networkClient.apiService.getRelaysFull() }.getOrNull() }
@@ -309,6 +316,7 @@ class SmartHomeRepository(
                 val fullHomes = if (homesResp?.isSuccessful == true) homesResp.body()?.homes else null
                 val fullRooms = if (roomsResp?.isSuccessful == true) roomsResp.body()?.rooms else null
 
+                val mutationInFlight = relayMutationEpoch.get() != epochAtStart
                 _bootstrapState.update { current ->
                     val targetRooms = fullRooms ?: current.rooms
                     val roomNameById = targetRooms.mapNotNull { r ->
@@ -343,11 +351,18 @@ class SmartHomeRepository(
                             val nid = fr.resolvedNodeId
                             val chId = fr.resolvedChannelId
                             val liveMatch = current.relays.find { it.resolvedNodeId == nid && it.resolvedChannelId == chId }
+                            val rawState = if (mutationInFlight && liveMatch != null) {
+                                liveMatch.state
+                            } else {
+                                liveMatch?.state ?: (fr.state || fr.currentState != 0)
+                            }
+                            val guardedState = effectiveRelayState(nid, chId, rawState)
                             fr.copy(
                                 nodeId = nid,
                                 channelId = chId,
                                 room = fr.room.trim().ifBlank { "General" },
-                                state = liveMatch?.state ?: (fr.state || fr.currentState != 0)
+                                state = guardedState,
+                                currentState = if (guardedState) 1 else 0
                             )
                         }
                     } else current.relays
@@ -374,10 +389,12 @@ class SmartHomeRepository(
     suspend fun refreshBootstrap(silent: Boolean = false) = withContext(Dispatchers.IO) {
         if (!silent) _isRefreshing.value = true
         try {
+            val epochAtStart = relayMutationEpoch.get()
             val response = networkClient.apiService.getBootstrap()
             if (response.isSuccessful && response.body() != null) {
                 consecutivePollFailures = 0
                 val data = response.body()!!
+                val mutationInFlight = relayMutationEpoch.get() != epochAtStart
                 _bootstrapState.update { current ->
                     // Preserve detailed breaker fields AND rich node/home/room metadata
                     val mergedBreaker = data.breaker.copy(
@@ -444,41 +461,58 @@ class SmartHomeRepository(
                     }
 
                     val normalizedBootstrapRelays = data.relays.map { dr ->
+                        val st = dr.state || dr.currentState != 0
                         dr.copy(
                             nodeId = dr.resolvedNodeId,
                             channelId = dr.resolvedChannelId,
-                            room = dr.room.trim().ifBlank { "General" }
+                            room = dr.room.trim().ifBlank { "General" },
+                            state = st,
+                            currentState = if (st) 1 else 0
                         )
                     }
 
                     // SQLite (/api/v1/relays) is authoritative for room & channel assignments once loaded;
-                    // bootstrap only updates live switch state so room relays never disappear/swap between polls.
+                    // bootstrap only updates live switch state, while never reverting in-flight/recent toggles.
                     val mergedRelays = if (hasFullHierarchyLoaded && current.relays.isNotEmpty()) {
                         val liveStateByKey = normalizedBootstrapRelays.associateBy(
                             { "${it.resolvedNodeId}_${it.resolvedChannelId}" },
                             { it.state }
                         )
                         val updatedExisting = current.relays.map { cur ->
-                            val key = "${cur.resolvedNodeId}_${cur.resolvedChannelId}"
-                            val liveState = liveStateByKey[key]
-                            if (liveState != null) cur.copy(state = liveState) else cur
+                            val nid = cur.resolvedNodeId
+                            val chId = cur.resolvedChannelId
+                            val key = "${nid}_${chId}"
+                            val incomingState = if (mutationInFlight) cur.state else (liveStateByKey[key] ?: cur.state)
+                            val resolvedState = effectiveRelayState(nid, chId, incomingState)
+                            cur.copy(state = resolvedState, currentState = if (resolvedState) 1 else 0)
                         }
                         val existingKeys = current.relays.map { "${it.resolvedNodeId}_${it.resolvedChannelId}" }.toSet()
                         val brandNew = normalizedBootstrapRelays.filter {
                             "${it.resolvedNodeId}_${it.resolvedChannelId}" !in existingKeys
+                        }.map { dr ->
+                            val st = effectiveRelayState(dr.resolvedNodeId, dr.resolvedChannelId, dr.state)
+                            dr.copy(state = st, currentState = if (st) 1 else 0)
                         }
                         updatedExisting + brandNew
                     } else {
                         normalizedBootstrapRelays.map { dr ->
+                            val nid = dr.resolvedNodeId
+                            val chId = dr.resolvedChannelId
                             val prev = current.relays.find {
-                                it.resolvedNodeId == dr.resolvedNodeId && it.resolvedChannelId == dr.resolvedChannelId
+                                it.resolvedNodeId == nid && it.resolvedChannelId == chId
                             }
+                            val baseState = if (mutationInFlight && prev != null) prev.state else dr.state
+                            val guardedState = effectiveRelayState(nid, chId, baseState)
                             if (prev != null) {
                                 dr.copy(
                                     room = dr.room.ifBlank { prev.room },
-                                    name = dr.name.ifBlank { prev.name }
+                                    name = dr.name.ifBlank { prev.name },
+                                    state = guardedState,
+                                    currentState = if (guardedState) 1 else 0
                                 )
-                            } else dr
+                            } else {
+                                dr.copy(state = guardedState, currentState = if (guardedState) 1 else 0)
+                            }
                         }
                     }
 
@@ -728,17 +762,24 @@ class SmartHomeRepository(
     }
 
     suspend fun setRelayExplicitState(nodeId: String, channelId: Int, targetState: Boolean) = withContext(Dispatchers.IO) {
+        val key = "$nodeId:$channelId"
+        recordRelayOverride(nodeId, channelId, targetState, ttlMs = 5500L)
         updateRelayStateInMemory(nodeId, channelId, targetState)
         try {
             val response = networkClient.apiService.toggleRelay(nodeId, channelId, RelayToggleRequest(targetState))
             if (response.isSuccessful && response.body() != null) {
                 val result = response.body()!!
+                recordRelayOverride(nodeId, channelId, result.state, ttlMs = 2800L)
                 updateRelayStateInMemory(nodeId, channelId, result.state)
             } else {
+                pendingRelayOverrides.remove(key)
+                relayMutationEpoch.incrementAndGet()
                 updateRelayStateInMemory(nodeId, channelId, !targetState)
             }
         } catch (e: Exception) {
             Log.e(tag, "Error setting relay state: ${e.message}")
+            pendingRelayOverrides.remove(key)
+            relayMutationEpoch.incrementAndGet()
             updateRelayStateInMemory(nodeId, channelId, !targetState)
         }
     }
@@ -1124,22 +1165,31 @@ class SmartHomeRepository(
     }
 
     suspend fun setAllRelays(state: Boolean) = withContext(Dispatchers.IO) {
+        _bootstrapState.value.relays.forEach {
+            recordRelayOverride(it.resolvedNodeId, it.resolvedChannelId, state, ttlMs = 5000L)
+        }
         _bootstrapState.update { current ->
-            val updated = current.relays.map { it.copy(state = state) }
+            val updated = current.relays.map { it.copy(state = state, currentState = if (state) 1 else 0) }
             current.copy(relays = updated)
         }
         try {
             networkClient.apiService.batchHomeRelays(BatchHomeRequest(homeId = 1, state = state))
         } catch (e: Exception) {
             Log.e(tag, "Error in setAllRelays: ${e.message}")
+            pendingRelayOverrides.clear()
             refreshBootstrap(silent = true)
         }
     }
 
     suspend fun batchRoomRelays(room: String, state: Boolean) = withContext(Dispatchers.IO) {
+        _bootstrapState.value.relays
+            .filter { it.room.equals(room, ignoreCase = true) }
+            .forEach { recordRelayOverride(it.resolvedNodeId, it.resolvedChannelId, state, ttlMs = 5000L) }
         _bootstrapState.update { current ->
             val updated = current.relays.map {
-                if (it.room.equals(room, ignoreCase = true)) it.copy(state = state) else it
+                if (it.room.equals(room, ignoreCase = true)) {
+                    it.copy(state = state, currentState = if (state) 1 else 0)
+                } else it
             }
             current.copy(relays = updated)
         }
@@ -1148,14 +1198,44 @@ class SmartHomeRepository(
             networkClient.apiService.batchRoomRelays(BatchRoomRequest(room = room, state = state))
         } catch (e: Exception) {
             Log.e(tag, "Error in batchRoomRelays: ${e.message}")
+            _bootstrapState.value.relays
+                .filter { it.room.equals(room, ignoreCase = true) }
+                .forEach { pendingRelayOverrides.remove("${it.resolvedNodeId}:${it.resolvedChannelId}") }
             refreshBootstrap(silent = true)
+        }
+    }
+
+    private fun recordRelayOverride(nodeId: String, channelId: Int, state: Boolean, ttlMs: Long = 5000L) {
+        relayMutationEpoch.incrementAndGet()
+        pendingRelayOverrides["$nodeId:$channelId"] = RelayStateOverride(
+            desiredState = state,
+            expiresAtMs = System.currentTimeMillis() + ttlMs
+        )
+    }
+
+    private fun effectiveRelayState(nodeId: String, channelId: Int, remoteState: Boolean): Boolean {
+        val key = "$nodeId:$channelId"
+        val ov = pendingRelayOverrides[key] ?: return remoteState
+        val now = System.currentTimeMillis()
+        return if (now < ov.expiresAtMs) {
+            ov.desiredState
+        } else {
+            pendingRelayOverrides.remove(key, ov)
+            remoteState
         }
     }
 
     private fun updateRelayStateInMemory(nodeId: String, channelId: Int, state: Boolean) {
         _bootstrapState.update { current ->
             val updated = current.relays.map {
-                if (it.nodeId == nodeId && it.channelId == channelId) it.copy(state = state) else it
+                if (it.resolvedNodeId == nodeId && it.resolvedChannelId == channelId) {
+                    it.copy(
+                        nodeId = it.resolvedNodeId,
+                        channelId = it.resolvedChannelId,
+                        state = state,
+                        currentState = if (state) 1 else 0
+                    )
+                } else it
             }
             current.copy(relays = updated)
         }
@@ -1165,7 +1245,8 @@ class SmartHomeRepository(
         val nid = event.resolvedNodeId
         val chId = event.resolvedChannelId
         if (nid.isNotBlank() && chId > 0) {
-            updateRelayStateInMemory(nid, chId, event.resolvedState)
+            val guardedState = effectiveRelayState(nid, chId, event.resolvedState)
+            updateRelayStateInMemory(nid, chId, guardedState)
         }
     }
 
@@ -1309,7 +1390,10 @@ class SmartHomeRepository(
                 current.relays.map { r ->
                     if (r.resolvedNodeId == nid) {
                         val match = event.channels.find { it.resolvedChannelId == r.resolvedChannelId }
-                        if (match != null) r.copy(state = match.state) else r
+                        if (match != null) {
+                            val st = effectiveRelayState(nid, r.resolvedChannelId, match.state)
+                            r.copy(state = st, currentState = if (st) 1 else 0)
+                        } else r
                     } else r
                 }
             } else current.relays
@@ -1337,7 +1421,10 @@ class SmartHomeRepository(
             val updatedRelays = current.relays.map { r ->
                 if (r.resolvedNodeId == nid) {
                     val match = event.channels.find { it.resolvedChannelId == r.resolvedChannelId }
-                    if (match != null) r.copy(state = match.state, name = match.name.ifBlank { r.name }) else r
+                    if (match != null) {
+                        val st = effectiveRelayState(nid, r.resolvedChannelId, match.state)
+                        r.copy(state = st, currentState = if (st) 1 else 0, name = match.name.ifBlank { r.name })
+                    } else r
                 } else r
             }
             current.copy(relays = updatedRelays)

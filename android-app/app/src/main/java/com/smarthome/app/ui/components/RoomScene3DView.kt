@@ -112,13 +112,19 @@ private data class ApplianceSceneHolder(
     val modelNode: ModelNode,
     val pointLight: LightNode?,
     val statusRing: CylinderNode,
-    val stemNode: CylinderNode?
+    val stemNode: CylinderNode?,
+    var animTimeSec: Float = 0f,
+    var animSpeedMultiplier: Float = 0f,
+    var spinAngleDeg: Float = 0f,
+    var spinSpeedDegPerSec: Float = 0f,
+    var oscPhaseRad: Float = 0f
 )
 
 private data class ArchitecturalPose(
     val worldPos: Float3,
     val rotationDeg: Float3,
-    val isCeilingMounted: Boolean
+    val isCeilingMounted: Boolean,
+    val roomInwardNormal: Float3 = Float3(0f, 1f, 0f)
 )
 
 private data class ProjectedBadge(
@@ -166,8 +172,12 @@ fun RoomScene3DView(
         else relays.filter { RelayCategory.classify(it) == categoryFilter }
     }
     val latestVisibleRelays by rememberUpdatedState(visibleRelays)
+    val latestIsLoadingModels by rememberUpdatedState(isLoadingModels)
     val latestBadgeMode by rememberUpdatedState(badgeMode)
     val latestSelectedItem by rememberUpdatedState(selectedItem)
+    val latestIsEditMode by rememberUpdatedState(isEditMode)
+    val latestOnSelectItem by rememberUpdatedState(onSelectItem)
+    val latestOnToggleRelay by rememberUpdatedState(onToggleRelay)
     val latestStageSize by rememberUpdatedState(stageSize)
 
     val roomCenterY = dims.height * 0.34f
@@ -232,14 +242,17 @@ fun RoomScene3DView(
                 visibleRelays.map {
                     val key = "${it.resolvedNodeId}:${it.resolvedChannelId}"
                     val p = layoutState.appliances[key]
-                    "$key:${it.icon}:${it.function}:${p?.model}:${p?.modelUrl}"
+                    val nearWall = (p?.x ?: 2f) < 0.95f || (p?.z ?: 2f) < 0.95f
+                    "$key:${it.icon}:${it.function}:${p?.model}:${p?.modelUrl}:$nearWall"
                 }
             ) {
                 "${dims.width}x${dims.depth}x${dims.height}|" +
                     layoutState.furniture.joinToString(",") { "${it.id}:${it.type}" } + "|" +
                     visibleRelays.joinToString(",") { r ->
                         val k = "${r.resolvedNodeId}:${r.resolvedChannelId}"
-                        "$k:${r.icon}:${layoutState.appliances[k]?.model}"
+                        val p = layoutState.appliances[k]
+                        val nearWall = (p?.x ?: 2f) < 0.95f || (p?.z ?: 2f) < 0.95f
+                        "$k:${r.icon}:${p?.model}:$nearWall"
                     }
             }
 
@@ -373,7 +386,7 @@ fun RoomScene3DView(
                         val key = "${relay.resolvedNodeId}:${relay.resolvedChannelId}"
                         val placement = layoutState.appliances[key]
                             ?: RoomLayoutCodec.defaultAppliancePosition(relay, idx, visibleRelays.size, dims)
-                        val spec = RoomModelLibrary.resolveApplianceModel(relay, placement.model)
+                        val spec = RoomModelLibrary.resolveRenderModel(relay, placement, placement.model)
                         val buffer = RoomModelLibrary.loadGlbBuffer(context, spec, placement.modelUrl)
                         val instance = buffer?.let { modelLoader.createModelInstance(it) }
 
@@ -392,9 +405,19 @@ fun RoomScene3DView(
                                 position = worldPos
                                 rotation = pose.rotationDeg
                             }
+                            applyApplianceEmissive(aNode, spec, relay.state)
 
                             var ptLight: LightNode? = null
                             if (spec.isLightEmitter) {
+                                val lightPos = if (pose.isCeilingMounted) {
+                                    Float3(worldPos.x, (worldPos.y - 0.18f).coerceAtLeast(0.2f), worldPos.z)
+                                } else {
+                                    Float3(
+                                        worldPos.x + pose.roomInwardNormal.x * 0.18f,
+                                        (worldPos.y + 0.08f).coerceIn(0.2f, dims.height - 0.12f),
+                                        worldPos.z + pose.roomInwardNormal.z * 0.18f
+                                    )
+                                }
                                 ptLight = LightNode(
                                     engine = engine,
                                     type = LightManager.Type.POINT,
@@ -404,7 +427,7 @@ fun RoomScene3DView(
                                         falloff(6.0f)
                                     }
                                 ).apply {
-                                    position = Float3(worldPos.x, (worldPos.y - 0.18f).coerceAtLeast(0.2f), worldPos.z)
+                                    position = lightPos
                                 }
                                 childNodes.add(ptLight)
                             }
@@ -414,13 +437,18 @@ fun RoomScene3DView(
                                 metallic = 0.15f,
                                 roughness = 0.35f
                             )
+                            val ringPos = Float3(
+                                worldPos.x + pose.roomInwardNormal.x * 0.08f,
+                                (worldPos.y + 0.20f).coerceIn(0.12f, dims.height - 0.05f),
+                                worldPos.z + pose.roomInwardNormal.z * 0.08f
+                            )
                             val statusRing = CylinderNode(
                                 engine = engine,
                                 radius = 0.055f,
                                 height = 0.015f,
                                 materialInstance = statusRingMat
                             ).apply {
-                                position = Float3(worldPos.x, (worldPos.y + 0.18f).coerceAtMost(dims.height - 0.05f), worldPos.z)
+                                position = ringPos
                             }
                             childNodes.add(statusRing)
 
@@ -480,9 +508,21 @@ fun RoomScene3DView(
                     if (!holder.spec.spinAxisYWhenOn && holder.spec.id != "stand_fan") {
                         holder.modelNode.rotation = pose.rotationDeg
                     }
-                    holder.pointLight?.position = Float3(wx, (wy - 0.18f).coerceAtLeast(0.2f), wz)
+                    holder.pointLight?.position = if (pose.isCeilingMounted) {
+                        Float3(wx, (wy - 0.18f).coerceAtLeast(0.2f), wz)
+                    } else {
+                        Float3(
+                            wx + pose.roomInwardNormal.x * 0.18f,
+                            (wy + 0.08f).coerceIn(0.2f, dims.height - 0.12f),
+                            wz + pose.roomInwardNormal.z * 0.18f
+                        )
+                    }
                     holder.pointLight?.intensity = if (relay.state) 26_000f else 0f
-                    holder.statusRing.position = Float3(wx, (wy + 0.18f).coerceAtMost(dims.height - 0.05f), wz)
+                    holder.statusRing.position = Float3(
+                        wx + pose.roomInwardNormal.x * 0.08f,
+                        (wy + 0.20f).coerceIn(0.12f, dims.height - 0.05f),
+                        wz + pose.roomInwardNormal.z * 0.08f
+                    )
                     holder.stemNode?.let { stem ->
                         val stemH = (dims.height - wy).coerceIn(0.08f, 0.90f)
                         stem.isVisible = pose.isCeilingMounted
@@ -498,28 +538,7 @@ fun RoomScene3DView(
                     }
 
                     // Update PBR emissive factor & base tint cleanly for Emission / Screen materials
-                    val emissive = if (relay.state) holder.spec.emissiveOnRgb else null
-                    holder.modelNode.materialInstances.forEach { matList ->
-                        matList.forEach { mat ->
-                            val mName = mat.name.orEmpty()
-                            if (mName.contains("Emission", ignoreCase = true) || mName.contains("Screen", ignoreCase = true)) {
-                                if (mat.material.hasParameter("emissiveFactor")) {
-                                    if (emissive != null) {
-                                        mat.setParameter("emissiveFactor", emissive.first * 2.4f, emissive.second * 2.4f, emissive.third * 2.4f)
-                                    } else {
-                                        mat.setParameter("emissiveFactor", 0f, 0f, 0f)
-                                    }
-                                }
-                                if (mat.material.hasParameter("baseColorFactor")) {
-                                    if (emissive != null) {
-                                        mat.setParameter("baseColorFactor", emissive.first, emissive.second, emissive.third, 1.0f)
-                                    } else {
-                                        mat.setParameter("baseColorFactor", 0.38f, 0.42f, 0.48f, 1.0f)
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    applyApplianceEmissive(holder.modelNode, holder.spec, relay.state)
                 }
 
                 // Update 3D selection beacon ring position cleanly
@@ -555,15 +574,15 @@ fun RoomScene3DView(
 
             var tapStartX = 0f
             var tapStartY = 0f
-            var lastFrameNs = 0L
-            var animTimeSec = 0f
-            val viewMatF = FloatArray(16)
-            val projMatD = DoubleArray(16)
-            val projMatF = FloatArray(16)
-            val vpMatF = FloatArray(16)
-            val worldPt = FloatArray(4)
-            val clipPt = FloatArray(4)
-            var lastProjectedCoords: List<Pair<String, Pair<Float, Float>>> = emptyList()
+            val animLastNsRef = remember { LongArray(1) }
+            val animElapsedSecRef = remember { FloatArray(1) }
+            val viewMatF = remember { FloatArray(16) }
+            val projMatD = remember { DoubleArray(16) }
+            val projMatF = remember { FloatArray(16) }
+            val vpMatF = remember { FloatArray(16) }
+            val worldPt = remember { FloatArray(4) }
+            val clipPt = remember { FloatArray(4) }
+            var lastProjectedCoords by remember { mutableStateOf<List<Pair<String, Pair<Float, Float>>>>(emptyList()) }
 
             Scene(
                 modifier = Modifier.fillMaxSize(),
@@ -580,26 +599,54 @@ fun RoomScene3DView(
                 cameraManipulator = cameraManipulator,
                 childNodes = childNodes,
                 onFrame = { frameTimeNs ->
-                    if (lastFrameNs != 0L) {
-                        val dtSec = ((frameTimeNs - lastFrameNs) / 1_000_000_000.0f).coerceIn(0f, 0.05f)
-                        animTimeSec += dtSec
-                        latestVisibleRelays.forEach { relay ->
-                            val key = "${relay.resolvedNodeId}:${relay.resolvedChannelId}"
-                            val holder = applianceHolders[key] ?: return@forEach
-                            if (relay.state) {
-                                if (holder.spec.spinAxisYWhenOn) {
-                                    val r = holder.modelNode.rotation
-                                    holder.modelNode.rotation = Float3(r.x, (r.y + 320f * dtSec) % 360f, r.z)
-                                } else if (holder.spec.id == "stand_fan") {
-                                    val r = holder.modelNode.rotation
-                                    holder.modelNode.rotation = Float3(r.x, sin(animTimeSec * 1.4f) * 28f, r.z)
+                    if (!latestIsLoadingModels) {
+                        val prevNs = animLastNsRef[0]
+                        if (prevNs != 0L) {
+                            val dtSec = ((frameTimeNs - prevNs) / 1_000_000_000.0f).coerceIn(0f, 0.05f)
+                            animElapsedSecRef[0] += dtSec
+                            latestVisibleRelays.forEach { relay ->
+                                val key = "${relay.resolvedNodeId}:${relay.resolvedChannelId}"
+                                val holder = applianceHolders[key] ?: return@forEach
+                                val hasEmbeddedClip = holder.modelNode.animationCount > 0
+                                if ((holder.spec.spinAxisYWhenOn || holder.spec.id == "stand_fan") && hasEmbeddedClip) {
+                                    val targetMult = when {
+                                        !relay.state -> 0f
+                                        holder.spec.spinAxisYWhenOn -> 0.85f
+                                        else -> 1.0f
+                                    }
+                                    val rate = if (relay.state) 2.2f else 0.9f
+                                    val diff = targetMult - holder.animSpeedMultiplier
+                                    val step = (rate * dtSec).coerceAtMost(kotlin.math.abs(diff))
+                                    holder.animSpeedMultiplier += if (diff >= 0f) step else -step
+                                    if (holder.animSpeedMultiplier > 0.005f) {
+                                        val dur = holder.modelNode.animator.getAnimationDuration(0).takeIf { it > 0.01f } ?: 1.0f
+                                        holder.animTimeSec = (holder.animTimeSec + holder.animSpeedMultiplier * dtSec) % dur
+                                        holder.modelNode.animator.applyAnimation(0, holder.animTimeSec)
+                                        holder.modelNode.animator.updateBoneMatrices()
+                                    }
+                                } else if (holder.spec.spinAxisYWhenOn) {
+                                    val targetSpeed = if (relay.state) 414f else 0f
+                                    val accel = if (relay.state) 520f else 260f
+                                    val diff = targetSpeed - holder.spinSpeedDegPerSec
+                                    val step = (accel * dtSec).coerceAtMost(kotlin.math.abs(diff))
+                                    holder.spinSpeedDegPerSec += if (diff >= 0f) step else -step
+                                    if (holder.spinSpeedDegPerSec > 0.5f) {
+                                        holder.spinAngleDeg = (holder.spinAngleDeg + holder.spinSpeedDegPerSec * dtSec) % 360f
+                                        holder.modelNode.rotation = Float3(0f, holder.spinAngleDeg, 0f)
+                                    }
+                                } else if (holder.spec.id == "stand_fan" && relay.state) {
+                                    holder.oscPhaseRad = (holder.oscPhaseRad + dtSec * 1.6f) % (Math.PI.toFloat() * 2f)
+                                    holder.modelNode.rotation = Float3(0f, sin(holder.oscPhaseRad) * 28f, 0f)
                                 }
-                                holder.pointLight?.intensity = 46_000f * (1f + 0.07f * sin(animTimeSec * 2.4f))
+                                if (relay.state && holder.pointLight != null) {
+                                    holder.pointLight.intensity = 46_000f * (1f + 0.06f * sin(animElapsedSecRef[0] * 2.4f))
+                                }
                             }
                         }
+                        animLastNsRef[0] = frameTimeNs
+                    } else {
+                        animLastNsRef[0] = 0L
                     }
-                    lastFrameNs = frameTimeNs
-
                     // Project 3D appliance positions to 2D floating status badges
                     val sz = latestStageSize
                     val relList = latestVisibleRelays
@@ -691,19 +738,20 @@ fun RoomScene3DView(
                                     when {
                                         resolvedName.startsWith("app:") -> {
                                             val appKey = resolvedName.removePrefix("app:")
-                                            if (selectedItem is StageSelection.Appliance && selectedItem.key == appKey && !isEditMode) {
+                                            val curSel = latestSelectedItem
+                                            if (curSel is StageSelection.Appliance && curSel.key == appKey && !latestIsEditMode) {
                                                 val parts = appKey.split(":")
                                                 val ch = parts.lastOrNull()?.toIntOrNull()
                                                 val nid = appKey.substringBeforeLast(":")
-                                                if (ch != null) onToggleRelay(nid, ch)
+                                                if (ch != null) latestOnToggleRelay(nid, ch)
                                             } else {
-                                                onSelectItem(StageSelection.Appliance(appKey))
+                                                latestOnSelectItem(StageSelection.Appliance(appKey))
                                             }
                                             return@Scene true
                                         }
-                                        resolvedName.startsWith("furn:") && isEditMode -> {
+                                        resolvedName.startsWith("furn:") && latestIsEditMode -> {
                                             val fId = resolvedName.removePrefix("furn:")
-                                            onSelectItem(StageSelection.Furniture(fId))
+                                            latestOnSelectItem(StageSelection.Furniture(fId))
                                             return@Scene true
                                         }
                                     }
@@ -1143,6 +1191,35 @@ private fun buildArchitecturalRoomNodes(
     return list
 }
 
+private fun applyApplianceEmissive(
+    modelNode: ModelNode,
+    spec: ModelAssetSpec,
+    isOn: Boolean
+) {
+    val emissive = if (isOn) spec.emissiveOnRgb else null
+    modelNode.materialInstances.forEach { matList ->
+        matList.forEach { mat ->
+            val mName = mat.name.orEmpty()
+            if (mName.contains("Emission", ignoreCase = true) || mName.contains("Screen", ignoreCase = true)) {
+                if (mat.material.hasParameter("emissiveFactor")) {
+                    if (emissive != null) {
+                        mat.setParameter("emissiveFactor", emissive.first * 2.4f, emissive.second * 2.4f, emissive.third * 2.4f)
+                    } else {
+                        mat.setParameter("emissiveFactor", 0f, 0f, 0f)
+                    }
+                }
+                if (mat.material.hasParameter("baseColorFactor")) {
+                    if (emissive != null) {
+                        mat.setParameter("baseColorFactor", emissive.first, emissive.second, emissive.third, 1.0f)
+                    } else {
+                        mat.setParameter("baseColorFactor", 0.38f, 0.42f, 0.48f, 1.0f)
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun resolveArchitecturalPose(
     spec: ModelAssetSpec,
     placement: AppliancePlacement3D,
@@ -1161,71 +1238,100 @@ private fun resolveArchitecturalPose(
     val distLeft = placement.x
     val attachToBack = distBack <= distLeft
 
+    // Keep wall fixtures clear of the Back Wall bay window glass & curtain drapes
+    val hasWindow = w >= 2.5f
+    val winCx = -w * 0.11f
+    val winSpan = (w * 0.44f).coerceIn(1.55f, 2.45f)
+    val winHalfW = winSpan * 0.54f
+    val winRodTopY = h * 0.56f + 0.78f
+    fun safeBackWallY(desiredY: Float, floorMin: Float, ceilMax: Float): Float {
+        val clamped = desiredY.coerceIn(floorMin, ceilMax)
+        if (!hasWindow) return clamped
+        val inWindowX = rawWx in (winCx - winHalfW)..(winCx + winHalfW)
+        val inWindowY = clamped in (h * 0.56f - 0.72f)..winRodTopY
+        return if (inWindowX && inWindowY) {
+            (winRodTopY + 0.08f).coerceIn(floorMin, ceilMax)
+        } else {
+            clamped
+        }
+    }
+
     return when (spec.id) {
         "split_ac", "ac_unit" -> {
             if (attachToBack) {
                 ArchitecturalPose(
-                    worldPos = Float3(rawWx.coerceIn(-halfW + 0.65f, halfW - 0.65f), rawY.coerceIn(1.95f, h - 0.25f), -halfD + 0.12f),
+                    worldPos = Float3(rawWx.coerceIn(-halfW + 0.65f, halfW - 0.65f), safeBackWallY(rawY, 1.95f, h - 0.25f), -halfD + 0.112f),
                     rotationDeg = Float3(0f, 0f, 0f),
-                    isCeilingMounted = false
+                    isCeilingMounted = false,
+                    roomInwardNormal = Float3(0f, 0f, 1f)
                 )
             } else {
                 ArchitecturalPose(
-                    worldPos = Float3(-halfW + 0.12f, rawY.coerceIn(1.95f, h - 0.25f), rawWz.coerceIn(-halfD + 0.65f, halfD - 0.65f)),
+                    worldPos = Float3(-halfW + 0.112f, rawY.coerceIn(1.95f, h - 0.25f), rawWz.coerceIn(-halfD + 0.65f, halfD - 0.65f)),
                     rotationDeg = Float3(0f, 90f, 0f),
-                    isCeilingMounted = false
+                    isCeilingMounted = false,
+                    roomInwardNormal = Float3(1f, 0f, 0f)
                 )
             }
         }
         "tube_light" -> {
             if (attachToBack) {
                 ArchitecturalPose(
-                    worldPos = Float3(rawWx.coerceIn(-halfW + 0.72f, halfW - 0.72f), rawY.coerceIn(2.0f, h - 0.16f), -halfD + 0.05f),
+                    worldPos = Float3(rawWx.coerceIn(-halfW + 0.72f, halfW - 0.72f), safeBackWallY(rawY, 2.0f, h - 0.14f), -halfD + 0.036f),
                     rotationDeg = Float3(0f, 0f, 0f),
-                    isCeilingMounted = false
+                    isCeilingMounted = false,
+                    roomInwardNormal = Float3(0f, 0f, 1f)
                 )
             } else {
                 ArchitecturalPose(
-                    worldPos = Float3(-halfW + 0.05f, rawY.coerceIn(2.0f, h - 0.16f), rawWz.coerceIn(-halfD + 0.72f, halfD - 0.72f)),
+                    worldPos = Float3(-halfW + 0.036f, rawY.coerceIn(2.0f, h - 0.14f), rawWz.coerceIn(-halfD + 0.72f, halfD - 0.72f)),
                     rotationDeg = Float3(0f, 90f, 0f),
-                    isCeilingMounted = false
+                    isCeilingMounted = false,
+                    roomInwardNormal = Float3(1f, 0f, 0f)
                 )
             }
         }
         "wall_socket" -> {
             if (attachToBack) {
                 ArchitecturalPose(
-                    worldPos = Float3(rawWx.coerceIn(-halfW + 0.28f, halfW - 0.28f), rawY.coerceIn(0.45f, 0.78f), -halfD + 0.025f),
+                    worldPos = Float3(rawWx.coerceIn(-halfW + 0.28f, halfW - 0.28f), rawY.coerceIn(0.45f, 0.78f), -halfD + 0.013f),
                     rotationDeg = Float3(0f, 0f, 0f),
-                    isCeilingMounted = false
+                    isCeilingMounted = false,
+                    roomInwardNormal = Float3(0f, 0f, 1f)
                 )
             } else {
                 ArchitecturalPose(
-                    worldPos = Float3(-halfW + 0.025f, rawY.coerceIn(0.45f, 0.85f), rawWz.coerceIn(-halfD + 0.28f, halfD - 0.28f)),
+                    worldPos = Float3(-halfW + 0.013f, rawY.coerceIn(0.45f, 0.85f), rawWz.coerceIn(-halfD + 0.28f, halfD - 0.28f)),
                     rotationDeg = Float3(0f, 90f, 0f),
-                    isCeilingMounted = false
+                    isCeilingMounted = false,
+                    roomInwardNormal = Float3(1f, 0f, 0f)
                 )
             }
         }
-        "ceiling_light" -> {
-            when {
-                distLeft < 0.95f && distLeft <= distBack -> ArchitecturalPose(
-                    worldPos = Float3(-halfW + 0.08f, rawY.coerceIn(1.95f, h - 0.22f), rawWz.coerceIn(-halfD + 0.32f, halfD - 0.32f)),
-                    rotationDeg = Float3(0f, 0f, 90f),
-                    isCeilingMounted = false
+        "wall_bulb" -> {
+            // Backplate at local z=0.0 locks 100% flush onto the inner wall surface with zero gap or roll parallax
+            if (distLeft <= distBack) {
+                ArchitecturalPose(
+                    worldPos = Float3(-halfW + 0.002f, rawY.coerceIn(1.88f, h - 0.24f), rawWz.coerceIn(-halfD + 0.34f, halfD - 0.34f)),
+                    rotationDeg = Float3(0f, 90f, 0f),
+                    isCeilingMounted = false,
+                    roomInwardNormal = Float3(1f, 0f, 0f)
                 )
-                distBack < 0.95f -> ArchitecturalPose(
-                    worldPos = Float3(rawWx.coerceIn(-halfW + 0.32f, halfW - 0.32f), rawY.coerceIn(1.95f, h - 0.22f), -halfD + 0.08f),
-                    rotationDeg = Float3(-90f, 0f, 0f),
-                    isCeilingMounted = false
-                )
-                else -> ArchitecturalPose(
-                    worldPos = Float3(rawWx.coerceIn(-halfW + 0.45f, halfW - 0.45f), (h - 0.24f).coerceAtLeast(2.0f), rawWz.coerceIn(-halfD + 0.45f, halfD - 0.45f)),
+            } else {
+                ArchitecturalPose(
+                    worldPos = Float3(rawWx.coerceIn(-halfW + 0.34f, halfW - 0.34f), safeBackWallY(rawY, 1.88f, h - 0.22f), -halfD + 0.002f),
                     rotationDeg = Float3(0f, 0f, 0f),
-                    isCeilingMounted = true
+                    isCeilingMounted = false,
+                    roomInwardNormal = Float3(0f, 0f, 1f)
                 )
             }
         }
+        "ceiling_light" -> ArchitecturalPose(
+            worldPos = Float3(rawWx.coerceIn(-halfW + 0.45f, halfW - 0.45f), (h - 0.24f).coerceAtLeast(2.0f), rawWz.coerceIn(-halfD + 0.45f, halfD - 0.45f)),
+            rotationDeg = Float3(0f, 0f, 0f),
+            isCeilingMounted = true,
+            roomInwardNormal = Float3(0f, -1f, 0f)
+        )
         "ceiling_fan" -> ArchitecturalPose(
             worldPos = Float3(rawWx.coerceIn(-halfW + 0.72f, halfW - 0.72f), (h - 0.28f).coerceAtLeast(2.0f), rawWz.coerceIn(-halfD + 0.72f, halfD - 0.72f)),
             rotationDeg = Float3(0f, 0f, 0f),

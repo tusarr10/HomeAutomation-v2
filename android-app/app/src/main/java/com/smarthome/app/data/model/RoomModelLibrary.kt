@@ -68,6 +68,15 @@ object RoomModelLibrary {
             isLightEmitter = true
         ),
         ModelAssetSpec(
+            id = "wall_bulb",
+            displayName = "Wall Sconce Bulb",
+            assetPath = "models/wall_bulb.glb",
+            defaultElevationM = 2.05f,
+            nominalSpanM = 0.30f,
+            emissiveOnRgb = Triple(1.0f, 0.88f, 0.62f),
+            isLightEmitter = true
+        ),
+        ModelAssetSpec(
             id = "tube_light",
             displayName = "Tube Light",
             assetPath = "models/tube_light.glb",
@@ -142,6 +151,25 @@ object RoomModelLibrary {
             fullText.contains("light") || fullText.contains("bulb") || fullText.contains("chandelier") || fullText.contains("led") -> catalog.getValue("ceiling_light")
             else -> catalog.getValue("wall_socket")
         }
+    }
+
+    /**
+     * Resolves wall-mounted bulbs ("ceiling_light" near Back/Left walls) to dedicated flush
+     * [wall_bulb.glb] sconce hardware so lights fit cleanly against the wall without clipping.
+     */
+    fun resolveRenderModel(
+        relay: RelayModel,
+        placement: AppliancePlacement3D,
+        explicitModel: String? = null
+    ): ModelAssetSpec {
+        val base = resolveApplianceModel(relay, explicitModel)
+        if (base.id == "ceiling_light") {
+            val isNearWall = placement.x < 0.95f || placement.z < 0.95f
+            if (isNearWall) {
+                return catalog["wall_bulb"] ?: base
+            }
+        }
+        return base
     }
 
     fun resolveFurnitureModel(type: String): ModelAssetSpec? {
