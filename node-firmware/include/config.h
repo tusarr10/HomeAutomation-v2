@@ -18,9 +18,13 @@
 // Wi-Fi Connection Modes
 enum WifiSystemMode {
     WIFI_MODE_AP_ONLY     = 0,
-    WIFI_MODE_ROUTER_ONLY = 1,
-    WIFI_MODE_AP_ROUTER   = 2   // Default
+    WIFI_MODE_ROUTER_ONLY = 1,  // Default: AP active only during setup or router fallback
+    WIFI_MODE_AP_ROUTER   = 2
 };
+
+#ifndef FEATURE_ARDUINO_OTA
+#define FEATURE_ARDUINO_OTA     0
+#endif
 
 // Storage Paths in LittleFS
 #define FILE_SYSTEM_CONFIG      "/config/system.json"

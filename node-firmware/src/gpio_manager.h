@@ -170,6 +170,7 @@ public:
     uint8_t getPcfOutputByte() const;
 
     void toJson(JsonArray& arr);
+    size_t getChannelCount() const { return _channels.size(); }
     bool fromJson(JsonArray& arr);
 
 private:
@@ -251,6 +252,8 @@ public:
     bool addPcfChannels();
 
     void toJson(JsonArray& arr, bool sensorsOnly = false);
+    bool getChannelJsonAt(size_t index, JsonObject& obj, bool sensorsOnly = false);
+    size_t getChannelCount() const { return _channels.size(); }
     void toTelemetryJson(JsonArray& channels, JsonArray& sensors);
     bool fromJson(JsonArray& arr);
 
@@ -267,6 +270,7 @@ private:
     unsigned long _lastStateChangeMs;
 
     void applyPhysicalPin(const GpioChannel& channel);
+    void fillChannelJson(const GpioChannel& ch, JsonObject& obj);
     void loadFromStorage();
     void saveToStorage();
     void markDirtyForSave();

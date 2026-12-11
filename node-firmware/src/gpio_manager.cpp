@@ -1064,6 +1064,7 @@ static void sampleAnalogA0(float& outDcVolt, float& outAcRmsVolt, int& outRawAvg
         samples[i] = s;
         sum += s;
         delayMicroseconds(300);
+        if ((i & 7) == 7) yield();
     }
     float mean = (float)sum / (float)kSamples;
     float sumSq = 0.0f;
@@ -1491,79 +1492,115 @@ GpioChannel* GpioManager::getChannel(uint8_t id) {
     return nullptr;
 }
 
-void GpioManager::toJson(JsonArray& arr, bool sensorsOnly) {
-    for (const auto& ch : _channels) {
+static inline void setJsonFloat3(JsonObject& obj, const char* key, float val) {
+    char buf[16];
+    dtostrf(val, 1, 3, buf);
+    obj[key] = serialized(buf);
+}
+
+void GpioManager::fillChannelJson(const GpioChannel& ch, JsonObject& obj) {
+    bool isSensor = false;
+    const char* type = "RELAY";
+    const char* unit = "BOOL";
+    classifyChannel(ch.pin, ch.function, isSensor, type, unit);
+
+    obj["id"] = ch.id;
+    obj["pin"] = ch.pin;
+    obj["enabled"] = ch.enabled;
+    obj["state"] = ch.currentState;
+
+    if (ch.name[0] != '\0') {
+        obj["name"] = ch.name;
+    } else {
+        char fallbackName[20];
+        snprintf_P(fallbackName, sizeof(fallbackName), PSTR("Output %u"), ch.id);
+        obj["name"] = fallbackName;
+    }
+    obj["room"] = (ch.room[0] != '\0') ? ch.room : "General";
+    obj["function"] = (ch.function[0] != '\0') ? ch.function : "Relay";
+    obj["activeLow"] = ch.activeLow;
+    obj["initialMode"] = ch.initialMode;
+
+    String pLabel, pNote;
+    bool bootSens = false;
+    lookupPinSafetyProg(ch.pin, pLabel, pNote, bootSens);
+    obj["label"] = pLabel;
+    obj["note"] = pNote;
+    obj["bootSensitive"] = bootSens;
+
+    const char* direction = isSensor ? "INPUT" : "OUTPUT";
+    obj["direction"] = direction;
+    obj["type"] = type;
+    obj["isSensor"] = isSensor;
+    obj["unit"] = unit;
+
+    JsonArray caps = obj.createNestedArray("capabilities");
+    if (isSensor) {
+        caps.add("read");
+        if (strcmp(type, "VOLTAGE_ADC") == 0) {
+            caps.add("telemetry");
+            float dcVolt = 0.0f, acRms = 0.0f;
+            int rawAdc = 0;
+            sampleAnalogA0(dcVolt, acRms, rawAdc);
+            bool useRms = (containsIgnoreCase(ch.function, "rms") || containsIgnoreCase(ch.function, "ac"));
+            setJsonFloat3(obj, "value", useRms ? acRms : dcVolt);
+            setJsonFloat3(obj, "dcVoltage", dcVolt);
+            setJsonFloat3(obj, "acRms", acRms);
+            obj["rawAdc"] = rawAdc;
+        } else if (strcmp(type, "IR_RECEIVER") == 0) {
+            caps.add("ir_learn");
+            caps.add("event_stream");
+            String proto, hexCode;
+            uint16_t bits;
+            unsigned long age;
+            if (IrManager::getInstance().getLastCaptured(proto, hexCode, bits, age)) {
+                obj["lastCode"] = hexCode;
+                obj["protocol"] = proto;
+                obj["bits"] = bits;
+                obj["ageMs"] = age;
+            }
+            obj["isTraining"] = IrManager::getInstance().isTraining();
+            obj["value"] = 0;
+        } else {
+            caps.add("event_stream");
+            obj["value"] = ch.currentState ? 1 : 0;
+        }
+    } else if (strcmp(type, "IR_TRANSMITTER") == 0) {
+        caps.add("ir_transmit");
+        obj["value"] = 0;
+    } else {
+        caps.add("write");
+        caps.add("toggle");
+        caps.add("pulse");
+        obj["value"] = ch.currentState ? 1 : 0;
+    }
+}
+
+bool GpioManager::getChannelJsonAt(size_t index, JsonObject& obj, bool sensorsOnly) {
+    if (index >= _channels.size()) return false;
+    const GpioChannel& ch = _channels[index];
+    if (sensorsOnly) {
         bool isSensor = false;
         const char* type = "RELAY";
         const char* unit = "BOOL";
         classifyChannel(ch.pin, ch.function, isSensor, type, unit);
-        if (sensorsOnly && !isSensor) continue;
+        if (!isSensor) return false;
+    }
+    fillChannelJson(ch, obj);
+    return true;
+}
 
-        JsonObject obj = arr.createNestedObject();
-        obj["id"] = ch.id;
-        obj["pin"] = ch.pin;
-        obj["enabled"] = ch.enabled;
-        obj["state"] = ch.currentState;
-
-        obj["name"] = (ch.name[0] != '\0') ? String(ch.name) : String(F("Output ")) + String(ch.id);
-        obj["room"] = (ch.room[0] != '\0') ? ch.room : "General";
-        obj["function"] = (ch.function[0] != '\0') ? ch.function : "Relay";
-        obj["activeLow"] = ch.activeLow;
-        obj["initialMode"] = ch.initialMode;
-
-        String pLabel, pNote;
-        bool bootSens = false;
-        lookupPinSafetyProg(ch.pin, pLabel, pNote, bootSens);
-        obj["label"] = pLabel;
-        obj["note"] = pNote;
-        obj["bootSensitive"] = bootSens;
-
-        const char* direction = isSensor ? "INPUT" : "OUTPUT";
-        obj["direction"] = direction;
-        obj["type"] = type;
-        obj["isSensor"] = isSensor;
-        obj["unit"] = unit;
-
-        JsonArray caps = obj.createNestedArray("capabilities");
-        if (isSensor) {
-            caps.add("read");
-            if (strcmp(type, "VOLTAGE_ADC") == 0) {
-                caps.add("telemetry");
-                float dcVolt = 0.0f, acRms = 0.0f;
-                int rawAdc = 0;
-                sampleAnalogA0(dcVolt, acRms, rawAdc);
-                bool useRms = (containsIgnoreCase(ch.function, "rms") || containsIgnoreCase(ch.function, "ac"));
-                obj["value"] = useRms ? acRms : dcVolt;
-                obj["dcVoltage"] = dcVolt;
-                obj["acRms"] = acRms;
-                obj["rawAdc"] = rawAdc;
-            } else if (strcmp(type, "IR_RECEIVER") == 0) {
-                caps.add("ir_learn");
-                caps.add("event_stream");
-                String proto, hexCode;
-                uint16_t bits;
-                unsigned long age;
-                if (IrManager::getInstance().getLastCaptured(proto, hexCode, bits, age)) {
-                    obj["lastCode"] = hexCode;
-                    obj["protocol"] = proto;
-                    obj["bits"] = bits;
-                    obj["ageMs"] = age;
-                }
-                obj["isTraining"] = IrManager::getInstance().isTraining();
-                obj["value"] = 0;
-            } else {
-                caps.add("event_stream");
-                obj["value"] = ch.currentState ? 1 : 0;
-            }
-        } else if (strcmp(type, "IR_TRANSMITTER") == 0) {
-            caps.add("ir_transmit");
-            obj["value"] = 0;
-        } else {
-            caps.add("write");
-            caps.add("toggle");
-            caps.add("pulse");
-            obj["value"] = ch.currentState ? 1 : 0;
+void GpioManager::toJson(JsonArray& arr, bool sensorsOnly) {
+    for (size_t i = 0; i < _channels.size(); i++) {
+        if (sensorsOnly) {
+            bool isSensor = false;
+            const char* type = "RELAY";
+            const char* unit = "BOOL";
+            classifyChannel(_channels[i].pin, _channels[i].function, isSensor, type, unit);
+            if (!isSensor) continue;
         }
+        JsonObject obj = arr.createNestedObject();
+        fillChannelJson(_channels[i], obj);
     }
 }
 
@@ -1602,8 +1639,8 @@ void GpioManager::toTelemetryJson(JsonArray& channels, JsonArray& sensors) {
                 float dcVolt = 0.0f, acRms = 0.0f;
                 int rawAdc = 0;
                 sampleAnalogA0(dcVolt, acRms, rawAdc);
-                s["value"] = dcVolt;
-                s["acRms"] = acRms;
+                setJsonFloat3(s, "value", dcVolt);
+                setJsonFloat3(s, "acRms", acRms);
                 s["rawAdc"] = rawAdc;
             } else if (strcmp(type, "IR_RECEIVER") == 0) {
                 String proto, hexCode;

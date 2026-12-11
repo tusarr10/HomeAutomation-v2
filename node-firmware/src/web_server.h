@@ -56,8 +56,8 @@ private:
 #include <vector>
 #include "config.h"
 
-#define LOG_RING_CAPACITY     24
-#define LOG_MSG_MAX_LEN       88
+#define LOG_RING_CAPACITY     12
+#define LOG_MSG_MAX_LEN       76
 
 struct LogEntry {
     uint32_t timestampMs;
