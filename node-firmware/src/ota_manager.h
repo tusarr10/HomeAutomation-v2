@@ -41,7 +41,9 @@ private:
 
 #include <Arduino.h>
 #include <ESP8266WebServer.h>
+#if FEATURE_ARDUINO_OTA
 #include <ArduinoOTA.h>
+#endif
 #include "config.h"
 
 class OtaManager {

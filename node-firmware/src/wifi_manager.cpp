@@ -20,7 +20,7 @@ WifiManager::WifiManager()
       _connectStartTime(0),
       _lastWatchdogCheck(0),
       _wifiConnectedTime(0) {
-    _config.mode = WIFI_MODE_AP_ROUTER;
+    _config.mode = WIFI_MODE_ROUTER_ONLY;
     _config.apSsid = getDefaultApSsid();
     _config.apPassword = DEFAULT_AP_PASS;
     _config.staSsid = "";
@@ -55,10 +55,10 @@ bool WifiManager::begin() {
         WiFi.mode(WIFI_AP);
         startAP();
     } else if (_config.mode == WIFI_MODE_ROUTER_ONLY) {
-        WiFi.mode(WIFI_AP_STA); // Start in AP_STA initially as fallback
-        startAP();
+        // Start in STA-only to save ~8-10KB heap; loop() starts fallback AP if router fails/drops
+        WiFi.mode(WIFI_STA);
         connectToRouter(_config.staSsid, _config.staPassword, false);
-    } else { // WIFI_MODE_AP_ROUTER (Default)
+    } else { // WIFI_MODE_AP_ROUTER (Explicitly enabled for setup/server config)
         WiFi.mode(WIFI_AP_STA);
         startAP();
         connectToRouter(_config.staSsid, _config.staPassword, false);
@@ -136,6 +136,7 @@ bool WifiManager::connectToRouter(const String& ssid, const String& password, bo
         _config.staSsid = ssid;
         _config.staPassword = password;
         _config.isConfigured = true;
+        _config.mode = WIFI_MODE_ROUTER_ONLY; // Auto-disable SoftAP once connected to router
         _config.useStaticIp = useStatic;
         if (useStatic) {
             _config.staticIp = staticIp;
@@ -204,8 +205,8 @@ void WifiManager::loop() {
             // Trigger immediate NTP synchronization with Indian / Google servers
             AutomationEngine::getInstance().syncNtp();
 
-            if (_config.mode == WIFI_MODE_ROUTER_ONLY) {
-                // In ROUTER ONLY mode, disable AP once successfully connected
+            if (_config.mode == WIFI_MODE_ROUTER_ONLY && _apActive && WiFi.softAPgetStationNum() == 0) {
+                // In ROUTER ONLY mode, disable AP once connected (if no client is configuring via AP)
                 stopAP();
                 WiFi.mode(WIFI_STA);
             }
@@ -384,7 +385,7 @@ void WifiManager::resetWifiCredentials() {
 void WifiManager::loadFromStorage() {
     DynamicJsonDocument doc(512);
     if (StorageManager::getInstance().loadJsonFile(FILE_WIFI_CONFIG, doc)) {
-        _config.mode = doc["mode"] | (uint8_t)WIFI_MODE_AP_ROUTER;
+        _config.mode = doc["mode"] | (uint8_t)WIFI_MODE_ROUTER_ONLY;
         _config.apSsid = doc["apSsid"].as<String>();
         if (_config.apSsid.length() == 0 ||
             _config.apSsid.equalsIgnoreCase("SmartHome-ESP01") ||
@@ -450,7 +451,7 @@ WifiManager::WifiManager()
       _connectStartTime(0),
       _lastWatchdogCheck(0),
       _wifiConnectedTime(0) {
-    _config.mode = WIFI_MODE_AP_ROUTER;
+    _config.mode = WIFI_MODE_ROUTER_ONLY;
     _config.apSsid = getDefaultApSsid();
     _config.apPassword = DEFAULT_AP_PASS;
     _config.staSsid = "";
@@ -487,10 +488,10 @@ bool WifiManager::begin() {
         WiFi.mode(WIFI_AP);
         startAP();
     } else if (_config.mode == WIFI_MODE_ROUTER_ONLY) {
-        WiFi.mode(WIFI_AP_STA); // Start in AP_STA initially as fallback
-        startAP();
+        // Start in STA-only to save ~8-10KB heap; loop() starts fallback AP if router fails/drops
+        WiFi.mode(WIFI_STA);
         connectToRouter(_config.staSsid, _config.staPassword, false);
-    } else { // WIFI_MODE_AP_ROUTER (Default)
+    } else { // WIFI_MODE_AP_ROUTER (Explicitly enabled for setup/server config)
         WiFi.mode(WIFI_AP_STA);
         startAP();
         connectToRouter(_config.staSsid, _config.staPassword, false);
@@ -568,6 +569,7 @@ bool WifiManager::connectToRouter(const String& ssid, const String& password, bo
         _config.staSsid = ssid;
         _config.staPassword = password;
         _config.isConfigured = true;
+        _config.mode = WIFI_MODE_ROUTER_ONLY; // Auto-disable SoftAP once connected to router
         _config.useStaticIp = useStatic;
         if (useStatic) {
             _config.staticIp = staticIp;
@@ -636,8 +638,8 @@ void WifiManager::loop() {
             // Trigger immediate NTP synchronization with Indian / Google servers
             AutomationEngine::getInstance().syncNtp();
 
-            if (_config.mode == WIFI_MODE_ROUTER_ONLY) {
-                // In ROUTER ONLY mode, disable AP once successfully connected
+            if (_config.mode == WIFI_MODE_ROUTER_ONLY && _apActive && WiFi.softAPgetStationNum() == 0) {
+                // In ROUTER ONLY mode, disable AP once connected (if no client is configuring via AP)
                 stopAP();
                 WiFi.mode(WIFI_STA);
             }
@@ -652,6 +654,15 @@ void WifiManager::loop() {
                 startAP();
             }
         }
+    }
+
+    // Auto-stop fallback/setup AP in ROUTER_ONLY mode once router is connected and AP clients have disconnected
+    if (_config.mode == WIFI_MODE_ROUTER_ONLY && _apActive &&
+        WiFi.status() == WL_CONNECTED && _wifiConnectedTime > 0 &&
+        (now - _wifiConnectedTime >= 5000) && WiFi.softAPgetStationNum() == 0) {
+        stopAP();
+        WiFi.mode(WIFI_STA);
+        Logger::log(F("[WIFI] SoftAP stopped (router connected)"));
     }
 
     // Periodic watchdog check (every 30 seconds)
@@ -680,8 +691,18 @@ void WifiManager::loop() {
 
 void WifiManager::scanNetworks(std::vector<ScannedNetwork>& outList) {
     outList.clear();
-    int n = WiFi.scanNetworks(false, true); // Synchronous, show hidden
-    if (n <= 0) return;
+    WiFi.scanDelete();
+    WiFi.scanNetworks(true, true); // Async scan, show hidden
+    unsigned long start = millis();
+    int n = WIFI_SCAN_RUNNING;
+    while ((n = WiFi.scanComplete()) == WIFI_SCAN_RUNNING && (millis() - start < 8000)) {
+        yield();
+        delay(25);
+    }
+    if (n <= 0) {
+        WiFi.scanDelete();
+        return;
+    }
 
     for (int i = 0; i < n; i++) {
         ScannedNetwork net;
@@ -848,7 +869,7 @@ void WifiManager::resetWifiCredentials() {
 void WifiManager::loadFromStorage() {
     DynamicJsonDocument doc(512);
     if (StorageManager::getInstance().loadJsonFile(FILE_WIFI_CONFIG, doc)) {
-        _config.mode = doc["mode"] | (uint8_t)WIFI_MODE_AP_ROUTER;
+        _config.mode = doc["mode"] | (uint8_t)WIFI_MODE_ROUTER_ONLY;
         _config.apSsid = doc["apSsid"].as<String>();
         if (_config.apSsid.length() == 0 ||
             _config.apSsid.equalsIgnoreCase("SmartHome-NodeMCU-PCF8574") ||
@@ -917,7 +938,7 @@ WifiManager::WifiManager()
       _connectStartTime(0),
       _lastWatchdogCheck(0),
       _wifiConnectedTime(0) {
-    _config.mode = WIFI_MODE_AP_ROUTER;
+    _config.mode = WIFI_MODE_ROUTER_ONLY;
     _config.apSsid = getDefaultApSsid();
     _config.apPassword = DEFAULT_AP_PASS;
     _config.staSsid = "";
@@ -954,10 +975,10 @@ bool WifiManager::begin() {
         WiFi.mode(WIFI_AP);
         startAP();
     } else if (_config.mode == WIFI_MODE_ROUTER_ONLY) {
-        WiFi.mode(WIFI_AP_STA); // Start in AP_STA initially as fallback
-        startAP();
+        // Start in STA-only to save ~8-10KB heap; loop() starts fallback AP if router fails/drops
+        WiFi.mode(WIFI_STA);
         connectToRouter(_config.staSsid, _config.staPassword, false);
-    } else { // WIFI_MODE_AP_ROUTER (Default)
+    } else { // WIFI_MODE_AP_ROUTER (Explicitly enabled for setup/server config)
         WiFi.mode(WIFI_AP_STA);
         startAP();
         connectToRouter(_config.staSsid, _config.staPassword, false);
@@ -1036,6 +1057,7 @@ bool WifiManager::connectToRouter(const String& ssid, const String& password, bo
         _config.staSsid = ssid;
         _config.staPassword = password;
         _config.isConfigured = true;
+        _config.mode = WIFI_MODE_ROUTER_ONLY; // Auto-disable SoftAP once connected to router
         _config.useStaticIp = useStatic;
         if (useStatic) {
             _config.staticIp = staticIp;
@@ -1105,8 +1127,8 @@ void WifiManager::loop() {
             // Trigger immediate NTP synchronization with Indian / Google servers
             AutomationEngine::getInstance().syncNtp();
 
-            if (_config.mode == WIFI_MODE_ROUTER_ONLY) {
-                // In ROUTER ONLY mode, disable AP once successfully connected
+            if (_config.mode == WIFI_MODE_ROUTER_ONLY && _apActive && WiFi.softAPgetStationNum() == 0) {
+                // In ROUTER ONLY mode, disable AP once connected (if no client is configuring via AP)
                 stopAP();
                 WiFi.mode(WIFI_STA);
             }
@@ -1121,6 +1143,15 @@ void WifiManager::loop() {
                 startAP();
             }
         }
+    }
+
+    // Auto-stop fallback/setup AP in ROUTER_ONLY mode once router is connected and AP clients have disconnected
+    if (_config.mode == WIFI_MODE_ROUTER_ONLY && _apActive &&
+        WiFi.status() == WL_CONNECTED && _wifiConnectedTime > 0 &&
+        (now - _wifiConnectedTime >= 5000) && WiFi.softAPgetStationNum() == 0) {
+        stopAP();
+        WiFi.mode(WIFI_STA);
+        Logger::log(F("[WIFI] SoftAP stopped (router connected)"));
     }
 
     // Periodic watchdog check (every 30 seconds)
@@ -1149,8 +1180,18 @@ void WifiManager::loop() {
 
 void WifiManager::scanNetworks(std::vector<ScannedNetwork>& outList) {
     outList.clear();
-    int n = WiFi.scanNetworks(false, true); // Synchronous, show hidden
-    if (n <= 0) return;
+    WiFi.scanDelete();
+    WiFi.scanNetworks(true, true); // Async scan, show hidden
+    unsigned long start = millis();
+    int n = WIFI_SCAN_RUNNING;
+    while ((n = WiFi.scanComplete()) == WIFI_SCAN_RUNNING && (millis() - start < 8000)) {
+        yield();
+        delay(25);
+    }
+    if (n <= 0) {
+        WiFi.scanDelete();
+        return;
+    }
 
     for (int i = 0; i < n; i++) {
         ScannedNetwork net;
@@ -1318,7 +1359,7 @@ void WifiManager::resetWifiCredentials() {
 void WifiManager::loadFromStorage() {
     DynamicJsonDocument doc(512);
     if (StorageManager::getInstance().loadJsonFile(FILE_WIFI_CONFIG, doc)) {
-        _config.mode = doc["mode"] | (uint8_t)WIFI_MODE_AP_ROUTER;
+        _config.mode = doc["mode"] | (uint8_t)WIFI_MODE_ROUTER_ONLY;
         _config.apSsid = doc["apSsid"].as<String>();
         if (_config.apSsid.length() == 0 || 
             _config.apSsid.equalsIgnoreCase("SmartHome-NodeMCU") || 

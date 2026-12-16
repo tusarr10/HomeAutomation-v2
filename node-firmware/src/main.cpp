@@ -55,8 +55,8 @@ void setup() {
     delay(200);
     Serial.println();
     Serial.println(F("=================================================="));
-    Serial.printf ("    %s v%s\n", FIRMWARE_NAME, FIRMWARE_VERSION);
-    Serial.printf ("    Target: %s\n", HARDWARE_TARGET);
+    Serial.printf_P(PSTR("    %s v%s\n"), PSTR(FIRMWARE_NAME), PSTR(FIRMWARE_VERSION));
+    Serial.printf_P(PSTR("    Target: %s\n"), PSTR(HARDWARE_TARGET));
     Serial.println(F("=================================================="));
 
     // Configure Reset Button Pin with Internal Pull-Up (if configured)
@@ -102,9 +102,9 @@ void setup() {
     IrManager::getInstance().begin();
 
     Serial.println(F("[INIT] SmartHome Controller is fully ready!"));
-    Serial.printf ("[INIT] Setup Access Point IP: %s (SSID: %s)\n",
-                   WiFi.softAPIP().toString().c_str(),
-                   WifiManager::getInstance().getApSsid().c_str());
+    Serial.printf_P(PSTR("[INIT] Setup Access Point IP: %s (SSID: %s)\n"),
+                    WiFi.softAPIP().toString().c_str(),
+                    WifiManager::getInstance().getApSsid().c_str());
     if (WifiManager::getInstance().isSTAConnected()) {
         Serial.printf("[INIT] Home Router IP: %s\n", WiFi.localIP().toString().c_str());
     }
@@ -241,8 +241,8 @@ void setup() {
     delay(200);
     Serial.println();
     Serial.println(F("=================================================="));
-    Serial.printf ("    %s v%s\n", FIRMWARE_NAME, FIRMWARE_VERSION);
-    Serial.printf ("    Target: %s\n", HARDWARE_TARGET);
+    Serial.printf_P(PSTR("    %s v%s\n"), PSTR(FIRMWARE_NAME), PSTR(FIRMWARE_VERSION));
+    Serial.printf_P(PSTR("    Target: %s\n"), PSTR(HARDWARE_TARGET));
     Serial.println(F("=================================================="));
 
     // Configure Reset Button Pin with Internal Pull-Up if enabled
@@ -291,9 +291,9 @@ void setup() {
     IrManager::getInstance().begin();
 
     Serial.println(F("[INIT] SmartHome Controller is fully ready!"));
-    Serial.printf ("[INIT] Setup Access Point IP: %s (SSID: %s)\n",
-                   WiFi.softAPIP().toString().c_str(),
-                   WifiManager::getInstance().getApSsid().c_str());
+    Serial.printf_P(PSTR("[INIT] Setup Access Point IP: %s (SSID: %s)\n"),
+                    WiFi.softAPIP().toString().c_str(),
+                    WifiManager::getInstance().getApSsid().c_str());
     if (WifiManager::getInstance().isSTAConnected()) {
         Serial.printf("[INIT] Home Router IP: %s\n", WiFi.localIP().toString().c_str());
     }
@@ -431,8 +431,8 @@ void setup() {
     delay(200);
     Serial.println();
     Serial.println(F("=================================================="));
-    Serial.printf ("    %s v%s\n", FIRMWARE_NAME, FIRMWARE_VERSION);
-    Serial.printf ("    Target: %s\n", HARDWARE_TARGET);
+    Serial.printf_P(PSTR("    %s v%s\n"), PSTR(FIRMWARE_NAME), PSTR(FIRMWARE_VERSION));
+    Serial.printf_P(PSTR("    Target: %s\n"), PSTR(HARDWARE_TARGET));
     Serial.println(F("=================================================="));
 
     // Configure Reset Button Pin with Internal Pull-Up
@@ -481,9 +481,9 @@ void setup() {
 #endif
 
     Serial.println(F("[INIT] SmartHome Controller is fully ready!"));
-    Serial.printf ("[INIT] Setup Access Point IP: %s (SSID: %s)\n",
-                   WiFi.softAPIP().toString().c_str(),
-                   WifiManager::getInstance().getApSsid().c_str());
+    Serial.printf_P(PSTR("[INIT] Setup Access Point IP: %s (SSID: %s)\n"),
+                    WiFi.softAPIP().toString().c_str(),
+                    WifiManager::getInstance().getApSsid().c_str());
     if (WifiManager::getInstance().isSTAConnected()) {
         Serial.printf_P(PSTR("[INIT] Home Router IP: %s\n"), WiFi.localIP().toString().c_str());
     }
@@ -520,14 +520,20 @@ void loop() {
             Serial.println(F("              I2C HARDWARE BUS SCAN               "));
             Serial.println(F("=================================================="));
 #if FEATURE_PCF8574
-            struct PinPair { uint8_t sda; uint8_t scl; const char* name; };
+            struct PinPair { uint8_t sda; uint8_t scl; PGM_P name; };
+            static const char PAIR_NAME_0[] PROGMEM = "SDA=D2 (GPIO 4), SCL=D1 (GPIO 5) [Standard NodeMCU I2C]";
+            static const char PAIR_NAME_1[] PROGMEM = "SDA=D1 (GPIO 5), SCL=D2 (GPIO 4) [Reversed SDA/SCL]";
+            static const char PAIR_NAME_2[] PROGMEM = "SDA=D6 (GPIO 12), SCL=D5 (GPIO 14)";
+            static const char PAIR_NAME_3[] PROGMEM = "SDA=D5 (GPIO 14), SCL=D6 (GPIO 12)";
+            static const char PAIR_NAME_4[] PROGMEM = "SDA=D3 (GPIO 0), SCL=D4 (GPIO 2)";
+            static const char PAIR_NAME_5[] PROGMEM = "SDA=D4 (GPIO 2), SCL=D3 (GPIO 0)";
             PinPair pairs[] = {
-                { 4, 5, "SDA=D2 (GPIO 4), SCL=D1 (GPIO 5) [Standard NodeMCU I2C]" },
-                { 5, 4, "SDA=D1 (GPIO 5), SCL=D2 (GPIO 4) [Reversed SDA/SCL]" },
-                { 12, 14, "SDA=D6 (GPIO 12), SCL=D5 (GPIO 14)" },
-                { 14, 12, "SDA=D5 (GPIO 14), SCL=D6 (GPIO 12)" },
-                { 0, 2, "SDA=D3 (GPIO 0), SCL=D4 (GPIO 2)" },
-                { 2, 0, "SDA=D4 (GPIO 2), SCL=D3 (GPIO 0)" }
+                { 4, 5, PAIR_NAME_0 },
+                { 5, 4, PAIR_NAME_1 },
+                { 12, 14, PAIR_NAME_2 },
+                { 14, 12, PAIR_NAME_3 },
+                { 0, 2, PAIR_NAME_4 },
+                { 2, 0, PAIR_NAME_5 }
             };
 
             bool anyFound = false;
@@ -535,16 +541,16 @@ void loop() {
                 std::vector<uint8_t> devs = Pcf8574Driver::getInstance().scanBus(p.sda, p.scl);
                 if (!devs.empty()) {
                     anyFound = true;
-                    Serial.printf_P(PSTR("[I2C] >>> DEVICE FOUND on %s! Count: %u\n"), p.name, (unsigned int)devs.size());
+                    Serial.printf_P(PSTR("[I2C] >>> DEVICE FOUND on %S! Count: %u\n"), p.name, (unsigned int)devs.size());
                     for (uint8_t a : devs) {
-                        const char* type = (a >= 0x20 && a <= 0x27) ? "PCF8574 (Standard 8-Ch Expander)" :
-                                           ((a >= 0x38 && a <= 0x3F) ? "PCF8574A (High-Address 8-Ch Expander)" :
-                                           ((a == 0x3C || a == 0x3D) ? "OLED Display (SSD1306)" :
-                                           ((a == 0x68) ? "RTC (DS3231/DS1307) or MPU6050" :
-                                           ((a == 0x48) ? "ADS1115 ADC" : "Generic I2C Device"))));
-                        Serial.printf_P(PSTR("      * Address: 0x%02X (%u decimal) -> %s\n"), a, a, type);
+                        PGM_P type = (a >= 0x20 && a <= 0x27) ? PSTR("PCF8574 (Standard 8-Ch Expander)") :
+                                     ((a >= 0x38 && a <= 0x3F) ? PSTR("PCF8574A (High-Address 8-Ch Expander)") :
+                                     ((a == 0x3C || a == 0x3D) ? PSTR("OLED Display (SSD1306)") :
+                                     ((a == 0x68) ? PSTR("RTC (DS3231/DS1307) or MPU6050") :
+                                     ((a == 0x48) ? PSTR("ADS1115 ADC") : PSTR("Generic I2C Device")))));
+                        Serial.printf_P(PSTR("      * Address: 0x%02X (%u decimal) -> %S\n"), a, a, type);
                     }
-                    Serial.printf_P(PSTR("      (Tip: Use Web UI to enable/disable or change pins as needed)\n"));
+                    Serial.println(F("      (Tip: Use Web UI to enable/disable or change pins as needed)"));
                 }
             }
             if (!anyFound) {

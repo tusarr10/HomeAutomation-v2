@@ -124,6 +124,7 @@ OtaManager& OtaManager::getInstance() {
 }
 
 bool OtaManager::begin(const String& hostname) {
+#if FEATURE_ARDUINO_OTA
     ArduinoOTA.setHostname(hostname.c_str());
 
     ArduinoOTA.onStart([]() {
@@ -150,11 +151,17 @@ bool OtaManager::begin(const String& hostname) {
 
     ArduinoOTA.begin();
     Serial.printf_P(PSTR("[OTA] ArduinoOTA ready on hostname: %s\n"), hostname.c_str());
+#else
+    (void)hostname;
+    Serial.println(F("[OTA] Web OTA ready (/api/ota/upload); ArduinoOTA/mDNS disabled to save RAM"));
+#endif
     return true;
 }
 
 void OtaManager::loop() {
+#if FEATURE_ARDUINO_OTA
     ArduinoOTA.handle();
+#endif
 }
 
 void OtaManager::setExpectedMD5(const String& md5) {
@@ -177,7 +184,7 @@ void OtaManager::handleUploadStart(const String& filename, const String& targetT
     uint32_t maxSpace = 0;
 
     // Explicit type override takes highest priority; filename heuristics as fallback
-    if (targetType.equalsIgnoreCase("fs") || lower.indexOf("littlefs") >= 0 || lower.indexOf("spiffs") >= 0 || lower.indexOf("fs.bin") >= 0) {
+    if (targetType.equalsIgnoreCase(F("fs")) || lower.indexOf(F("littlefs")) >= 0 || lower.indexOf(F("spiffs")) >= 0 || lower.indexOf(F("fs.bin")) >= 0) {
         _command = U_FS;
         LittleFS.end();
         maxSpace = ((size_t)&_FS_end - (size_t)&_FS_start);
@@ -251,13 +258,13 @@ void OtaManager::handleUploadAbort() {
 
 void OtaManager::handleUploadEnd(ESP8266WebServer& server) {
     if (_updateSuccess) {
-        String typeStr = (_command == U_FS) ? F("LittleFS Filesystem") : F("Application Firmware");
-        server.send(200, "application/json", "{\"success\":true,\"message\":\"" + typeStr + " verified and flashed successfully! Device will reboot in 2 seconds.\"}");
+        String typeStr = (_command == U_FS) ? String(F("LittleFS Filesystem")) : String(F("Application Firmware"));
+        server.send(200, F("application/json"), String(F("{\"success\":true,\"message\":\"")) + typeStr + F(" verified and flashed successfully! Device will reboot in 2 seconds.\"}"));
         delay(1000);
         ESP.restart();
     } else {
-        String err = (_lastError.length() > 0) ? _lastError : F("Unknown update verification error");
-        server.send(400, "application/json", "{\"success\":false,\"error\":\"" + err + "\"}");
+        String err = (_lastError.length() > 0) ? _lastError : String(F("Unknown update verification error"));
+        server.send(400, F("application/json"), String(F("{\"success\":false,\"error\":\"")) + err + F("\"}"));
         _isUpdating = false;
     }
 }

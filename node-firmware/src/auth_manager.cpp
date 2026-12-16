@@ -278,14 +278,14 @@ bool AuthManager::begin() {
 void AuthManager::loadFromStorage() {
     DynamicJsonDocument doc(512);
     if (StorageManager::getInstance().loadJsonFile(FILE_SYSTEM_CONFIG, doc)) {
-        if (doc.containsKey("adminUser")) {
-            _adminUser = doc["adminUser"].as<String>();
+        if (doc.containsKey(F("adminUser"))) {
+            _adminUser = doc[F("adminUser")].as<String>();
         }
-        if (doc.containsKey("adminPassHash")) {
-            _adminPasswordHash = doc["adminPassHash"].as<String>();
+        if (doc.containsKey(F("adminPassHash"))) {
+            _adminPasswordHash = doc[F("adminPassHash")].as<String>();
         }
-        if (doc.containsKey("serverKeyHash")) {
-            _serverKeyHash = doc["serverKeyHash"].as<String>();
+        if (doc.containsKey(F("serverKeyHash"))) {
+            _serverKeyHash = doc[F("serverKeyHash")].as<String>();
         }
     }
 }
@@ -293,37 +293,37 @@ void AuthManager::loadFromStorage() {
 void AuthManager::saveToStorage() {
     DynamicJsonDocument doc(512);
     StorageManager::getInstance().loadJsonFile(FILE_SYSTEM_CONFIG, doc);
-    doc["adminUser"] = _adminUser;
-    doc["adminPassHash"] = _adminPasswordHash;
-    doc["serverKeyHash"] = _serverKeyHash;
+    doc[F("adminUser")] = _adminUser;
+    doc[F("adminPassHash")] = _adminPasswordHash;
+    doc[F("serverKeyHash")] = _serverKeyHash;
     StorageManager::getInstance().saveJsonFile(FILE_SYSTEM_CONFIG, doc);
 }
 
 String AuthManager::generateRandomToken() {
     String token = "";
-    const char hexChars[] = "0123456789abcdef";
+    static const char hexChars[] PROGMEM = "0123456789abcdef";
     for (int i = 0; i < 32; i++) {
-        token += hexChars[os_random() % 16];
+        token += (char)pgm_read_byte(&hexChars[os_random() % 16]);
     }
     return token;
 }
 
 String AuthManager::extractToken(ESP8266WebServer& server) {
     // 1. Check Authorization Bearer header
-    if (server.hasHeader("Authorization")) {
-        String authHeader = server.header("Authorization");
-        if (authHeader.startsWith("Bearer ")) {
+    if (server.hasHeader(F("Authorization"))) {
+        String authHeader = server.header(F("Authorization"));
+        if (authHeader.startsWith(F("Bearer "))) {
             return authHeader.substring(7);
         }
     }
     // 2. Check X-Session-Token header
-    if (server.hasHeader("X-Session-Token")) {
-        return server.header("X-Session-Token");
+    if (server.hasHeader(F("X-Session-Token"))) {
+        return server.header(F("X-Session-Token"));
     }
     // 3. Check Cookie header
-    if (server.hasHeader("Cookie")) {
-        String cookie = server.header("Cookie");
-        int idx = cookie.indexOf("session=");
+    if (server.hasHeader(F("Cookie"))) {
+        String cookie = server.header(F("Cookie"));
+        int idx = cookie.indexOf(F("session="));
         if (idx != -1) {
             int endIdx = cookie.indexOf(';', idx + 8);
             if (endIdx == -1) endIdx = cookie.length();
@@ -337,8 +337,8 @@ String AuthManager::extractToken(ESP8266WebServer& server) {
 
 bool AuthManager::authenticate(ESP8266WebServer& server) {
     if (_serverKeyHash.length() > 0) {
-        if (server.hasHeader("X-Server-Key") && server.header("X-Server-Key").equals(_serverKeyHash)) return true;
-        if (server.hasHeader("X-Pairing-Key") && server.header("X-Pairing-Key").equals(_serverKeyHash)) return true;
+        if (server.hasHeader(F("X-Server-Key")) && server.header(F("X-Server-Key")).equals(_serverKeyHash)) return true;
+        if (server.hasHeader(F("X-Pairing-Key")) && server.header(F("X-Pairing-Key")).equals(_serverKeyHash)) return true;
     }
     String token = extractToken(server);
     if (token.length() == 0) {
@@ -381,8 +381,8 @@ bool AuthManager::login(const String& username, const String& password, String& 
         _currentSession.lastActivity = now;
         _currentSession.active = true;
         outToken = _currentSession.token;
-        Serial.printf_P(PSTR("[AUTH] User '%s' logged in successfully (%s)\n"),
-                      username.c_str(), passMatches ? "Admin Password" : "Server Pairing Key");
+        Serial.printf_P(PSTR("[AUTH] User '%s' logged in successfully (%S)\n"),
+                      username.c_str(), passMatches ? PSTR("Admin Password") : PSTR("Server Pairing Key"));
         return true;
     }
 

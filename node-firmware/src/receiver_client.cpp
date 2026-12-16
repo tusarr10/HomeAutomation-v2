@@ -16,6 +16,8 @@ ReceiverClient::ReceiverClient()
       _pendingStateChange(false),
       _state(RC_STATE_IDLE),
       _stateStartTime(0),
+      _nextRetryAt(0),
+      _consecutiveFailures(0),
       _activeEventType(""),
       _rxLen(0),
       _packetsSent(0),
@@ -162,6 +164,9 @@ void ReceiverClient::startAsyncPush(const char* eventType) {
 
     if (!_tcpClient.connect(_config.serverHost.c_str(), _config.serverPort)) {
         _packetsFailed++;
+        if (_consecutiveFailures < 4) _consecutiveFailures++;
+        static const unsigned long backoffTable[] = { 10000UL, 20000UL, 40000UL, 60000UL };
+        _nextRetryAt = millis() + backoffTable[(_consecutiveFailures > 0 ? _consecutiveFailures - 1 : 0)];
         _lastSyncStatus = F("TCP Connection failed");
         _lastStatusCode = -2;
         if (_packetsFailed == 1 || (_packetsFailed % 10) == 0) {
@@ -181,6 +186,8 @@ void ReceiverClient::finishAsyncPush(bool ok) {
 
     if (ok) {
         _packetsSent++;
+        _consecutiveFailures = 0;
+        _nextRetryAt = 0;
         _lastStatusCode = 200;
         _lastSyncStatus = F("OK (Code 200)");
         if (_rxLen > 0) {
@@ -191,6 +198,9 @@ void ReceiverClient::finishAsyncPush(bool ok) {
         }
     } else {
         _packetsFailed++;
+        if (_consecutiveFailures < 4) _consecutiveFailures++;
+        static const unsigned long backoffTable[] = { 10000UL, 20000UL, 40000UL, 60000UL };
+        _nextRetryAt = millis() + backoffTable[(_consecutiveFailures > 0 ? _consecutiveFailures - 1 : 0)];
         _lastStatusCode = -2;
         _lastSyncStatus = F("TCP ACK Timeout");
         _lastServerResponse = F("Timeout waiting for server ACK");
@@ -491,6 +501,8 @@ ReceiverClient::ReceiverClient()
       _pendingStateChange(false),
       _state(RC_STATE_IDLE),
       _stateStartTime(0),
+      _nextRetryAt(0),
+      _consecutiveFailures(0),
       _activeEventType(""),
       _rxLen(0),
       _packetsSent(0),
@@ -573,7 +585,16 @@ void ReceiverClient::loop() {
             }
 
             // Stream telemetry JSON directly into WiFiClient - zero intermediate String on heap!
-            DynamicJsonDocument doc(3072);
+            size_t docCap = (GpioManager::getInstance().getChannelCount() > 8) ? 3072 : 1792;
+            DynamicJsonDocument doc(docCap);
+            if (doc.capacity() == 0) {
+                _packetsFailed++;
+                _lastSyncStatus = F("Low heap (OOM)");
+                _lastStatusCode = -1;
+                _tcpClient.stop(10);
+                _state = RC_STATE_IDLE;
+                break;
+            }
             fillTelemetryDoc(doc, _activeEventType.c_str());
             serializeJson(doc, _tcpClient);
             _tcpClient.print('\n');
@@ -637,6 +658,9 @@ void ReceiverClient::startAsyncPush(const char* eventType) {
 
     if (!_tcpClient.connect(_config.serverHost.c_str(), _config.serverPort)) {
         _packetsFailed++;
+        if (_consecutiveFailures < 4) _consecutiveFailures++;
+        static const unsigned long backoffTable[] = { 10000UL, 20000UL, 40000UL, 60000UL };
+        _nextRetryAt = millis() + backoffTable[(_consecutiveFailures > 0 ? _consecutiveFailures - 1 : 0)];
         _lastSyncStatus = F("TCP Connection failed");
         _lastStatusCode = -2;
         if (_packetsFailed == 1 || (_packetsFailed % 10) == 0) {
@@ -656,6 +680,8 @@ void ReceiverClient::finishAsyncPush(bool ok) {
 
     if (ok) {
         _packetsSent++;
+        _consecutiveFailures = 0;
+        _nextRetryAt = 0;
         _lastStatusCode = 200;
         _lastSyncStatus = F("OK (Code 200)");
         if (_rxLen > 0) {
@@ -666,6 +692,9 @@ void ReceiverClient::finishAsyncPush(bool ok) {
         }
     } else {
         _packetsFailed++;
+        if (_consecutiveFailures < 4) _consecutiveFailures++;
+        static const unsigned long backoffTable[] = { 10000UL, 20000UL, 40000UL, 60000UL };
+        _nextRetryAt = millis() + backoffTable[(_consecutiveFailures > 0 ? _consecutiveFailures - 1 : 0)];
         _lastStatusCode = -2;
         _lastSyncStatus = F("TCP ACK Timeout");
         _lastServerResponse = F("Timeout waiting for server ACK");
@@ -753,7 +782,14 @@ bool ReceiverClient::sendTcpSync(const char* eventType, String& outResponse, int
     }
 
     // Direct streaming to socket - no intermediate payload String!
-    DynamicJsonDocument doc(3072);
+    size_t docCap = (GpioManager::getInstance().getChannelCount() > 8) ? 3072 : 1792;
+    DynamicJsonDocument doc(docCap);
+    if (doc.capacity() == 0) {
+        outCode = -1;
+        outResponse = F("Low heap (OOM)");
+        client.stop(10);
+        return false;
+    }
     fillTelemetryDoc(doc, eventType);
     serializeJson(doc, client);
     client.print('\n');
@@ -968,6 +1004,8 @@ ReceiverClient::ReceiverClient()
       _pendingStateChange(false),
       _state(RC_STATE_IDLE),
       _stateStartTime(0),
+      _nextRetryAt(0),
+      _consecutiveFailures(0),
       _activeEventType(""),
       _rxLen(0),
       _pendingSensorEvent(false),
@@ -1027,6 +1065,7 @@ void ReceiverClient::loop() {
             if (_pendingSensorEvent && (now - _lastSensorPushTime >= 350)) {
                 _pendingSensorEvent = false;
                 _lastSensorPushTime = now;
+                _nextRetryAt = 0;
                 startAsyncPush("sensor_event");
                 break;
             }
@@ -1036,15 +1075,16 @@ void ReceiverClient::loop() {
                 if (now - _lastStateChangePushTime >= 400) {
                     _pendingStateChange = false;
                     _lastStateChangePushTime = now;
+                    _nextRetryAt = 0;
                     startAsyncPush("gpio_change");
                 }
                 break;
             }
 
-            // 2. Periodic heartbeat / telemetry reporting (if reportIntervalSec > 0)
+            // 3. Periodic heartbeat / telemetry reporting (with exponential backoff on failures)
             if (_config.reportIntervalSec > 0) {
                 unsigned long intervalMs = _config.reportIntervalSec * 1000UL;
-                if (now - _lastReportTime >= intervalMs) {
+                if ((now - _lastReportTime >= intervalMs) && (_nextRetryAt == 0 || (long)(now - _nextRetryAt) >= 0)) {
                     _lastReportTime = now;
                     startAsyncPush("heartbeat");
                 }
@@ -1063,7 +1103,16 @@ void ReceiverClient::loop() {
             }
 
             // Stream telemetry JSON directly into WiFiClient - zero intermediate String on heap!
-            DynamicJsonDocument doc(3072);
+            size_t docCap = (GpioManager::getInstance().getChannelCount() > 8) ? 3072 : 1792;
+            DynamicJsonDocument doc(docCap);
+            if (doc.capacity() == 0) {
+                _packetsFailed++;
+                _lastSyncStatus = F("Low heap (OOM)");
+                _lastStatusCode = -1;
+                _tcpClient.stop(10);
+                _state = RC_STATE_IDLE;
+                break;
+            }
             fillTelemetryDoc(doc, _activeEventType.c_str());
             serializeJson(doc, _tcpClient);
             _tcpClient.print('\n');
@@ -1127,6 +1176,9 @@ void ReceiverClient::startAsyncPush(const char* eventType) {
 
     if (!_tcpClient.connect(_config.serverHost.c_str(), _config.serverPort)) {
         _packetsFailed++;
+        if (_consecutiveFailures < 4) _consecutiveFailures++;
+        static const unsigned long backoffTable[] = { 10000UL, 20000UL, 40000UL, 60000UL };
+        _nextRetryAt = millis() + backoffTable[(_consecutiveFailures > 0 ? _consecutiveFailures - 1 : 0)];
         _lastSyncStatus = F("TCP Connection failed");
         _lastStatusCode = -2;
         if (_packetsFailed == 1 || (_packetsFailed % 10) == 0) {
@@ -1146,6 +1198,8 @@ void ReceiverClient::finishAsyncPush(bool ok) {
 
     if (ok) {
         _packetsSent++;
+        _consecutiveFailures = 0;
+        _nextRetryAt = 0;
         _lastStatusCode = 200;
         _lastSyncStatus = F("OK (Code 200)");
         if (_rxLen > 0) {
@@ -1156,6 +1210,9 @@ void ReceiverClient::finishAsyncPush(bool ok) {
         }
     } else {
         _packetsFailed++;
+        if (_consecutiveFailures < 4) _consecutiveFailures++;
+        static const unsigned long backoffTable[] = { 10000UL, 20000UL, 40000UL, 60000UL };
+        _nextRetryAt = millis() + backoffTable[(_consecutiveFailures > 0 ? _consecutiveFailures - 1 : 0)];
         _lastStatusCode = -2;
         _lastSyncStatus = F("TCP ACK Timeout");
         _lastServerResponse = F("Timeout waiting for server ACK");
@@ -1218,11 +1275,11 @@ void ReceiverClient::fillTelemetryDoc(DynamicJsonDocument& doc, const char* even
         doc["token"] = _config.authToken;
     }
 
-    if (strcmp(eventType, "sensor_event") == 0 && _sensorType[0] != '\0') {
+    if (strcmp_P(eventType, PSTR("sensor_event")) == 0 && _sensorType[0] != '\0') {
         doc["sensor_type"] = _sensorType;
         doc["pin"] = _sensorPin;
         if (_sensorChannelId > 0) doc["channel_id"] = _sensorChannelId;
-        if (strcmp(_sensorType, "IR_RECEIVER") == 0) {
+        if (strcmp_P(_sensorType, PSTR("IR_RECEIVER")) == 0) {
             doc["ir_code"] = _sensorValue;
             doc["ir_protocol"] = _sensorProto;
         }
@@ -1268,7 +1325,14 @@ bool ReceiverClient::sendHttp(const char* eventType, String& outResponse, int& o
         http.addHeader(F("Authorization"), "Bearer " + _config.authToken);
     }
 
-    DynamicJsonDocument doc(3072);
+    size_t docCap = (GpioManager::getInstance().getChannelCount() > 8) ? 3072 : 1792;
+    DynamicJsonDocument doc(docCap);
+    if (doc.capacity() == 0) {
+        outCode = -1;
+        outResponse = F("Low heap (OOM)");
+        http.end();
+        return false;
+    }
     fillTelemetryDoc(doc, eventType);
     String payload;
     serializeJson(doc, payload);
@@ -1298,7 +1362,14 @@ bool ReceiverClient::sendTcpSync(const char* eventType, String& outResponse, int
     }
 
     // Direct streaming to socket - no intermediate payload String!
-    DynamicJsonDocument doc(3072);
+    size_t docCap = (GpioManager::getInstance().getChannelCount() > 8) ? 3072 : 1792;
+    DynamicJsonDocument doc(docCap);
+    if (doc.capacity() == 0) {
+        outCode = -1;
+        outResponse = F("Low heap (OOM)");
+        client.stop(10);
+        return false;
+    }
     fillTelemetryDoc(doc, eventType);
     serializeJson(doc, client);
     client.print('\n');
@@ -1450,32 +1521,32 @@ void ReceiverClient::setConfig(const ReceiverConfig& cfg) {
 }
 
 void ReceiverClient::toJson(JsonObject& obj) const {
-    obj["enabled"] = _config.enabled;
-    obj["serverHost"] = _config.serverHost;
-    obj["serverPort"] = _config.serverPort;
-    obj["protocol"] = (int)_config.protocol;
-    obj["protocolName"] = (_config.protocol == RECEIVER_PROTO_HTTP) ? F("HTTP POST (REST)") : F("Raw TCP Socket (Stream)");
-    obj["httpPath"] = _config.httpPath;
-    obj["reportIntervalSec"] = _config.reportIntervalSec;
-    obj["sendOnStateChange"] = _config.sendOnStateChange;
-    obj["nodeId"] = _config.nodeId;
-    obj["nodeName"] = _config.nodeName;
-    obj["authToken"] = _config.authToken;
+    obj[F("enabled")] = _config.enabled;
+    obj[F("serverHost")] = _config.serverHost;
+    obj[F("serverPort")] = _config.serverPort;
+    obj[F("protocol")] = (int)_config.protocol;
+    obj[F("protocolName")] = (_config.protocol == RECEIVER_PROTO_HTTP) ? F("HTTP POST (REST)") : F("Raw TCP Socket (Stream)");
+    obj[F("httpPath")] = _config.httpPath;
+    obj[F("reportIntervalSec")] = _config.reportIntervalSec;
+    obj[F("sendOnStateChange")] = _config.sendOnStateChange;
+    obj[F("nodeId")] = _config.nodeId;
+    obj[F("nodeName")] = _config.nodeName;
+    obj[F("authToken")] = _config.authToken;
 }
 
 void ReceiverClient::getStatusJson(JsonObject& obj) const {
     toJson(obj);
-    obj["packetsSent"] = _packetsSent;
-    obj["packetsFailed"] = _packetsFailed;
-    obj["lastSyncTimestamp"] = _lastSyncTimestamp;
-    obj["lastSyncStatus"] = _lastSyncStatus;
-    obj["lastStatusCode"] = _lastStatusCode;
-    obj["lastServerResponse"] = _lastServerResponse;
-    obj["staConnected"] = WifiManager::getInstance().isSTAConnected();
+    obj[F("packetsSent")] = _packetsSent;
+    obj[F("packetsFailed")] = _packetsFailed;
+    obj[F("lastSyncTimestamp")] = _lastSyncTimestamp;
+    obj[F("lastSyncStatus")] = _lastSyncStatus;
+    obj[F("lastStatusCode")] = _lastStatusCode;
+    obj[F("lastServerResponse")] = _lastServerResponse;
+    obj[F("staConnected")] = WifiManager::getInstance().isSTAConnected();
     String dest = (_config.protocol == RECEIVER_PROTO_HTTP)
-        ? ("http://" + _config.serverHost + ":" + String(_config.serverPort) + _config.httpPath)
-        : ("tcp://" + _config.serverHost + ":" + String(_config.serverPort));
-    obj["serverEndpoint"] = dest;
+        ? (String(F("http://")) + _config.serverHost + ':' + String(_config.serverPort) + _config.httpPath)
+        : (String(F("tcp://")) + _config.serverHost + ':' + String(_config.serverPort));
+    obj[F("serverEndpoint")] = dest;
 }
 
 bool ReceiverClient::loadFromStorage() {
@@ -1484,21 +1555,21 @@ bool ReceiverClient::loadFromStorage() {
         return false;
     }
 
-    _config.enabled = doc["enabled"] | false;
-    _config.serverHost = doc["serverHost"] | "192.168.1.10";
-    _config.serverPort = doc["serverPort"] | 2000;
-    _config.protocol = (ReceiverProtocol)(doc["protocol"] | (int)RECEIVER_PROTO_HTTP);
-    _config.httpPath = doc["httpPath"] | "/api/node/telemetry";
-    _config.reportIntervalSec = doc["reportIntervalSec"] | 10;
-    _config.sendOnStateChange = doc.containsKey("sendOnStateChange") ? doc["sendOnStateChange"].as<bool>() : true;
-    _config.nodeName = doc["nodeName"] | "SmartHome-Node";
-    _config.authToken = doc["authToken"] | "";
+    _config.enabled = doc[F("enabled")] | false;
+    _config.serverHost = doc[F("serverHost")] | String(F("192.168.1.10"));
+    _config.serverPort = doc[F("serverPort")] | 2000;
+    _config.protocol = (ReceiverProtocol)(doc[F("protocol")] | (int)RECEIVER_PROTO_HTTP);
+    _config.httpPath = doc[F("httpPath")] | String(F("/api/node/telemetry"));
+    _config.reportIntervalSec = doc[F("reportIntervalSec")] | 10;
+    _config.sendOnStateChange = doc.containsKey(F("sendOnStateChange")) ? doc[F("sendOnStateChange")].as<bool>() : true;
+    _config.nodeName = doc[F("nodeName")] | String(F("SmartHome-Node"));
+    _config.authToken = doc[F("authToken")] | "";
 
-    if (doc.containsKey("nodeId")) {
-        String savedId = doc["nodeId"].as<String>();
+    if (doc.containsKey(F("nodeId"))) {
+        String savedId = doc[F("nodeId")].as<String>();
         savedId.trim();
         // Ignore generic placeholder names so permanent hardware MAC ID is retained
-        if (savedId.length() > 0 && !savedId.equalsIgnoreCase("NODE-ESP8266-4MB") && !savedId.equalsIgnoreCase("NODE-DEFAULT")) {
+        if (savedId.length() > 0 && !savedId.equalsIgnoreCase(F("NODE-ESP8266-4MB")) && !savedId.equalsIgnoreCase(F("NODE-DEFAULT"))) {
             _config.nodeId = savedId;
         }
     }

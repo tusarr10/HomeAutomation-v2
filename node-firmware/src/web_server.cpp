@@ -2172,6 +2172,10 @@ void WebServerManager::registerApiRoutes() {
         if (!checkAuthOrReject()) return;
 
         DynamicJsonDocument backupDoc(4096);
+        if (backupDoc.capacity() == 0) {
+            sendJsonResponse(503, false, F("Low memory"));
+            return;
+        }
         DeserializationError err = deserializeJson(backupDoc, _server.arg("plain"));
         if (err) {
             sendJsonResponse(400, false, F("Invalid JSON backup file"));
@@ -2260,7 +2264,11 @@ void WebServerManager::registerApiRoutes() {
     _server.on("/api/fs/list", HTTP_GET, [this]() {
         if (!checkAuthOrReject()) return;
 
-        DynamicJsonDocument doc(4096);
+        DynamicJsonDocument doc(2048);
+        if (doc.capacity() == 0) {
+            sendJsonResponse(503, false, F("Low memory"));
+            return;
+        }
         JsonArray files = doc.createNestedArray("files");
 
         auto listDirRecursive = [&](auto& self, const String& path) -> void {
@@ -2629,10 +2637,14 @@ bool WebServerManager::handleFileRead(String path) {
     else if (path.endsWith(".png")) contentType = "image/png";
     else if (path.endsWith(".ico")) contentType = "image/x-icon";
 
-    auto applyCacheHeaders = [this]() {
-        _server.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
-        _server.sendHeader(F("Pragma"), F("no-cache"));
-        _server.sendHeader(F("Expires"), F("0"));
+    auto applyCacheHeaders = [this, &path]() {
+        if (path.endsWith(".js") || path.endsWith(".css")) {
+            _server.sendHeader(F("Cache-Control"), F("public, max-age=86400"));
+        } else {
+            _server.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
+            _server.sendHeader(F("Pragma"), F("no-cache"));
+            _server.sendHeader(F("Expires"), F("0"));
+        }
     };
 
     // Check gzip compressed version first (streamFile adds Content-Encoding: gzip automatically if filename ends in .gz)
@@ -2803,8 +2815,8 @@ bool WebServerManager::checkAuthOrReject() {
 
     // 2. Allow HTTP Basic Authentication if provided (Central Server / scripts)
     String adminUser = AuthManager::getInstance().getAdminUsername();
-    if (_server.hasHeader("Authorization")) {
-        String authHdr = _server.header("Authorization");
+    if (_server.hasHeader(F("Authorization"))) {
+        String authHdr = _server.header(F("Authorization"));
         if (authHdr.startsWith("Basic ")) {
             if (_server.authenticate(adminUser.c_str(), DEFAULT_ADMIN_PASS) ||
                 _server.authenticate(DEFAULT_ADMIN_USER, DEFAULT_ADMIN_PASS) ||
@@ -2822,16 +2834,16 @@ bool WebServerManager::checkAuthOrReject() {
             return true;
         }
     }
-    if (rcfg.authToken.length() > 0 && _server.hasHeader("Authorization")) {
-        String authHeader = _server.header("Authorization");
+    if (rcfg.authToken.length() > 0 && _server.hasHeader(F("Authorization"))) {
+        String authHeader = _server.header(F("Authorization"));
         if (authHeader == ("Bearer " + rcfg.authToken)) {
             return true;
         }
     }
 
     // 4. Central server User-Agent identification for automated services
-    if (_server.hasHeader("User-Agent")) {
-        String ua = _server.header("User-Agent");
+    if (_server.hasHeader(F("User-Agent"))) {
+        String ua = _server.header(F("User-Agent"));
         if (ua.startsWith("SmartHome-Central-")) {
             return true;
         }
@@ -2846,25 +2858,62 @@ bool WebServerManager::checkAuthOrReject() {
     }
 
     _server.sendHeader(F("Access-Control-Allow-Origin"), F("*"));
-    _server.send(401, "application/json", F("{\"success\":false,\"error\":\"Unauthorized\"}"));
+    _server.send(401, F("application/json"), F("{\"success\":false,\"error\":\"Unauthorized\"}"));
     return false;
 }
+
+namespace {
+class BufferedClientPrint : public Print {
+public:
+    explicit BufferedClientPrint(WiFiClient& client) : _client(client), _pos(0) {}
+    size_t write(uint8_t b) override {
+        _buf[_pos++] = b;
+        if (_pos == sizeof(_buf)) flush();
+        return 1;
+    }
+    size_t write(const uint8_t* data, size_t size) override {
+        size_t remaining = size;
+        while (remaining > 0) {
+            size_t space = sizeof(_buf) - _pos;
+            size_t chunk = (remaining < space) ? remaining : space;
+            memcpy(_buf + _pos, data, chunk);
+            _pos += chunk;
+            data += chunk;
+            remaining -= chunk;
+            if (_pos == sizeof(_buf)) flush();
+        }
+        return size;
+    }
+    void flush() override {
+        if (_pos > 0) {
+            _client.write(_buf, _pos);
+            _pos = 0;
+        }
+    }
+private:
+    WiFiClient& _client;
+    uint8_t _buf[256];
+    size_t _pos;
+};
+} // namespace
 
 void WebServerManager::sendJsonDoc(int code, const JsonDocument& doc) {
     _server.sendHeader(F("Access-Control-Allow-Origin"), F("*"));
     _server.setContentLength(measureJson(doc));
-    _server.send(code, "application/json", String());
+    _server.send(code, String(F("application/json")), String());
     WiFiClient client = _server.client();
-    serializeJson(doc, client);
+    BufferedClientPrint buffered(client);
+    serializeJson(doc, buffered);
+    buffered.flush();
 }
 
 void WebServerManager::sendJsonResponse(int code, bool success, const String& message) {
-    StaticJsonDocument<256> doc;
-    doc["success"] = success;
+    StaticJsonDocument<320> doc;
+    doc[F("success")] = success;
     if (success) {
-        doc["message"] = message;
+        doc[F("message")] = message;
     } else {
-        doc["error"] = message;
+        doc[F("error")] = message;
     }
     sendJsonDoc(code, doc);
 }
@@ -2888,7 +2937,7 @@ void WebServerManager::registerRoutes() {
             return;
         }
 
-        if (_server.uri() == "/" || _server.uri() == "/index.html") {
+        if (_server.uri() == F("/") || _server.uri() == F("/index.html")) {
             serveEmbeddedDashboard();
             return;
         }
@@ -2906,26 +2955,26 @@ void WebServerManager::registerRoutes() {
 
 void WebServerManager::registerCaptiveRoutes() {
     auto captiveRedirect = [this]() {
-        String target = String(F("http://")) + (WifiManager::getInstance().isAPActive() ? WiFi.softAPIP().toString() : WiFi.localIP().toString()) + F("/");
+        String target = F("http://") + (WifiManager::getInstance().isAPActive() ? WiFi.softAPIP().toString() : WiFi.localIP().toString()) + F("/");
         _server.sendHeader(F("Location"), target, true);
         _server.send(302, F("text/plain"), F(""));
     };
 
-    _server.on("/generate_204", captiveRedirect);
-    _server.on("/gen_204", captiveRedirect);
-    _server.on("/ncsi.txt", captiveRedirect);
-    _server.on("/hotspot-detect.html", captiveRedirect);
-    _server.on("/canonical.html", captiveRedirect);
-    _server.on("/connecttest.txt", captiveRedirect);
-    _server.on("/redirect", captiveRedirect);
-    _server.on("/success.txt", captiveRedirect);
+    _server.on(F("/generate_204"), captiveRedirect);
+    _server.on(F("/gen_204"), captiveRedirect);
+    _server.on(F("/ncsi.txt"), captiveRedirect);
+    _server.on(F("/hotspot-detect.html"), captiveRedirect);
+    _server.on(F("/canonical.html"), captiveRedirect);
+    _server.on(F("/connecttest.txt"), captiveRedirect);
+    _server.on(F("/redirect"), captiveRedirect);
+    _server.on(F("/success.txt"), captiveRedirect);
 }
 
 void WebServerManager::registerApiRoutes() {
     // === AUTHENTICATION ===
-    _server.on("/api/auth/login", HTTP_POST, [this]() {
+    _server.on(F("/api/auth/login"), HTTP_POST, [this]() {
         StaticJsonDocument<256> doc;
-        DeserializationError err = deserializeJson(doc, _server.arg("plain"));
+        DeserializationError err = deserializeJson(doc, _server.arg(F("plain")));
         if (err) {
             sendJsonResponse(400, false, F("Invalid JSON payload"));
             return;
@@ -2948,7 +2997,7 @@ void WebServerManager::registerApiRoutes() {
         }
     });
 
-    _server.on("/api/auth/check", HTTP_GET, [this]() {
+    _server.on(F("/api/auth/check"), HTTP_GET, [this]() {
         bool authed = AuthManager::getInstance().authenticate(_server);
         StaticJsonDocument<128> resp;
         resp["authenticated"] = authed;
@@ -2956,22 +3005,22 @@ void WebServerManager::registerApiRoutes() {
         sendJsonDoc(200, resp);
     });
 
-    _server.on("/api/auth/logout", HTTP_POST, [this]() {
+    _server.on(F("/api/auth/logout"), HTTP_POST, [this]() {
         AuthManager::getInstance().logout(_server);
         _server.sendHeader(F("Set-Cookie"), F("session=; Path=/; Max-Age=0"));
         sendJsonResponse(200, true, F("Logged out successfully"));
     });
 
-    _server.on("/api/auth/pair", HTTP_GET, [this]() {
+    _server.on(F("/api/auth/pair"), HTTP_GET, [this]() {
         StaticJsonDocument<128> doc;
         doc["paired"] = AuthManager::getInstance().isPaired();
         doc["adminUser"] = AuthManager::getInstance().getAdminUsername();
         sendJsonDoc(200, doc);
     });
 
-    _server.on("/api/auth/pair", HTTP_POST, [this]() {
+    _server.on(F("/api/auth/pair"), HTTP_POST, [this]() {
         StaticJsonDocument<256> doc;
-        DeserializationError err = deserializeJson(doc, _server.arg("plain"));
+        DeserializationError err = deserializeJson(doc, _server.arg(F("plain")));
         if (err) {
             sendJsonResponse(400, false, F("Invalid JSON payload"));
             return;
@@ -3000,7 +3049,7 @@ void WebServerManager::registerApiRoutes() {
         }
     });
 
-    _server.on("/api/auth/unpair", HTTP_POST, [this]() {
+    _server.on(F("/api/auth/unpair"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         if (AuthManager::getInstance().clearServerPairingKey()) {
@@ -3012,7 +3061,7 @@ void WebServerManager::registerApiRoutes() {
     });
 
     // === SYSTEM OVERVIEW & DIAGNOSTICS STATUS ===
-    _server.on("/api/status", HTTP_GET, [this]() {
+    _server.on(F("/api/status"), HTTP_GET, [this]() {
         static uint32_t s_minFreeHeap = 0;
         uint32_t freeHeap = ESP.getFreeHeap();
         if (s_minFreeHeap == 0 || freeHeap < s_minFreeHeap) {
@@ -3045,7 +3094,7 @@ void WebServerManager::registerApiRoutes() {
             switch (rst->reason) {
                 case 0: resetDetails = F("Power-on Reset (Cold boot / Power supply connected)"); break;
                 case 1: resetDetails = F("Hardware Watchdog Reset (System freeze / hardware lockup)"); break;
-                case 2: resetDetails = String(F("Exception Reset (Fatal CPU crash, exccause: ")) + String(rst->exccause) + F(")"); break;
+                case 2: resetDetails = F("Exception Reset (Fatal CPU crash, exccause: ") + String(rst->exccause) + F(")"); break;
                 case 3: resetDetails = F("Software Watchdog Reset (Task loop blocked / starved)"); break;
                 case 4: resetDetails = F("Software Reset (ESP.restart() triggered via Web / OTA)"); break;
                 case 5: resetDetails = F("Deep-Sleep Wakeup"); break;
@@ -3113,21 +3162,21 @@ void WebServerManager::registerApiRoutes() {
     });
 
     // === API DISCOVERY & CATALOG ===
-    _server.on("/api/all", HTTP_GET, [this]() {
+    _server.on(F("/api/all"), HTTP_GET, [this]() {
         extern const char API_CATALOG_JSON[];
         _server.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
-        _server.send_P(200, "application/json", API_CATALOG_JSON);
+        _server.send_P(200, PSTR("application/json"), API_CATALOG_JSON);
     });
 
     // === WI-FI MANAGEMENT ===
-    _server.on("/api/wifi/status", HTTP_GET, [this]() {
+    _server.on(F("/api/wifi/status"), HTTP_GET, [this]() {
         DynamicJsonDocument doc(512);
         JsonObject obj = doc.to<JsonObject>();
         WifiManager::getInstance().getStatusJson(obj);
         sendJsonDoc(200, doc);
     });
 
-    _server.on("/api/wifi/scan", HTTP_GET, [this]() {
+    _server.on(F("/api/wifi/scan"), HTTP_GET, [this]() {
         if (!checkAuthOrReject()) return;
 
         std::vector<ScannedNetwork> list;
@@ -3153,11 +3202,11 @@ void WebServerManager::registerApiRoutes() {
         sendJsonDoc(200, doc);
     });
 
-    _server.on("/api/wifi/connect", HTTP_POST, [this]() {
+    _server.on(F("/api/wifi/connect"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         DynamicJsonDocument doc(512);
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
         String ssid = doc["ssid"] | "";
         String pass = doc["password"] | "";
         bool useStatic = doc["useStaticIp"] | false;
@@ -3178,11 +3227,11 @@ void WebServerManager::registerApiRoutes() {
         Logger::log(String(F("[WIFI] Saved credentials for '")) + ssid + F("' (IP Mode: ") + (useStatic ? F("Static IP") : F("DHCP")) + F(")"));
     });
 
-    _server.on("/api/wifi/ip", HTTP_POST, [this]() {
+    _server.on(F("/api/wifi/ip"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         DynamicJsonDocument doc(512);
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
         bool useStatic = doc["useStaticIp"] | false;
         String staticIp = doc["staticIp"] | "";
         String gateway = doc["staticGateway"] | "";
@@ -3196,11 +3245,11 @@ void WebServerManager::registerApiRoutes() {
         Logger::log(String(F("[WIFI] Updated IP settings: Mode=")) + (useStatic ? F("Static IP") : F("DHCP")));
     });
 
-    _server.on("/api/wifi/mode", HTTP_POST, [this]() {
+    _server.on(F("/api/wifi/mode"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         StaticJsonDocument<128> doc;
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
         uint8_t mode = doc["mode"] | (uint8_t)WIFI_MODE_AP_ROUTER;
 
         WifiManager::getInstance().setMode(mode);
@@ -3208,7 +3257,7 @@ void WebServerManager::registerApiRoutes() {
         sendJsonResponse(200, true, F("Wi-Fi mode updated successfully"));
     });
 
-    _server.on("/api/wifi/reset", HTTP_POST, [this]() {
+    _server.on(F("/api/wifi/reset"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         WifiManager::getInstance().resetWifiCredentials();
         Logger::log(F("[WIFI] Wi-Fi credentials reset to factory defaults"));
@@ -3216,15 +3265,41 @@ void WebServerManager::registerApiRoutes() {
     });
 
     // === GPIO / RELAY MANAGEMENT ===
-    _server.on("/api/gpio", HTTP_GET, [this]() {
+    _server.on(F("/api/gpio"), HTTP_GET, [this]() {
         _server.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
-        DynamicJsonDocument doc(6144);
-        JsonArray arr = doc.to<JsonArray>();
-        GpioManager::getInstance().toJson(arr);
-        sendJsonDoc(200, doc);
+        _server.sendHeader(F("Access-Control-Allow-Origin"), F("*"));
+        GpioManager& mgr = GpioManager::getInstance();
+        if (_server.chunkedResponseModeStart_P(200, PSTR("application/json"))) {
+            _server.sendContent_P(PSTR("["), 1);
+            String chunk;
+            chunk.reserve(512);
+            bool first = true;
+            for (size_t i = 0; i < mgr.getChannelCount(); i++) {
+                StaticJsonDocument<768> chDoc;
+                JsonObject obj = chDoc.to<JsonObject>();
+                if (!mgr.getChannelJsonAt(i, obj, false)) continue;
+                chunk = "";
+                serializeJson(chDoc, chunk);
+                if (!first) _server.sendContent_P(PSTR(","), 1);
+                _server.sendContent(chunk);
+                first = false;
+                yield();
+            }
+            _server.sendContent_P(PSTR("]"), 1);
+            _server.chunkedResponseFinalize();
+        } else {
+            DynamicJsonDocument doc(2048);
+            if (doc.capacity() == 0) {
+                sendJsonResponse(503, false, F("Low memory"));
+                return;
+            }
+            JsonArray arr = doc.to<JsonArray>();
+            mgr.toJson(arr);
+            sendJsonDoc(200, doc);
+        }
     });
 
-    _server.on("/api/sensors", HTTP_GET, [this]() {
+    _server.on(F("/api/sensors"), HTTP_GET, [this]() {
         _server.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
         DynamicJsonDocument resp(2048);
         JsonArray arr = resp.createNestedArray("sensors");
@@ -3232,11 +3307,11 @@ void WebServerManager::registerApiRoutes() {
         sendJsonDoc(200, resp);
     });
 
-    _server.on("/api/gpio", HTTP_POST, [this]() {
+    _server.on(F("/api/gpio"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         DynamicJsonDocument doc(512);
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
 
         uint8_t pin = doc["pin"] | 255;
         String name = doc["name"] | "";
@@ -3254,11 +3329,11 @@ void WebServerManager::registerApiRoutes() {
         }
     });
 
-    _server.on("/api/gpio/update", HTTP_POST, [this]() {
+    _server.on(F("/api/gpio/update"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         DynamicJsonDocument doc(512);
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
 
         uint8_t id = doc["id"] | 0;
         String name = doc["name"] | "";
@@ -3277,11 +3352,11 @@ void WebServerManager::registerApiRoutes() {
         }
     });
 
-    _server.on("/api/gpio/delete", HTTP_POST, [this]() {
+    _server.on(F("/api/gpio/delete"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         StaticJsonDocument<128> doc;
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
         uint8_t id = doc["id"] | 0;
 
         if (GpioManager::getInstance().removeChannel(id)) {
@@ -3292,11 +3367,11 @@ void WebServerManager::registerApiRoutes() {
         }
     });
 
-    _server.on("/api/gpio/state", HTTP_POST, [this]() {
+    _server.on(F("/api/gpio/state"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         StaticJsonDocument<256> doc;
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
 
         uint8_t id = doc["id"] | 0;
         String action = doc["action"] | "";
@@ -3320,7 +3395,7 @@ void WebServerManager::registerApiRoutes() {
     });
 
     // === I2C & PCF8574 EXPANDER MANAGEMENT ===
-    _server.on("/api/i2c", HTTP_GET, [this]() {
+    _server.on(F("/api/i2c"), HTTP_GET, [this]() {
         StaticJsonDocument<384> doc;
         doc["enabled"] = GpioManager::getInstance().isI2cEnabled();
         doc["sdaPin"] = GpioManager::getInstance().getI2cSdaPin();
@@ -3340,11 +3415,11 @@ void WebServerManager::registerApiRoutes() {
         sendJsonDoc(200, doc);
     });
 
-    _server.on("/api/i2c", HTTP_POST, [this]() {
+    _server.on(F("/api/i2c"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         DynamicJsonDocument doc(256);
-        DeserializationError err = deserializeJson(doc, _server.arg("plain"));
+        DeserializationError err = deserializeJson(doc, _server.arg(F("plain")));
         if (err) {
             sendJsonResponse(400, false, F("Invalid JSON payload"));
             return;
@@ -3368,17 +3443,17 @@ void WebServerManager::registerApiRoutes() {
         }
     });
 
-    _server.on("/api/i2c/auto-channels", HTTP_POST, [this]() {
+    _server.on(F("/api/i2c/auto-channels"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         bool res = GpioManager::getInstance().addPcfChannels();
         sendJsonResponse(200, true, res ? F("Added 8 PCF8574 relay channels (P0-P7)") : F("PCF8574 channels already populated"));
     });
 
-    _server.on("/api/i2c/scan", HTTP_GET, [this]() {
+    _server.on(F("/api/i2c/scan"), HTTP_GET, [this]() {
         uint8_t sda = GpioManager::getInstance().getI2cSdaPin();
         uint8_t scl = GpioManager::getInstance().getI2cSclPin();
-        if (_server.hasArg("sda")) sda = _server.arg("sda").toInt();
-        if (_server.hasArg("scl")) scl = _server.arg("scl").toInt();
+        if (_server.hasArg(F("sda"))) sda = _server.arg(F("sda")).toInt();
+        if (_server.hasArg(F("scl"))) scl = _server.arg(F("scl")).toInt();
 
 #if FEATURE_PCF8574
         std::vector<uint8_t> addrs = Pcf8574Driver::getInstance().scanBus(sda, scl);
@@ -3410,53 +3485,53 @@ void WebServerManager::registerApiRoutes() {
 
 #if FEATURE_HW_DIAGNOSTICS
     // === DEV HARDWARE DIAGNOSTICS MONITOR ===
-    _server.on("/diag", HTTP_GET, [this]() {
+    _server.on(F("/diag"), HTTP_GET, [this]() {
         _server.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
-        _server.send_P(200, "text/html; charset=UTF-8", HW_DIAG_HTML);
+        _server.send_P(200, PSTR("text/html; charset=UTF-8"), HW_DIAG_HTML);
     });
 
-    _server.on("/api/diag", HTTP_GET, [this]() {
+    _server.on(F("/api/diag"), HTTP_GET, [this]() {
         DynamicJsonDocument doc(4096);
         HwDiagEngine::getInstance().toJson(doc);
         sendJsonDoc(200, doc);
     });
 
-    _server.on("/api/diag/mode", HTTP_POST, [this]() {
+    _server.on(F("/api/diag/mode"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
-        String rail = _server.hasArg("rail") ? _server.arg("rail") : "3v3";
+        String rail = _server.hasArg(F("rail")) ? _server.arg(F("rail")) : "3v3";
         DiagRailMode mode = (rail.equalsIgnoreCase("5v")) ? DIAG_RAIL_5V : DIAG_RAIL_3V3;
         HwDiagEngine::getInstance().setRailMode(mode);
         sendJsonResponse(200, true, (mode == DIAG_RAIL_5V) ? F("Active rail tag set to 5V") : F("Active rail tag set to 3.3V"));
     });
 
-    _server.on("/api/diag/reset", HTTP_POST, [this]() {
+    _server.on(F("/api/diag/reset"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         HwDiagEngine::getInstance().resetStats();
         sendJsonResponse(200, true, F("Diagnostic counters and logs cleared"));
     });
 
-    _server.on("/api/diag/resync", HTTP_POST, [this]() {
+    _server.on(F("/api/diag/resync"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         bool ok = HwDiagEngine::getInstance().resyncPcfOutputs();
         sendJsonResponse(ok ? 200 : 500, ok, ok ? F("PCF8574 outputs re-synced") : F("Failed to re-sync PCF8574"));
     });
 
-    _server.on("/api/diag/config", HTTP_POST, [this]() {
+    _server.on(F("/api/diag/config"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
-        float scale = _server.hasArg("scale") ? _server.arg("scale").toFloat() : 1.0f;
-        float thresh = _server.hasArg("thresh") ? _server.arg("thresh").toFloat() : 0.0f;
-        bool autoResync = _server.hasArg("autoResync") && (_server.arg("autoResync") == "1" || _server.arg("autoResync") == "true");
+        float scale = _server.hasArg(F("scale")) ? _server.arg(F("scale")).toFloat() : 1.0f;
+        float thresh = _server.hasArg(F("thresh")) ? _server.arg(F("thresh")).toFloat() : 0.0f;
+        bool autoResync = _server.hasArg(F("autoResync")) && (_server.arg(F("autoResync")) == "1" || _server.arg(F("autoResync")) == "true");
         HwDiagEngine::getInstance().setConfig(scale, thresh, autoResync);
         sendJsonResponse(200, true, F("Diagnostic config updated"));
     });
 
-    _server.on("/api/diag/toggle", HTTP_POST, [this]() {
+    _server.on(F("/api/diag/toggle"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
-        if (!_server.hasArg("bit")) {
+        if (!_server.hasArg(F("bit"))) {
             sendJsonResponse(400, false, F("Missing bit parameter"));
             return;
         }
-        int bit = _server.arg("bit").toInt();
+        int bit = _server.arg(F("bit")).toInt();
         if (bit < 0 || bit > 7) {
             sendJsonResponse(400, false, F("Invalid bit (0..7)"));
             return;
@@ -3473,18 +3548,18 @@ void WebServerManager::registerApiRoutes() {
 #endif
 
     // === AUTOMATION RULES ===
-    _server.on("/api/automation", HTTP_GET, [this]() {
+    _server.on(F("/api/automation"), HTTP_GET, [this]() {
         DynamicJsonDocument doc(1024);
         JsonArray arr = doc.to<JsonArray>();
         AutomationEngine::getInstance().toJson(arr);
         sendJsonDoc(200, doc);
     });
 
-    _server.on("/api/automation", HTTP_POST, [this]() {
+    _server.on(F("/api/automation"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         DynamicJsonDocument doc(512);
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
 
         String name = doc["name"] | "";
         uint8_t type = doc["type"] | 0;
@@ -3503,10 +3578,10 @@ void WebServerManager::registerApiRoutes() {
         }
     });
 
-    _server.on("/api/automation/toggle", HTTP_POST, [this]() {
+    _server.on(F("/api/automation/toggle"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         StaticJsonDocument<128> doc;
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
         uint8_t id = doc["id"] | 0;
         if (AutomationEngine::getInstance().toggleRule(id)) {
             sendJsonResponse(200, true, F("Rule toggled"));
@@ -3515,10 +3590,10 @@ void WebServerManager::registerApiRoutes() {
         }
     });
 
-    _server.on("/api/automation/delete", HTTP_POST, [this]() {
+    _server.on(F("/api/automation/delete"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         StaticJsonDocument<128> doc;
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
         uint8_t id = doc["id"] | 0;
         if (AutomationEngine::getInstance().removeRule(id)) {
             sendJsonResponse(200, true, F("Rule deleted"));
@@ -3528,7 +3603,7 @@ void WebServerManager::registerApiRoutes() {
     });
 
     // === SETTINGS & MAINTENANCE ===
-    _server.on("/api/settings", HTTP_GET, [this]() {
+    _server.on(F("/api/settings"), HTTP_GET, [this]() {
         DynamicJsonDocument doc(512);
         doc["deviceName"] = _deviceName;
         doc["apSsid"] = WifiManager::getInstance().getApSsid();
@@ -3544,7 +3619,7 @@ void WebServerManager::registerApiRoutes() {
         sendJsonDoc(200, doc);
     });
 
-    _server.on("/api/settings/ntp-sync", HTTP_POST, [this]() {
+    _server.on(F("/api/settings/ntp-sync"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         AutomationEngine::getInstance().syncNtp();
         Logger::log(F("[NTP] Immediate NTP synchronization triggered"));
@@ -3556,11 +3631,11 @@ void WebServerManager::registerApiRoutes() {
         sendJsonDoc(200, res);
     });
 
-    _server.on("/api/settings", HTTP_POST, [this]() {
+    _server.on(F("/api/settings"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         DynamicJsonDocument doc(512);
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
 
         if (doc.containsKey("deviceName")) {
             setDeviceName(doc["deviceName"].as<String>());
@@ -3585,11 +3660,11 @@ void WebServerManager::registerApiRoutes() {
         sendJsonResponse(200, true, F("Settings saved"));
     });
 
-    _server.on("/api/settings/password", HTTP_POST, [this]() {
+    _server.on(F("/api/settings/password"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         StaticJsonDocument<256> doc;
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
 
         String curr = doc["currentPassword"] | "";
         String next = doc["newPassword"] | "";
@@ -3603,18 +3678,18 @@ void WebServerManager::registerApiRoutes() {
     });
 
     // === CENTRAL RECEIVER & MULTI-NODE TELEMETRY ===
-    _server.on("/api/receiver", HTTP_GET, [this]() {
+    _server.on(F("/api/receiver"), HTTP_GET, [this]() {
         DynamicJsonDocument doc(1024);
         JsonObject obj = doc.to<JsonObject>();
         ReceiverClient::getInstance().getStatusJson(obj);
         sendJsonDoc(200, doc);
     });
 
-    _server.on("/api/receiver", HTTP_POST, [this]() {
+    _server.on(F("/api/receiver"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         DynamicJsonDocument doc(1024);
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
 
         ReceiverConfig cfg = ReceiverClient::getInstance().getConfig();
         if (doc.containsKey("enabled")) cfg.enabled = doc["enabled"].as<bool>();
@@ -3647,7 +3722,7 @@ void WebServerManager::registerApiRoutes() {
         sendJsonResponse(200, true, F("Receiver server configuration saved successfully"));
     });
 
-    _server.on("/api/receiver/test", HTTP_POST, [this]() {
+    _server.on(F("/api/receiver/test"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         unsigned long startMs = millis();
@@ -3662,15 +3737,15 @@ void WebServerManager::registerApiRoutes() {
         resp["durationMs"] = dur;
         resp["response"] = result;
         if (ok) {
-            resp["message"] = String(F("Successfully connected! Server responded in ")) + String(dur) + F("ms");
+            resp["message"] = F("Successfully connected! Server responded in ") + String(dur) + F("ms");
         } else {
-            resp["message"] = String(F("Test failed: ")) + result;
+            resp["message"] = F("Test failed: ") + result;
         }
 
         sendJsonDoc(200, resp);
     });
 
-    _server.on("/api/receiver/push", HTTP_POST, [this]() {
+    _server.on(F("/api/receiver/push"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         String result;
@@ -3686,21 +3761,25 @@ void WebServerManager::registerApiRoutes() {
         sendJsonDoc(200, resp);
     });
 
-    _server.on("/api/logs", HTTP_GET, [this]() {
-        DynamicJsonDocument doc(3072);
+    _server.on(F("/api/logs"), HTTP_GET, [this]() {
+        DynamicJsonDocument doc(1536);
+        if (doc.capacity() == 0) {
+            sendJsonResponse(503, false, F("Low memory"));
+            return;
+        }
         JsonArray arr = doc.to<JsonArray>();
         Logger::getLogsJson(arr);
         sendJsonDoc(200, doc);
     });
 
-    _server.on("/api/system/reboot", HTTP_POST, [this]() {
+    _server.on(F("/api/system/reboot"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         sendJsonResponse(200, true, F("Rebooting ESP8266..."));
         delay(500);
         ESP.restart();
     });
 
-    _server.on("/api/system/factory-reset", HTTP_POST, [this]() {
+    _server.on(F("/api/system/factory-reset"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         Logger::log(F("[SYS] Factory reset triggered by administrator!"));
         StorageManager::getInstance().factoryReset();
@@ -3710,14 +3789,14 @@ void WebServerManager::registerApiRoutes() {
     });
 
     // === OTA FIRMWARE / FILESYSTEM UPLOAD ===
-    _server.on("/api/ota/upload", HTTP_POST, [this]() {
+    _server.on(F("/api/ota/upload"), HTTP_POST, [this]() {
         OtaManager::getInstance().handleUploadEnd(_server);
     }, [this]() {
         HTTPUpload& upload = _server.upload();
         if (upload.status == UPLOAD_FILE_START) {
-            String typeParam = _server.hasArg("type") ? _server.arg("type") : "";
-            if (_server.hasHeader("X-File-MD5")) {
-                OtaManager::getInstance().setExpectedMD5(_server.header("X-File-MD5"));
+            String typeParam = _server.hasArg(F("type")) ? _server.arg(F("type")) : "";
+            if (_server.hasHeader(F("X-File-MD5"))) {
+                OtaManager::getInstance().setExpectedMD5(_server.header(F("X-File-MD5")));
             }
             OtaManager::getInstance().handleUploadStart(upload.filename, typeParam);
         } else if (upload.status == UPLOAD_FILE_WRITE) {
@@ -3730,7 +3809,7 @@ void WebServerManager::registerApiRoutes() {
     });
 
     // === DOWNLOAD RUNNING FIRMWARE BINARY TO BROWSER ===
-    _server.on("/api/firmware/download", HTTP_GET, [this]() {
+    _server.on(F("/api/firmware/download"), HTTP_GET, [this]() {
         uint32_t sketchSize = ESP.getSketchSize();
         if (sketchSize == 0 || sketchSize > 1048576) {
             sendJsonResponse(500, false, F("Unable to determine sketch size"));
@@ -3746,7 +3825,7 @@ void WebServerManager::registerApiRoutes() {
         _server.sendHeader(F("Content-Length"), String(sketchSize));
         _server.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
         _server.setContentLength(sketchSize);
-        _server.send(200, "application/octet-stream", "");
+        _server.send(200, F("application/octet-stream"), "");
 
         WiFiClient client = _server.client();
         uint32_t offset = 0;
@@ -3773,7 +3852,7 @@ void WebServerManager::registerApiRoutes() {
     });
 
     // === DOWNLOAD CONFIGURATION & SETTINGS BACKUP (.JSON) ===
-    _server.on("/api/backup/download", HTTP_GET, [this]() {
+    _server.on(F("/api/backup/download"), HTTP_GET, [this]() {
         StaticJsonDocument<256> metaDoc;
         metaDoc["nodeId"] = ReceiverClient::getInstance().getConfig().nodeId;
         metaDoc["nodeName"] = ReceiverClient::getInstance().getConfig().nodeName;
@@ -3813,12 +3892,12 @@ void WebServerManager::registerApiRoutes() {
 
         String nodeMac = WiFi.macAddress();
         nodeMac.replace(":", "");
-        String filename = String(F("smarthome_config_")) + nodeMac + F(".json");
+        String filename = F("smarthome_config_") + nodeMac + F(".json");
 
         _server.sendHeader(F("Content-Disposition"), String(F("attachment; filename=\"")) + filename + F("\""));
         _server.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
         _server.setContentLength(totalLen);
-        _server.send(200, "application/json", String());
+        _server.send(200, F("application/json"), String());
 
         WiFiClient client = _server.client();
         client.write((const uint8_t*)header.c_str(), header.length());
@@ -3843,11 +3922,15 @@ void WebServerManager::registerApiRoutes() {
     });
 
     // === RESTORE CONFIGURATION FROM BACKUP (.JSON) ===
-    _server.on("/api/backup/restore", HTTP_POST, [this]() {
+    _server.on(F("/api/backup/restore"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         DynamicJsonDocument backupDoc(4096);
-        DeserializationError err = deserializeJson(backupDoc, _server.arg("plain"));
+        if (backupDoc.capacity() == 0) {
+            sendJsonResponse(503, false, F("Low memory"));
+            return;
+        }
+        DeserializationError err = deserializeJson(backupDoc, _server.arg(F("plain")));
         if (err) {
             sendJsonResponse(400, false, F("Invalid JSON backup file"));
             return;
@@ -3898,14 +3981,14 @@ void WebServerManager::registerApiRoutes() {
     });
 
     // === DIRECT LITTLEFS ASSET UPLOAD ===
-    _server.on("/api/fs/upload", HTTP_POST, [this]() {
+    _server.on(F("/api/fs/upload"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         sendJsonResponse(200, true, F("File uploaded to LittleFS successfully"));
     }, [this]() {
         const ReceiverConfig& rcfg = ReceiverClient::getInstance().getConfig();
         bool authOk = AuthManager::getInstance().authenticate(_server);
         if (!authOk && rcfg.enabled && rcfg.serverHost.length() > 0 && _server.client().remoteIP().toString() == rcfg.serverHost) authOk = true;
-        if (!authOk && rcfg.authToken.length() > 0 && _server.hasHeader("Authorization") && _server.header("Authorization") == ("Bearer " + rcfg.authToken)) authOk = true;
+        if (!authOk && rcfg.authToken.length() > 0 && _server.hasHeader(F("Authorization")) && _server.header(F("Authorization")) == ("Bearer " + rcfg.authToken)) authOk = true;
         if (!authOk && rcfg.authToken.length() == 0) authOk = true;
         if (!authOk) return;
 
@@ -3932,10 +4015,14 @@ void WebServerManager::registerApiRoutes() {
     });
 
     // === LITTLEFS FILESYSTEM MANAGEMENT API ===
-    _server.on("/api/fs/list", HTTP_GET, [this]() {
+    _server.on(F("/api/fs/list"), HTTP_GET, [this]() {
         if (!checkAuthOrReject()) return;
 
-        DynamicJsonDocument doc(4096);
+        DynamicJsonDocument doc(2048);
+        if (doc.capacity() == 0) {
+            sendJsonResponse(503, false, F("Low memory"));
+            return;
+        }
         JsonArray files = doc.createNestedArray("files");
 
         auto listDirRecursive = [&](auto& self, const String& path) -> void {
@@ -3966,15 +4053,15 @@ void WebServerManager::registerApiRoutes() {
         sendJsonDoc(200, doc);
     });
 
-    _server.on("/api/fs/download", HTTP_GET, [this]() {
+    _server.on(F("/api/fs/download"), HTTP_GET, [this]() {
         if (!checkAuthOrReject()) return;
 
-        if (!_server.hasArg("path")) {
+        if (!_server.hasArg(F("path"))) {
             sendJsonResponse(400, false, F("Query parameter 'path' required"));
             return;
         }
 
-        String path = _server.arg("path");
+        String path = _server.arg(F("path"));
         if (path.indexOf("..") >= 0) {
             sendJsonResponse(400, false, F("Directory traversal rejected"));
             return;
@@ -3990,15 +4077,15 @@ void WebServerManager::registerApiRoutes() {
         String filename = path.substring(path.lastIndexOf('/') + 1);
         _server.sendHeader(F("Content-Disposition"), "attachment; filename=\"" + filename + "\"");
         _server.sendHeader(F("Cache-Control"), F("no-cache"));
-        _server.streamFile(file, "application/octet-stream");
+        _server.streamFile(file, String(F("application/octet-stream")));
         file.close();
     });
 
-    _server.on("/api/fs/delete", HTTP_POST, [this]() {
+    _server.on(F("/api/fs/delete"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         DynamicJsonDocument doc(256);
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
         String path = doc["path"] | "";
 
         if (path.length() == 0 || path.indexOf("..") >= 0) {
@@ -4020,14 +4107,18 @@ void WebServerManager::registerApiRoutes() {
         }
     });
 
-    _server.on("/api/fs/save-content", HTTP_POST, [this]() {
+    _server.on(F("/api/fs/save-content"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
-        const String& body = _server.arg("plain");
+        const String& body = _server.arg(F("plain"));
         if (body.length() > 6144) {
             sendJsonResponse(413, false, F("Payload exceeds 6KB limit"));
             return;
         }
         DynamicJsonDocument doc(6144);
+        if (doc.capacity() == 0) {
+            sendJsonResponse(503, false, F("Low memory"));
+            return;
+        }
         DeserializationError err = deserializeJson(doc, body);
         if (err) {
             sendJsonResponse(400, false, F("Invalid JSON payload"));
@@ -4066,11 +4157,11 @@ void WebServerManager::registerApiRoutes() {
         sendJsonDoc(200, resp);
     });
 
-    _server.on("/api/fs/rename", HTTP_POST, [this]() {
+    _server.on(F("/api/fs/rename"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
         DynamicJsonDocument doc(512);
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
         String oldPath = doc["oldPath"] | "";
         String newPath = doc["newPath"] | "";
 
@@ -4095,11 +4186,15 @@ void WebServerManager::registerApiRoutes() {
     });
 
     // === DIRECT COMMAND EXECUTION & ACKNOWLEDGEMENT ===
-    _server.on("/api/commands/execute", HTTP_POST, [this]() {
+    _server.on(F("/api/commands/execute"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
 
-        DynamicJsonDocument doc(3072);
-        DeserializationError err = deserializeJson(doc, _server.arg("plain"));
+        DynamicJsonDocument doc(1536);
+        if (doc.capacity() == 0) {
+            sendJsonResponse(503, false, F("Low memory"));
+            return;
+        }
+        DeserializationError err = deserializeJson(doc, _server.arg(F("plain")));
         if (err) {
             sendJsonResponse(400, false, F("Invalid JSON command"));
             return;
@@ -4109,7 +4204,11 @@ void WebServerManager::registerApiRoutes() {
         String action = doc["action"] | doc["command_type"] | "";
         uint8_t gpioId = doc["id"] | (uint8_t)(doc["channel_id"] | 0);
 
-        DynamicJsonDocument resp(2048);
+        DynamicJsonDocument resp(1024);
+        if (resp.capacity() == 0) {
+            sendJsonResponse(503, false, F("Low memory"));
+            return;
+        }
         resp["commandId"] = cmdId;
         resp["nodeId"] = ReceiverClient::getInstance().getConfig().nodeId;
         resp["status"] = "ACKNOWLEDGED";
@@ -4201,7 +4300,7 @@ void WebServerManager::registerApiRoutes() {
     });
 
     // === INFRARED (IR) REMOTE LEARNING & TRANSMISSION ===
-    _server.on("/api/ir/status", HTTP_GET, [this]() {
+    _server.on(F("/api/ir/status"), HTTP_GET, [this]() {
         _server.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
         DynamicJsonDocument doc(512);
         doc["rxPin"] = IrManager::getInstance().getReceiverPin();
@@ -4225,22 +4324,22 @@ void WebServerManager::registerApiRoutes() {
         sendJsonDoc(200, doc);
     });
 
-    _server.on("/api/ir/train/start", HTTP_POST, [this]() {
+    _server.on(F("/api/ir/train/start"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         DynamicJsonDocument doc(256);
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
         unsigned long timeoutSec = doc["timeoutSec"] | 25;
         IrManager::getInstance().startTraining(timeoutSec);
         sendJsonResponse(200, true, F("Listening for IR remote signal... Point remote at sensor and press button."));
     });
 
-    _server.on("/api/ir/train/stop", HTTP_POST, [this]() {
+    _server.on(F("/api/ir/train/stop"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         IrManager::getInstance().stopTraining();
         sendJsonResponse(200, true, F("IR training stopped"));
     });
 
-    _server.on("/api/ir/train/result", HTTP_GET, [this]() {
+    _server.on(F("/api/ir/train/result"), HTTP_GET, [this]() {
         _server.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
         DynamicJsonDocument doc(512);
         doc["isTraining"] = IrManager::getInstance().isTraining();
@@ -4259,10 +4358,10 @@ void WebServerManager::registerApiRoutes() {
         sendJsonDoc(200, doc);
     });
 
-    _server.on("/api/ir/transmit", HTTP_POST, [this]() {
+    _server.on(F("/api/ir/transmit"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         DynamicJsonDocument doc(512);
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
 
         if (doc.containsKey("remoteName") && doc.containsKey("buttonName")) {
             String rName = doc["remoteName"] | "";
@@ -4293,7 +4392,7 @@ void WebServerManager::registerApiRoutes() {
         }
     });
 
-    _server.on("/api/ir/remotes", HTTP_GET, [this]() {
+    _server.on(F("/api/ir/remotes"), HTTP_GET, [this]() {
         _server.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
         DynamicJsonDocument doc(2048);
         JsonArray arr = doc.createNestedArray("remotes");
@@ -4301,10 +4400,10 @@ void WebServerManager::registerApiRoutes() {
         sendJsonDoc(200, doc);
     });
 
-    _server.on("/api/ir/remotes/save", HTTP_POST, [this]() {
+    _server.on(F("/api/ir/remotes/save"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         DynamicJsonDocument doc(512);
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
 
         String rName = doc["remoteName"] | "";
         String bName = doc["buttonName"] | "";
@@ -4320,10 +4419,10 @@ void WebServerManager::registerApiRoutes() {
         }
     });
 
-    _server.on("/api/ir/remotes/delete", HTTP_POST, [this]() {
+    _server.on(F("/api/ir/remotes/delete"), HTTP_POST, [this]() {
         if (!checkAuthOrReject()) return;
         DynamicJsonDocument doc(256);
-        deserializeJson(doc, _server.arg("plain"));
+        deserializeJson(doc, _server.arg(F("plain")));
 
         String rName = doc["remoteName"] | "";
         String bName = doc["buttonName"] | "";
@@ -4345,27 +4444,27 @@ void WebServerManager::registerApiRoutes() {
 }
 
 void WebServerManager::registerStaticRoutes() {
-    _server.on("/", HTTP_GET, [this]() {
+    _server.on(F("/"), HTTP_GET, [this]() {
         if (!handleFileRead(F("/index.html"))) {
             serveEmbeddedDashboard();
         }
     });
 
-    _server.on("/index.html", HTTP_GET, [this]() {
+    _server.on(F("/index.html"), HTTP_GET, [this]() {
         if (!handleFileRead(F("/index.html"))) {
             serveEmbeddedDashboard();
         }
     });
 
-    _server.on("/style.css", HTTP_GET, [this]() {
+    _server.on(F("/style.css"), HTTP_GET, [this]() {
         if (!handleFileRead(F("/style.css"))) {
-            _server.send(404, "text/plain", "style.css not found in LittleFS");
+            _server.send(404, F("text/plain"), "style.css not found in LittleFS");
         }
     });
 
-    _server.on("/app.js", HTTP_GET, [this]() {
+    _server.on(F("/app.js"), HTTP_GET, [this]() {
         if (!handleFileRead(F("/app.js"))) {
-            _server.send(404, "text/plain", "app.js not found in LittleFS");
+            _server.send(404, F("text/plain"), "app.js not found in LittleFS");
         }
     });
 }
@@ -4373,18 +4472,22 @@ void WebServerManager::registerStaticRoutes() {
 bool WebServerManager::handleFileRead(String path) {
     if (path.endsWith("/")) path += "index.html";
 
-    String contentType = "text/plain";
-    if (path.endsWith(".html")) contentType = "text/html";
-    else if (path.endsWith(".css")) contentType = "text/css";
-    else if (path.endsWith(".js")) contentType = "application/javascript";
-    else if (path.endsWith(".json")) contentType = "application/json";
-    else if (path.endsWith(".png")) contentType = "image/png";
-    else if (path.endsWith(".ico")) contentType = "image/x-icon";
+    String contentType = F("text/plain");
+    if (path.endsWith(F(".html"))) contentType = F("text/html");
+    else if (path.endsWith(F(".css"))) contentType = F("text/css");
+    else if (path.endsWith(F(".js"))) contentType = F("application/javascript");
+    else if (path.endsWith(F(".json"))) contentType = F("application/json");
+    else if (path.endsWith(F(".png"))) contentType = "image/png";
+    else if (path.endsWith(F(".ico"))) contentType = "image/x-icon";
 
-    auto applyCacheHeaders = [this]() {
-        _server.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
-        _server.sendHeader(F("Pragma"), F("no-cache"));
-        _server.sendHeader(F("Expires"), F("0"));
+    auto applyCacheHeaders = [this, &path]() {
+        if (path.endsWith(F(".js")) || path.endsWith(F(".css"))) {
+            _server.sendHeader(F("Cache-Control"), F("public, max-age=86400"));
+        } else {
+            _server.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
+            _server.sendHeader(F("Pragma"), F("no-cache"));
+            _server.sendHeader(F("Expires"), F("0"));
+        }
     };
 
     // Check gzip compressed version first (streamFile adds Content-Encoding: gzip automatically if filename ends in .gz)
@@ -4436,7 +4539,7 @@ static const char FALLBACK_DASHBOARD_HTML[] PROGMEM =
     "</script></body></html>";
 
 void WebServerManager::serveEmbeddedDashboard() {
-    _server.send_P(200, "text/html; charset=UTF-8", FALLBACK_DASHBOARD_HTML);
+    _server.send_P(200, PSTR("text/html; charset=UTF-8"), FALLBACK_DASHBOARD_HTML);
 }
 
 #endif

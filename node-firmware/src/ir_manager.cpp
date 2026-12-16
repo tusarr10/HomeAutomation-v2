@@ -13,7 +13,6 @@ IrManager::IrManager()
       _irrecvPtr(nullptr), _irsendPtr(nullptr), _resultsPtr(nullptr),
       _isTraining(false), _trainingSuccess(false), _trainingDeadline(0),
       _lastBits(0), _lastCaptureTime(0), _hasCaptured(false) {
-    _resultsPtr = new decode_results();
 }
 
 IrManager::~IrManager() {
@@ -53,6 +52,9 @@ void IrManager::setReceiverPin(uint8_t pin) {
     }
 
     _rxPin = pin;
+    if (!_resultsPtr) {
+        _resultsPtr = new decode_results();
+    }
     pinMode(_rxPin, INPUT_PULLUP);
     IRrecv* newRecv = new IRrecv(_rxPin, 50, 15, true);
     newRecv->enableIRIn(true);
@@ -87,7 +89,7 @@ void IrManager::loop() {
         Serial.println(F("[IR] Training window timed out."));
     }
 
-    if (!_irrecvPtr) return;
+    if (!_irrecvPtr || !_resultsPtr) return;
     IRrecv* recv = static_cast<IRrecv*>(_irrecvPtr);
     decode_results* results = static_cast<decode_results*>(_resultsPtr);
 

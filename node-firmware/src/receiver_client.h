@@ -75,6 +75,8 @@ private:
     // Asynchronous TCP State Machine
     ReceiverState _state;
     unsigned long _stateStartTime;
+    unsigned long _nextRetryAt;
+    uint8_t _consecutiveFailures;
     String _activeEventType;
     WiFiClient _tcpClient;
     char _rxBuf[128];
