@@ -229,6 +229,10 @@ function handleLiveEvent(type, data) {
     if (currentView === "breaker") {
       handleIncomingSerialLog(data);
     }
+  } else if (type === "solar_update") {
+    if (currentView === "solar" && typeof window.updateSolarDom === "function") {
+      window.updateSolarDom(data);
+    }
   }
 }
 

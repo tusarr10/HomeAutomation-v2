@@ -54,6 +54,8 @@ fun DashboardScreen(
     settingsViewModel: SettingsViewModel,
     onNavigateToRooms: () -> Unit,
     onNavigateToBreaker: () -> Unit,
+    onNavigateToSolar: () -> Unit = {},
+    onNavigateToSolarBill: () -> Unit = {},
     onNavigateToAnalytics: () -> Unit,
     onNavigateToSettings: () -> Unit,
     onNavigateToSystemNetwork: () -> Unit,
@@ -63,6 +65,8 @@ fun DashboardScreen(
     modifier: Modifier = Modifier
 ) {
     val bootstrap by viewModel.bootstrapState.collectAsState()
+    val solarLive by viewModel.solarLiveState.collectAsState()
+    val solarBalance by viewModel.solarBalanceState.collectAsState()
     val profile by viewModel.connectionProfile.collectAsState()
     val isRefreshing by viewModel.isRefreshing.collectAsState()
     val isSseConnected by viewModel.isSseConnected.collectAsState()
@@ -71,11 +75,24 @@ fun DashboardScreen(
     val notificationsEnabled by viewModel.notificationsEnabled.collectAsState()
     val backgroundMonitorEnabled by viewModel.backgroundMonitorEnabled.collectAsState()
     val syncBanner by viewModel.hierarchySyncBanner.collectAsState()
+    val currentUser by viewModel.currentUser.collectAsState()
     var showServerDialog by remember { mutableStateOf(false) }
     var showAlertsDialog by remember { mutableStateOf(false) }
 
+    val canManage = currentUser?.canManage == true
+    val canControl = currentUser?.canControl ?: false
+    val isViewerOnly = currentUser?.isViewerOnly == true
+
     val breaker = bootstrap.breaker
-    val relays = bootstrap.relays
+    val accessibleRelays = remember(bootstrap.relays, bootstrap.rooms, currentUser) {
+        val user = currentUser
+        if (user == null || !user.hasRestrictedRoomScopes()) {
+            bootstrap.relays
+        } else {
+            bootstrap.relays.filter { user.canAccessRoomName(it.room, bootstrap.rooms) }
+        }
+    }
+    val relays = accessibleRelays
     val nodes = bootstrap.nodes
     val haptic = LocalHapticFeedback.current
 
@@ -130,19 +147,30 @@ fun DashboardScreen(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            modifier = Modifier.clickable { showServerDialog = true }
+                            modifier = if (canManage) Modifier.clickable { showServerDialog = true } else Modifier
                         ) {
                             Text(
                                 text = bootstrap.homes.firstOrNull()?.name ?: "Primary Residence",
                                 fontSize = 12.sp,
                                 color = TextSecondary
                             )
-                            Icon(
-                                imageVector = Icons.Default.KeyboardArrowDown,
-                                contentDescription = null,
-                                tint = TextSecondary,
-                                modifier = Modifier.size(15.dp)
-                            )
+                            if (canManage) {
+                                Icon(
+                                    imageVector = Icons.Default.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            } else {
+                                currentUser?.let { u ->
+                                    Text(
+                                        text = " • ${u.displayRole}",
+                                        fontSize = 11.sp,
+                                        color = BrandBlueLight,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -153,20 +181,21 @@ fun DashboardScreen(
                 ) {
                     ConnectionPill(
                         profile = profile,
-                        onClick = { showServerDialog = true }
+                        onClick = { if (canManage) showServerDialog = true }
                     )
 
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(SurfaceDark)
-                            .clickable {
-                                viewModel.markAlertsRead()
-                                showAlertsDialog = true
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
+                    if (canManage) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(SurfaceDark)
+                                .clickable {
+                                    viewModel.markAlertsRead()
+                                    showAlertsDialog = true
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
                         if (isRefreshing) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(16.dp),
@@ -207,6 +236,7 @@ fun DashboardScreen(
                                         .background(BrandGreen)
                                 )
                             }
+                        }
                         }
                     }
                 }
@@ -335,12 +365,14 @@ fun DashboardScreen(
                             ) {
                                 Text("Retry", fontSize = 12.sp, color = Color.White)
                             }
-                            OutlinedButton(
-                                onClick = { showServerDialog = true },
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                            ) {
-                                Text("Edit Server IP", fontSize = 12.sp, color = TextPrimary)
+                            if (canManage) {
+                                OutlinedButton(
+                                    onClick = { showServerDialog = true },
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                ) {
+                                    Text("Edit Server IP", fontSize = 12.sp, color = TextPrimary)
+                                }
                             }
                         }
                     }
@@ -348,12 +380,13 @@ fun DashboardScreen(
             }
         }
 
-        // 2b. Relay Server Quick Config Card (IP / Port / URL directly on main screen)
-        item {
-            GlassCard(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { showServerDialog = true },
+        // 2b. Relay Server Quick Config Card (Admin / Manager only)
+        if (canManage) {
+            item {
+                GlassCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showServerDialog = true },
                 borderColor = BrandBlue.copy(alpha = 0.4f),
                 backgroundColor = SurfaceDark.copy(alpha = 0.9f),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
@@ -425,6 +458,7 @@ fun DashboardScreen(
                     }
                 }
             }
+            }
         }
 
         // 3. 2x2 Primary KPI Grid (Matches Design Mockup)
@@ -469,7 +503,7 @@ fun DashboardScreen(
                     tint = BrandGreen,
                     modifier = Modifier
                         .weight(1f)
-                        .clickable { onNavigateToBreaker() }
+                        .let { if (canManage) it.clickable { onNavigateToBreaker() } else it }
                 )
                 KpiMetricCard(
                     title = "Total Energy",
@@ -478,7 +512,7 @@ fun DashboardScreen(
                     tint = BrandPurple,
                     modifier = Modifier
                         .weight(1f)
-                        .clickable { onNavigateToAnalytics() }
+                        .let { if (canManage) it.clickable { onNavigateToAnalytics() } else it }
                 )
             }
         }
@@ -494,7 +528,7 @@ fun DashboardScreen(
             GlassCard(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { onNavigateToBreaker() },
+                    .let { if (canManage) it.clickable { onNavigateToBreaker() } else it },
                 borderColor = BrandBlue.copy(alpha = 0.35f),
                 backgroundColor = SurfaceDark.copy(alpha = 0.9f),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
@@ -573,6 +607,125 @@ fun DashboardScreen(
             }
         }
 
+        // 3a. Live Solar & Net-Grid KPI Card
+        item {
+            val plant = if (solarLive.inverters.isNotEmpty()) solarLive.plant else bootstrap.solar
+            val solarAcW = if (solarLive.inverters.isNotEmpty()) plant.totalAcPowerW else solarBalance.solarAcPowerW
+            val breakerLoadW = if (breaker.online) breaker.displayPower else solarBalance.loadPowerW
+            val netDeltaW = solarAcW - breakerLoadW
+            val isExporting = netDeltaW >= 0.0 && solarAcW > 0.0
+            val gridStatusText = when {
+                solarAcW <= 0.0 && breakerLoadW <= 0.0 -> "Standby"
+                isExporting -> "Exporting ${"%.0f".format(netDeltaW)} W"
+                else -> "Importing ${"%.0f".format(-netDeltaW)} W"
+            }
+            val gridStatusColor = if (isExporting) BrandGreen else BrandAmber
+            val solarAcText = if (solarAcW >= 1000.0) "%.2f kW".format(solarAcW / 1000.0) else "%.0f W".format(solarAcW)
+            val loadAcText = if (breakerLoadW >= 1000.0) "%.2f kW".format(breakerLoadW / 1000.0) else "%.0f W".format(breakerLoadW)
+
+            GlassCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .let { if (canManage) it.clickable { onNavigateToSolar() } else it },
+                borderColor = BrandAmber.copy(alpha = 0.42f),
+                backgroundColor = SurfaceDark.copy(alpha = 0.92f),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.WbSunny,
+                                contentDescription = null,
+                                tint = BrandAmber,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Solar & Net-Grid",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary
+                            )
+                            Text("•", color = TextMuted, fontSize = 12.sp)
+                            Text(
+                                text = "${plant.onlineCount}/2 Inv",
+                                fontSize = 11.sp,
+                                color = if (plant.onlineCount > 0) BrandGreen else TextSecondary
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(gridStatusColor.copy(alpha = 0.16f))
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = gridStatusText,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = gridStatusColor
+                                )
+                            }
+                            if (canManage) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(BrandBlue.copy(alpha = 0.18f))
+                                        .clickable { onNavigateToSolarBill() }
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = "Bills ›",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = BrandBlueLight
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        MainsTelemetryTile(
+                            label = "Solar AC",
+                            value = solarAcText,
+                            icon = Icons.Default.WbSunny,
+                            tint = BrandAmber,
+                            modifier = Modifier.weight(1f)
+                        )
+                        MainsTelemetryTile(
+                            label = "Home Load",
+                            value = loadAcText,
+                            icon = Icons.Default.Bolt,
+                            tint = BrandCyan,
+                            modifier = Modifier.weight(1f)
+                        )
+                        MainsTelemetryTile(
+                            label = "Today Yield",
+                            value = "%.2f kWh".format(plant.totalDailyKwh),
+                            icon = Icons.Default.EnergySavingsLeaf,
+                            tint = BrandGreen,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
         // 3b. 4-Tile Category & Live Load Row (Lights | Fans | Sockets | Live Load)
         item {
             val lightsCount = relays.count { RelayCategory.classify(it) == RelayCategory.LIGHT }
@@ -597,15 +750,18 @@ fun DashboardScreen(
                     onNavigateToRooms()
                 }
                 CompactCategoryMetricTile("Live Load", liveLoadText, Icons.Default.Bolt, BrandGreen, Modifier.weight(1f)) {
-                    onNavigateToBreaker()
+                    if (canManage) onNavigateToBreaker() else onNavigateToRooms()
                 }
             }
         }
 
-        // 4. Rooms 2x2 Visual Summary Grid (Left Phone Parity)
+        // 4. Rooms 2x2 Visual Summary Grid (Left Phone Parity, scope-filtered)
         item {
-            val previewRooms = remember(bootstrap.rooms, relays) {
-                val list = bootstrap.rooms.filter { !it.name.equals("Mains", true) && !it.name.equals("unassigned", true) }
+            val previewRooms = remember(bootstrap.rooms, relays, currentUser) {
+                val user = currentUser
+                val list = bootstrap.rooms
+                    .filter { !it.name.equals("Mains", true) && !it.name.equals("unassigned", true) }
+                    .let { if (user != null) user.filterAccessibleRooms(it) else it }
                 val fallback = relays.map { it.room }.distinct().filter {
                     it.isNotBlank() && !it.equals("General", true) && !it.equals("Mains", true)
                 }.map { com.smarthome.app.data.model.RoomModel(name = it) }
@@ -664,26 +820,48 @@ fun DashboardScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Quick Scenes",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary
-                    )
-                    Text(
-                        text = "All ON",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = BrandGreen,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(BrandGreenGlow)
-                            .clickable {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                viewModel.triggerQuickScene("all on")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Quick Scenes",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary
+                        )
+                        if (isViewerOnly) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(SurfaceDark)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "Read-only",
+                                    fontSize = 10.sp,
+                                    color = BrandAmber,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
+                        }
+                    }
+                    if (canControl) {
+                        Text(
+                            text = "All ON",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BrandGreen,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(BrandGreenGlow)
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    viewModel.triggerQuickScene("all on")
+                                }
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
 
@@ -695,10 +873,12 @@ fun DashboardScreen(
                         label = "Sleep",
                         icon = Icons.Default.NightsStay,
                         color = Color.White,
-                        bgColor = Color(0xFF3B2F7F),
+                        bgColor = Color(0xFF3B2F7F).copy(alpha = if (canControl) 1f else 0.45f),
                         onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.triggerQuickScene("sleep")
+                            if (canControl) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                viewModel.triggerQuickScene("sleep")
+                            }
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -707,10 +887,12 @@ fun DashboardScreen(
                         label = "Movie",
                         icon = Icons.Default.PlayArrow,
                         color = Color.White,
-                        bgColor = Color(0xFF1E3A8A),
+                        bgColor = Color(0xFF1E3A8A).copy(alpha = if (canControl) 1f else 0.45f),
                         onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.triggerQuickScene("movie")
+                            if (canControl) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                viewModel.triggerQuickScene("movie")
+                            }
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -719,10 +901,12 @@ fun DashboardScreen(
                         label = "Leave",
                         icon = Icons.Default.Home,
                         color = Color.White,
-                        bgColor = Color(0xFF0F5246),
+                        bgColor = Color(0xFF0F5246).copy(alpha = if (canControl) 1f else 0.45f),
                         onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.triggerQuickScene("leave")
+                            if (canControl) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                viewModel.triggerQuickScene("leave")
+                            }
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -731,10 +915,12 @@ fun DashboardScreen(
                         label = "All OFF",
                         icon = Icons.Default.PowerSettingsNew,
                         color = Color.White,
-                        bgColor = Color(0xFF6B1D24),
+                        bgColor = Color(0xFF6B1D24).copy(alpha = if (canControl) 1f else 0.45f),
                         onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.triggerQuickScene("all off")
+                            if (canControl) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                viewModel.triggerQuickScene("all off")
+                            }
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -744,7 +930,8 @@ fun DashboardScreen(
 
         // 5. Interactive 3D / 2D Room Stage Shortcut Card
         item {
-            val firstRoomName = bootstrap.rooms.firstOrNull()?.name ?: relays.firstOrNull()?.room ?: "Living Room"
+            val accessibleRooms = currentUser?.filterAccessibleRooms(bootstrap.rooms) ?: bootstrap.rooms
+            val firstRoomName = accessibleRooms.firstOrNull()?.name ?: relays.firstOrNull()?.room ?: "Living Room"
             GlassCard(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -803,7 +990,7 @@ fun DashboardScreen(
         }
     }
 
-    if (showServerDialog) {
+    if (showServerDialog && canManage) {
         RelayServerConfigDialog(
             profile = profile,
             settingsViewModel = settingsViewModel,

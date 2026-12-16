@@ -20,6 +20,7 @@ data class ConnectionProfile(
     val useTlsLocal: Boolean = false,
     val remoteUrl: String = "",
     val authToken: String = "",
+    val rememberMe: Boolean = true,
     val connectionMode: ConnectionMode = ConnectionMode.AUTO,
     val connectionState: ConnectionState = ConnectionState.CONNECTING,
     val latencyMs: Long = -1,

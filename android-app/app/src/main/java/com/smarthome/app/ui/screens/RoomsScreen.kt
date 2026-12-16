@@ -43,6 +43,8 @@ fun RoomsScreen(
 ) {
     val bootstrap by viewModel.bootstrapState.collectAsState()
     val syncBanner by viewModel.hierarchySyncBanner.collectAsState()
+    val currentUser by viewModel.currentUser.collectAsState()
+    val canManage = currentUser?.canManage == true
     var selectedTab by remember { mutableStateOf("Rooms") }
     var showCreateDialog by remember { mutableStateOf(false) }
 
@@ -60,7 +62,7 @@ fun RoomsScreen(
     val allNodes = bootstrap.nodes
     val haptic = LocalHapticFeedback.current
 
-    val roomsList: List<RoomModel> = remember(bootstrap.rooms, allRelays, allNodes) {
+    val roomsList: List<RoomModel> = remember(bootstrap.rooms, allRelays, allNodes, currentUser) {
         val baseRooms = mutableListOf<RoomModel>()
         val existingNames = mutableSetOf<String>()
         bootstrap.rooms.forEach { rm ->
@@ -86,7 +88,12 @@ fun RoomsScreen(
                 )
             )
         }
-        baseRooms
+        val user = currentUser
+        if (user != null && user.hasRestrictedRoomScopes()) {
+            baseRooms.filter { user.canAccessRoom(it) }
+        } else {
+            baseRooms
+        }
     }
 
     Column(
@@ -116,25 +123,27 @@ fun RoomsScreen(
                 )
             }
 
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(BrandBlue)
-                    .clickable {
-                        newName = ""
-                        newFloorOrAddr = if (selectedTab == "Homes") "" else "Ground"
-                        showCreateDialog = true
+            if (canManage) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(BrandBlue)
+                        .clickable {
+                            newName = ""
+                            newFloorOrAddr = if (selectedTab == "Homes") "" else "Ground"
+                            showCreateDialog = true
+                        }
+                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Icon(Icons.Default.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = if (selectedTab == "Homes") "Add Home" else "Add Room",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
-                    .padding(horizontal = 12.dp, vertical = 7.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Icon(Icons.Default.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                    Text(
-                        text = if (selectedTab == "Homes") "Add Home" else "Add Room",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
                 }
             }
         }
@@ -281,32 +290,34 @@ fun RoomsScreen(
                                     }
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    var homeMenuExpanded by remember { mutableStateOf(false) }
-                                    Box {
-                                        IconButton(onClick = { homeMenuExpanded = true }, modifier = Modifier.size(32.dp)) {
-                                            Icon(Icons.Default.MoreVert, contentDescription = "Home Actions", tint = TextSecondary, modifier = Modifier.size(18.dp))
-                                        }
-                                        DropdownMenu(
-                                            expanded = homeMenuExpanded,
-                                            onDismissRequest = { homeMenuExpanded = false }
-                                        ) {
-                                            DropdownMenuItem(
-                                                text = { Text("Rename Home") },
-                                                onClick = {
-                                                    homeMenuExpanded = false
-                                                    newName = home.name
-                                                    newFloorOrAddr = home.address ?: ""
-                                                    editingHome = home
-                                                }
-                                            )
-                                            if (hId != 1) {
+                                    if (canManage) {
+                                        var homeMenuExpanded by remember { mutableStateOf(false) }
+                                        Box {
+                                            IconButton(onClick = { homeMenuExpanded = true }, modifier = Modifier.size(32.dp)) {
+                                                Icon(Icons.Default.MoreVert, contentDescription = "Home Actions", tint = TextSecondary, modifier = Modifier.size(18.dp))
+                                            }
+                                            DropdownMenu(
+                                                expanded = homeMenuExpanded,
+                                                onDismissRequest = { homeMenuExpanded = false }
+                                            ) {
                                                 DropdownMenuItem(
-                                                    text = { Text("Delete Home", color = BrandRed) },
+                                                    text = { Text("Rename Home") },
                                                     onClick = {
                                                         homeMenuExpanded = false
-                                                        deletingHome = home
+                                                        newName = home.name
+                                                        newFloorOrAddr = home.address ?: ""
+                                                        editingHome = home
                                                     }
                                                 )
+                                                if (hId != 1) {
+                                                    DropdownMenuItem(
+                                                        text = { Text("Delete Home", color = BrandRed) },
+                                                        onClick = {
+                                                            homeMenuExpanded = false
+                                                            deletingHome = home
+                                                        }
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -325,7 +336,11 @@ fun RoomsScreen(
                         Spacer(modifier = Modifier.height(12.dp))
                         Text("No Rooms Found", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
                         Spacer(modifier = Modifier.height(4.dp))
-                        Text("Tap '+ Add Room' above to create a room.", fontSize = 13.sp, color = TextSecondary)
+                        Text(
+                            text = if (canManage) "Tap '+ Add Room' above to create a room." else "Ask an administrator to assign rooms to your account.",
+                            fontSize = 13.sp,
+                            color = TextSecondary
+                        )
                     }
                 }
             }
@@ -408,42 +423,44 @@ fun RoomsScreen(
                                             )
                                         }
                                     }
-                                    var roomMenuExpanded by remember { mutableStateOf(false) }
-                                    Box {
-                                        IconButton(
-                                            onClick = { roomMenuExpanded = true },
-                                            modifier = Modifier.size(26.dp)
-                                        ) {
-                                            Icon(Icons.Default.MoreVert, contentDescription = "Room Options", tint = TextSecondary, modifier = Modifier.size(16.dp))
-                                        }
-                                        DropdownMenu(
-                                            expanded = roomMenuExpanded,
-                                            onDismissRequest = { roomMenuExpanded = false }
-                                        ) {
-                                            DropdownMenuItem(
-                                                text = { Text("Assign Channels") },
-                                                onClick = {
-                                                    roomMenuExpanded = false
-                                                    assignChannelsRoom = room
+                                    if (canManage) {
+                                        var roomMenuExpanded by remember { mutableStateOf(false) }
+                                        Box {
+                                            IconButton(
+                                                onClick = { roomMenuExpanded = true },
+                                                modifier = Modifier.size(26.dp)
+                                            ) {
+                                                Icon(Icons.Default.MoreVert, contentDescription = "Room Options", tint = TextSecondary, modifier = Modifier.size(16.dp))
+                                            }
+                                            DropdownMenu(
+                                                expanded = roomMenuExpanded,
+                                                onDismissRequest = { roomMenuExpanded = false }
+                                            ) {
+                                                DropdownMenuItem(
+                                                    text = { Text("Assign Channels") },
+                                                    onClick = {
+                                                        roomMenuExpanded = false
+                                                        assignChannelsRoom = room
+                                                    }
+                                                )
+                                                if (room.id.toIntOrNull() != null) {
+                                                    DropdownMenuItem(
+                                                        text = { Text("Rename Room") },
+                                                        onClick = {
+                                                            roomMenuExpanded = false
+                                                            newName = room.name
+                                                            newFloorOrAddr = room.floor ?: "Ground"
+                                                            editingRoom = room
+                                                        }
+                                                    )
+                                                    DropdownMenuItem(
+                                                        text = { Text("Delete Room", color = BrandRed) },
+                                                        onClick = {
+                                                            roomMenuExpanded = false
+                                                            deletingRoom = room
+                                                        }
+                                                    )
                                                 }
-                                            )
-                                            if (room.id.toIntOrNull() != null) {
-                                                DropdownMenuItem(
-                                                    text = { Text("Rename Room") },
-                                                    onClick = {
-                                                        roomMenuExpanded = false
-                                                        newName = room.name
-                                                        newFloorOrAddr = room.floor ?: "Ground"
-                                                        editingRoom = room
-                                                    }
-                                                )
-                                                DropdownMenuItem(
-                                                    text = { Text("Delete Room", color = BrandRed) },
-                                                    onClick = {
-                                                        roomMenuExpanded = false
-                                                        deletingRoom = room
-                                                    }
-                                                )
                                             }
                                         }
                                     }

@@ -18,6 +18,7 @@ import { loadHomeControl } from '../features/rooms-homes/home-control.js';
 import { loadScenes } from '../features/scenes/scenes.js';
 import { loadSensors } from '../features/sensors/sensors.js';
 import { loadBreakerView, updateBreakerDom } from '../features/breaker/breaker.js';
+import { loadSolarView, loadSolarBillView, updateSolarDom } from '../features/solar/solar.js';
 import { loadAutomation } from '../features/automation/automation.js';
 import { loadTasks, refreshPendingTasksBadge } from '../features/tasks/tasks.js';
 import { loadFirmware } from '../features/firmware/firmware.js';
@@ -60,6 +61,17 @@ function getNavItemTitle(item) {
   return titleEl ? titleEl.textContent : "";
 }
 
+function canAccessNavItem(item) {
+  if (!item) return true;
+  if (item.classList.contains('admin-only-nav') && typeof window.isAdminUser === 'function' && !window.isAdminUser()) {
+    return false;
+  }
+  if (item.classList.contains('manager-only-nav') && typeof window.canUserMonitor === 'function' && !window.canUserMonitor()) {
+    return false;
+  }
+  return true;
+}
+
 function switchView(view) {
   if (!currentUser) {
     showLoginScreen();
@@ -67,7 +79,11 @@ function switchView(view) {
   }
   // Auto close mobile drawer when user navigates
   toggleMobileSidebar(false);
-  const item = document.querySelector(`.nav-item[data-view="${view}"]`);
+  let item = document.querySelector(`.nav-item[data-view="${view}"]`);
+  if (!canAccessNavItem(item)) {
+    view = 'home-control';
+    item = document.querySelector(`.nav-item[data-view="home-control"]`);
+  }
   if (item) {
     document.querySelectorAll(".nav-item").forEach(i => i.classList.remove("active"));
     item.classList.add("active");
@@ -85,6 +101,9 @@ function setupNavigation() {
       toggleMobileSidebar(false);
       if (!currentUser) {
         showLoginScreen();
+        return;
+      }
+      if (!canAccessNavItem(item)) {
         return;
       }
       document.querySelectorAll(".nav-item").forEach(i => i.classList.remove("active"));
@@ -115,6 +134,8 @@ function loadCurrentView() {
     case "scenes": loadScenes(); break;
     case "sensors": loadSensors(); break;
     case "breaker": loadBreakerView(); break;
+    case "solar": loadSolarView(); break;
+    case "solar-bill": loadSolarBillView(); break;
     case "automation": loadAutomation(); break;
     case "tasks": loadTasks(); break;
     case "firmware": loadFirmware(); break;
@@ -184,6 +205,8 @@ const VIEW_NAV_ICONS = {
   automation: 'automation',
   tasks: 'tasks',
   breaker: 'breaker',
+  solar: 'solar',
+  'solar-bill': 'bill',
   sensors: 'sensors',
   events: 'events',
   notifications: 'notifications',
@@ -225,7 +248,9 @@ function initAppLifecycle() {
       hideLoginScreen();
       initWebSocket();
       checkUnreadNotifications();
-      refreshPendingTasksBadge();
+      if (typeof window.canUserMonitor !== 'function' || window.canUserMonitor()) {
+        refreshPendingTasksBadge();
+      }
       loadCurrentView();
     } else {
       showLoginScreen();
@@ -241,7 +266,9 @@ function initAppLifecycle() {
   setInterval(() => {
     if (state.currentUser) {
       checkUnreadNotifications();
-      refreshPendingTasksBadge();
+      if (typeof window.canUserMonitor !== 'function' || window.canUserMonitor()) {
+        refreshPendingTasksBadge();
+      }
     }
   }, 25000);
 
@@ -266,6 +293,15 @@ function initAppLifecycle() {
         .then(d => {
           if (d && d.success && typeof updateBreakerDom === 'function') {
             updateBreakerDom(d);
+          }
+        })
+        .catch(() => {});
+    } else if (state.currentView === "solar") {
+      fetchWithAuth(`${API_BASE}/solar/live`)
+        .then(r => r.json())
+        .then(d => {
+          if (d && d.success && typeof updateSolarDom === 'function') {
+            updateSolarDom(d);
           }
         })
         .catch(() => {});

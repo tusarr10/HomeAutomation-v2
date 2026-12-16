@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"smarthome-edge/internal/db"
+	"smarthome-edge/internal/solar"
 )
 
 type Channel struct {
@@ -235,6 +236,10 @@ type StateManager struct {
 	breakerInitialized   bool
 	breakerVoltageOutage bool
 	lastBreakerWarns     map[string]bool
+	solar                *solar.SolarPlantSnapshot
+	solarHistory         []solar.SolarHistoryPoint
+	prevSolarOnline      map[string]bool
+	prevSolarFaults      map[string]bool
 	notifications      []Notification
 	logs           []SystemLogEntry
 	automations    []AutomationRule
@@ -259,6 +264,15 @@ func NewStateManager(database *db.DB) *StateManager {
 		recentCommands: make([]*Command, 0),
 		relayHistory:     make(map[string][]RelayHistoryEntry),
 		lastBreakerWarns: make(map[string]bool),
+		prevSolarOnline:  make(map[string]bool),
+		prevSolarFaults:  make(map[string]bool),
+		solar: &solar.SolarPlantSnapshot{
+			Inverters: map[string]*solar.InverterSnapshot{
+				"solarman_sofar": {ID: "solarman_sofar", Name: "Sofar Solar (Solarman Smart)", Online: false, Error: "Initializing..."},
+				"goodwe_solargo": {ID: "goodwe_solargo", Name: "GoodWe GW3000-XS (SolarGo)", Online: false, Error: "Initializing..."},
+			},
+			History: make([]solar.SolarHistoryPoint, 0),
+		},
 		database:         database,
 		notifications: []Notification{
 			{

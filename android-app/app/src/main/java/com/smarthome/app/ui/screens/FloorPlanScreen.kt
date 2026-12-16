@@ -94,6 +94,9 @@ fun FloorPlanScreen(
 ) {
     val bootstrap by viewModel.bootstrapState.collectAsState()
     val actionFeedback by viewModel.nodeActionResult.collectAsState()
+    val currentUser by viewModel.currentUser.collectAsState()
+    val canManage = currentUser?.canManage == true
+    val canControl = currentUser?.canControl ?: false
     val haptic = LocalHapticFeedback.current
 
     LaunchedEffect(actionFeedback) {
@@ -128,6 +131,12 @@ fun FloorPlanScreen(
     var isEditMode by remember { mutableStateOf(false) }
     var selectedItem by remember { mutableStateOf<StageSelection?>(null) }
     var categoryFilter by remember { mutableStateOf<RelayCategory?>(null) }
+
+    LaunchedEffect(canManage) {
+        if (!canManage && isEditMode) {
+            isEditMode = false
+        }
+    }
 
     var yawDeg by remember { mutableFloatStateOf(-36f) }
     var pitchDeg by remember { mutableFloatStateOf(34f) }
@@ -169,40 +178,42 @@ fun FloorPlanScreen(
                 )
             }
 
-            if (isEditMode) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (isDirty) BrandGreen else BrandBlue)
-                        .clickable {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            val updated = layoutState.copy(defaultView = if (is3D) "3d" else "2d")
-                            layoutState = updated
-                            viewModel.saveRoomLayout(roomId, roomName, updated)
-                            isDirty = false
-                            isEditMode = false
-                            selectedItem = null
-                        }
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.Save, contentDescription = "Save Layout", tint = Color.White, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(if (isDirty) "Save" else "Done", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                }
-            } else {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(CardDark)
-                        .border(1.dp, CardBorder, RoundedCornerShape(10.dp))
-                        .clickable { isEditMode = true }
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.Edit, contentDescription = "Edit Layout", tint = BrandCyan, modifier = Modifier.size(15.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Edit Layout", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            if (canManage) {
+                if (isEditMode) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isDirty) BrandGreen else BrandBlue)
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                val updated = layoutState.copy(defaultView = if (is3D) "3d" else "2d")
+                                layoutState = updated
+                                viewModel.saveRoomLayout(roomId, roomName, updated)
+                                isDirty = false
+                                isEditMode = false
+                                selectedItem = null
+                            }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Save, contentDescription = "Save Layout", tint = Color.White, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (isDirty) "Save" else "Done", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CardDark)
+                            .border(1.dp, CardBorder, RoundedCornerShape(10.dp))
+                            .clickable { isEditMode = true }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Edit, contentDescription = "Edit Layout", tint = BrandCyan, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Edit Layout", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }
@@ -271,8 +282,10 @@ fun FloorPlanScreen(
                     selectedItem = selectedItem,
                     onSelectItem = { selectedItem = it },
                     onToggleRelay = { nodeId, channelId ->
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        viewModel.toggleRelay(nodeId, channelId)
+                        if (canControl) {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            viewModel.toggleRelay(nodeId, channelId)
+                        }
                     },
                     modifier = Modifier.fillMaxSize()
                 )
@@ -308,8 +321,10 @@ fun FloorPlanScreen(
                         layoutState = layoutState.copy(appliances = layoutState.appliances + (key to existing.copy(scale = newScale)))
                     },
                     onToggleRelay = { nodeId, channelId ->
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        viewModel.toggleRelay(nodeId, channelId)
+                        if (canControl) {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            viewModel.toggleRelay(nodeId, channelId)
+                        }
                     },
                     modifier = Modifier.fillMaxSize()
                 )
@@ -428,8 +443,10 @@ fun FloorPlanScreen(
                     categoryFilter = if (categoryFilter == RelayCategory.SOCKET) null else RelayCategory.SOCKET
                 }
                 Spacer(modifier = Modifier.width(6.dp))
-                FilterChipPill("All ON", false, BrandGreen) { viewModel.batchRoom(roomName, true) }
-                FilterChipPill("All OFF", false, BrandRed) { viewModel.batchRoom(roomName, false) }
+                if (canControl) {
+                    FilterChipPill("All ON", false, BrandGreen) { viewModel.batchRoom(roomName, true) }
+                    FilterChipPill("All OFF", false, BrandRed) { viewModel.batchRoom(roomName, false) }
+                }
             }
 
             Row(
@@ -442,22 +459,26 @@ fun FloorPlanScreen(
                 Text("Scenes:", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 layoutState.scenes.forEach { scene ->
                     SceneChip(scene) {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        viewModel.executeRoomScene(scene)
+                        if (canControl) {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            viewModel.executeRoomScene(scene)
+                        }
                     }
                 }
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(CardDark)
-                        .border(1.dp, BrandBlueLight.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
-                        .clickable { showSaveSceneDialog = true }
-                        .padding(horizontal = 9.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null, tint = BrandBlueLight, modifier = Modifier.size(13.dp))
-                    Spacer(modifier = Modifier.width(3.dp))
-                    Text("Save Scene", color = BrandBlueLight, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                if (canManage) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CardDark)
+                            .border(1.dp, BrandBlueLight.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                            .clickable { showSaveSceneDialog = true }
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, tint = BrandBlueLight, modifier = Modifier.size(13.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("Save Scene", color = BrandBlueLight, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }

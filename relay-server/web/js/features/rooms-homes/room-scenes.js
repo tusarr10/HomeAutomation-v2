@@ -51,8 +51,11 @@ export function getRoomScenes(room, roomRelays = []) {
   return merged;
 }
 
-export function renderRoomScenesStrip(room, roomRelays = []) {
+export function renderRoomScenesStrip(room, roomRelays = [], opts = {}) {
   const scenes = getRoomScenes(room, roomRelays);
+  const canSaveScene = opts.allowEdit !== undefined
+    ? Boolean(opts.allowEdit)
+    : (typeof window.canUserEditOrManage === 'function' ? window.canUserEditOrManage() : true);
   return `
     <div class="sb-scenes-bar">
       <div class="sb-scenes-label">Scenes (${escapeHtml(room.name)}):</div>
@@ -63,9 +66,11 @@ export function renderRoomScenesStrip(room, roomRelays = []) {
             <span>${escapeHtml(sc.name)}</span>
           </button>
         `).join('')}
-        <button class="sb-scene-chip sb-scene-add" onclick="window.openSaveRoomSceneModal(${room.id})">
-          <span>+ Save as Scene</span>
-        </button>
+        ${canSaveScene ? `
+          <button class="sb-scene-chip sb-scene-add" onclick="window.openSaveRoomSceneModal(${room.id})">
+            <span>+ Save as Scene</span>
+          </button>
+        ` : ''}
       </div>
     </div>
   `;

@@ -141,3 +141,11 @@ data class ServerNotificationEvent(
     @SerialName("created_at") val createdAt: String = "",
     val metadata: ServerNotificationMetadata? = null
 )
+
+@Serializable
+data class SolarUpdateEvent(
+    @SerialName("updated_at") val updatedAt: String = "",
+    val plant: SolarPlantSummary = SolarPlantSummary(),
+    val inverters: Map<String, InverterSnapshot> = emptyMap(),
+    val history: List<SolarHistoryPoint> = emptyList()
+)

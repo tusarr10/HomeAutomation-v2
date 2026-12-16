@@ -376,6 +376,11 @@ class NodeManager {
         }
       }
 
+      // Update solar plant & inverter snapshot if included
+      if (data.solar && this.solarBridge && typeof this.solarBridge.updateFromEdge === 'function') {
+        this.solarBridge.updateFromEdge(data.solar);
+      }
+
       this.db.logSystemEvent('SYSTEM', 'RELAY_SYNC', 'INFO', `Ingested Edge live state snapshot (${updatedNodes} nodes)`);
       this.broadcast('fleet_update', { source: 'edge_snapshot', nodesCount: updatedNodes });
       return [];

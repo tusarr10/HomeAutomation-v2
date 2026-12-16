@@ -132,10 +132,18 @@ fun RoomControlScreen(
 ) {
     val bootstrap by viewModel.bootstrapState.collectAsState()
     val actionFeedback by viewModel.nodeActionResult.collectAsState()
+    val currentUser by viewModel.currentUser.collectAsState()
+    val canManage = currentUser?.canManage == true
+    val canControl = currentUser?.canControl ?: false
     val haptic = LocalHapticFeedback.current
 
     val matchedRoom = remember(bootstrap.rooms, roomName) {
         bootstrap.rooms.find { it.name.trim().equals(roomName.trim(), ignoreCase = true) }
+    }
+    val hasRoomAccess = remember(currentUser, matchedRoom, bootstrap.rooms, roomName) {
+        val user = currentUser ?: return@remember true
+        if (matchedRoom != null) user.canAccessRoom(matchedRoom)
+        else user.canAccessRoomName(roomName, bootstrap.rooms)
     }
     val roomId = matchedRoom?.id?.toIntOrNull() ?: 0
     val roomRelays = remember(bootstrap.relays, roomName) {
@@ -179,6 +187,12 @@ fun RoomControlScreen(
     var showAddItemDialog by remember { mutableStateOf(false) }
     var showDimensionsDialog by remember { mutableStateOf(false) }
     var showSaveSceneDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(canManage) {
+        if (!canManage && isEditMode) {
+            isEditMode = false
+        }
+    }
 
     val filteredRelays = remember(roomRelays, categoryFilter) {
         if (categoryFilter == null) roomRelays
@@ -256,7 +270,7 @@ fun RoomControlScreen(
                     )
                 }
 
-                if (activeTab != "Switchboard") {
+                if (canManage && activeTab != "Switchboard") {
                     if (isEditMode) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             Box(
@@ -320,29 +334,31 @@ fun RoomControlScreen(
                         expanded = showOverflowMenu,
                         onDismissRequest = { showOverflowMenu = false }
                     ) {
-                        DropdownMenuItem(
-                            text = { Text("Add 3D / 2D Item") },
-                            onClick = {
-                                showOverflowMenu = false
-                                isEditMode = true
-                                if (activeTab == "Switchboard") activeTab = "3D View"
-                                showAddItemDialog = true
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Room Dimensions (${fmt1(layoutState.dimensions.width)}×${fmt1(layoutState.dimensions.depth)}m)") },
-                            onClick = {
-                                showOverflowMenu = false
-                                showDimensionsDialog = true
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Save State as Scene") },
-                            onClick = {
-                                showOverflowMenu = false
-                                showSaveSceneDialog = true
-                            }
-                        )
+                        if (canManage) {
+                            DropdownMenuItem(
+                                text = { Text("Add 3D / 2D Item") },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    isEditMode = true
+                                    if (activeTab == "Switchboard") activeTab = "3D View"
+                                    showAddItemDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Room Dimensions (${fmt1(layoutState.dimensions.width)}×${fmt1(layoutState.dimensions.depth)}m)") },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showDimensionsDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Save State as Scene") },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showSaveSceneDialog = true
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Reset Camera") },
                             onClick = {
@@ -406,6 +422,20 @@ fun RoomControlScreen(
                 }
             }
 
+            if (!hasRoomAccess) {
+                Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                    GlassCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(24.dp)) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Default.Home, contentDescription = null, tint = BrandAmber, modifier = Modifier.size(38.dp))
+                            Text("Room Access Restricted", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                            Text("Your account is restricted to specific assigned rooms.", fontSize = 12.sp, color = TextSecondary)
+                            Button(onClick = onNavigateBack, colors = ButtonDefaults.buttonColors(containerColor = BrandBlue)) {
+                                Text("Back to My Rooms", color = Color.White)
+                            }
+                        }
+                    }
+                }
+            } else {
             // 3. Tab Body
             when (activeTab) {
                 "2D Blueprint", "3D View" -> {
@@ -439,8 +469,10 @@ fun RoomControlScreen(
                                 selectedItem = selectedItem,
                                 onSelectItem = { selectedItem = it },
                                 onToggleRelay = { nid, ch ->
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    viewModel.toggleRelay(nid, ch)
+                                    if (canControl) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        viewModel.toggleRelay(nid, ch)
+                                    }
                                 },
                                 onOpenFullscreen = { onNavigateToFloorPlan(roomName) },
                                 showOverlaySelectedCard = false,
@@ -486,8 +518,10 @@ fun RoomControlScreen(
                                     )
                                 },
                                 onToggleRelay = { nid, ch ->
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    viewModel.toggleRelay(nid, ch)
+                                    if (canControl) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        viewModel.toggleRelay(nid, ch)
+                                    }
                                 },
                                 showOverlaySelectedCard = false,
                                 modifier = Modifier.fillMaxSize()
@@ -663,9 +697,12 @@ fun RoomControlScreen(
                                     }
                                     Switch(
                                         checked = selRelay.state,
+                                        enabled = canControl,
                                         onCheckedChange = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            viewModel.toggleRelay(selRelay.resolvedNodeId, selRelay.resolvedChannelId)
+                                            if (canControl) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                viewModel.toggleRelay(selRelay.resolvedNodeId, selRelay.resolvedChannelId)
+                                            }
                                         },
                                         colors = SwitchDefaults.colors(
                                             checkedThumbColor = Color.White,
@@ -740,7 +777,7 @@ fun RoomControlScreen(
                                             GlassCard(
                                                 modifier = Modifier
                                                     .width(194.dp)
-                                                    .clickable { onNavigateToNodeDetail(board.nodeId) },
+                                                    .let { if (canManage) it.clickable { onNavigateToNodeDetail(board.nodeId) } else it },
                                                 borderColor = if (board.isOnline) BrandBlueLight.copy(alpha = 0.45f) else CardBorder,
                                                 backgroundColor = SurfaceDark,
                                                 contentPadding = PaddingValues(11.dp)
@@ -809,13 +846,17 @@ fun RoomControlScreen(
                                     color = TextPrimary
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    BatchActionPill("All ON", BrandGreen) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        viewModel.batchRoom(roomName, true)
-                                    }
-                                    BatchActionPill("All OFF", BrandRed) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        viewModel.batchRoom(roomName, false)
+                                    if (canControl) {
+                                        BatchActionPill("All ON", BrandGreen) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            viewModel.batchRoom(roomName, true)
+                                        }
+                                        BatchActionPill("All OFF", BrandRed) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            viewModel.batchRoom(roomName, false)
+                                        }
+                                    } else {
+                                        Text("Read-only", fontSize = 11.sp, color = BrandAmber, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
                             }
@@ -829,10 +870,14 @@ fun RoomControlScreen(
                                 RelayApplianceRowCard(
                                     relay = relay,
                                     boardIndex = bIdx,
-                                    onEdit = { editingRelay = relay },
+                                    canManage = canManage,
+                                    canControl = canControl,
+                                    onEdit = { if (canManage) editingRelay = relay },
                                     onToggle = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        viewModel.toggleRelay(relay.resolvedNodeId, relay.resolvedChannelId)
+                                        if (canControl) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            viewModel.toggleRelay(relay.resolvedNodeId, relay.resolvedChannelId)
+                                        }
                                     }
                                 )
                             }
@@ -852,13 +897,15 @@ fun RoomControlScreen(
                                         fontWeight = FontWeight.Bold,
                                         color = TextPrimary
                                     )
-                                    Text(
-                                        text = "+ Save Scene",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = BrandCyan,
-                                        modifier = Modifier.clickable { showSaveSceneDialog = true }
-                                    )
+                                    if (canManage) {
+                                        Text(
+                                            text = "+ Save Scene",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = BrandCyan,
+                                            modifier = Modifier.clickable { showSaveSceneDialog = true }
+                                        )
+                                    }
                                 }
 
                                 Row(
@@ -881,18 +928,22 @@ fun RoomControlScreen(
                                             else -> Triple(Color(0xFF164E63), Color(0xFF0E7490), Icons.Default.Lightbulb)
                                         }
                                         SceneSquareTile(shortName, vec, bgStart, bgEnd) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            viewModel.executeRoomScene(scene)
+                                            if (canControl) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                viewModel.executeRoomScene(scene)
+                                            }
                                         }
                                     }
-                                    SceneSquareTile(
-                                        label = "All OFF",
-                                        icon = Icons.Default.PowerSettingsNew,
-                                        bgStart = Color(0xFF7F1D1D),
-                                        bgEnd = Color(0xFF450A0A)
-                                    ) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        viewModel.batchRoom(roomName, false)
+                                    if (canControl) {
+                                        SceneSquareTile(
+                                            label = "All OFF",
+                                            icon = Icons.Default.PowerSettingsNew,
+                                            bgStart = Color(0xFF7F1D1D),
+                                            bgEnd = Color(0xFF450A0A)
+                                        ) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            viewModel.batchRoom(roomName, false)
+                                        }
                                     }
                                 }
                             }
@@ -935,7 +986,7 @@ fun RoomControlScreen(
                                                 if (board.isOnline) BrandCyan.copy(alpha = 0.45f) else CardBorder,
                                                 RoundedCornerShape(14.dp)
                                             )
-                                            .clickable { onNavigateToNodeDetail(board.nodeId) }
+                                            .let { if (canManage) it.clickable { onNavigateToNodeDetail(board.nodeId) } else it }
                                             .padding(horizontal = 12.dp, vertical = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
@@ -972,28 +1023,30 @@ fun RoomControlScreen(
                                                 fontSize = 11.sp
                                             )
                                         }
-                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            BatchActionPill("ON", BrandGreen) {
-                                                viewModel.executeRoomScene(
-                                                    RoomSceneModel(
-                                                        id = "board_on_${board.nodeId}",
-                                                        name = "${board.boardName} ON",
-                                                        actions = board.relays.map {
-                                                            RoomSceneAction(it.resolvedNodeId, it.resolvedChannelId, state = true)
-                                                        }
+                                        if (canControl) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                BatchActionPill("ON", BrandGreen) {
+                                                    viewModel.executeRoomScene(
+                                                        RoomSceneModel(
+                                                            id = "board_on_${board.nodeId}",
+                                                            name = "${board.boardName} ON",
+                                                            actions = board.relays.map {
+                                                                RoomSceneAction(it.resolvedNodeId, it.resolvedChannelId, state = true)
+                                                            }
+                                                        )
                                                     )
-                                                )
-                                            }
-                                            BatchActionPill("OFF", BrandRed) {
-                                                viewModel.executeRoomScene(
-                                                    RoomSceneModel(
-                                                        id = "board_off_${board.nodeId}",
-                                                        name = "${board.boardName} OFF",
-                                                        actions = board.relays.map {
-                                                            RoomSceneAction(it.resolvedNodeId, it.resolvedChannelId, state = false)
-                                                        }
+                                                }
+                                                BatchActionPill("OFF", BrandRed) {
+                                                    viewModel.executeRoomScene(
+                                                        RoomSceneModel(
+                                                            id = "board_off_${board.nodeId}",
+                                                            name = "${board.boardName} OFF",
+                                                            actions = board.relays.map {
+                                                                RoomSceneAction(it.resolvedNodeId, it.resolvedChannelId, state = false)
+                                                            }
+                                                        )
                                                     )
-                                                )
+                                                }
                                             }
                                         }
                                     }
@@ -1003,10 +1056,14 @@ fun RoomControlScreen(
                                     RelayApplianceRowCard(
                                         relay = relay,
                                         boardIndex = board.boardIndex,
-                                        onEdit = { editingRelay = relay },
+                                        canManage = canManage,
+                                        canControl = canControl,
+                                        onEdit = { if (canManage) editingRelay = relay },
                                         onToggle = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            viewModel.toggleRelay(relay.resolvedNodeId, relay.resolvedChannelId)
+                                            if (canControl) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                viewModel.toggleRelay(relay.resolvedNodeId, relay.resolvedChannelId)
+                                            }
                                         }
                                     )
                                 }
@@ -1014,6 +1071,7 @@ fun RoomControlScreen(
                         }
                     }
                 }
+            }
             }
         }
 
@@ -1100,6 +1158,8 @@ fun RoomControlScreen(
 private fun RelayApplianceRowCard(
     relay: RelayModel,
     boardIndex: Int,
+    canManage: Boolean = true,
+    canControl: Boolean = true,
     onEdit: () -> Unit,
     onToggle: () -> Unit
 ) {
@@ -1116,7 +1176,7 @@ private fun RelayApplianceRowCard(
     GlassCard(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onEdit),
+            .let { if (canManage) it.clickable(onClick = onEdit) else it },
         borderColor = if (relay.state) accent.copy(alpha = 0.45f) else CardBorder.copy(alpha = 0.35f),
         backgroundColor = if (relay.state) CardDark.copy(alpha = 0.96f) else SurfaceDark.copy(alpha = 0.88f),
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
@@ -1168,7 +1228,8 @@ private fun RelayApplianceRowCard(
 
             Switch(
                 checked = relay.state,
-                onCheckedChange = { onToggle() },
+                enabled = canControl,
+                onCheckedChange = { if (canControl) onToggle() },
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = Color.White,
                     checkedTrackColor = BrandGreen,

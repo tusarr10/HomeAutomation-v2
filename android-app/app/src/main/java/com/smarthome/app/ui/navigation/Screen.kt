@@ -22,6 +22,8 @@ sealed class Screen(val route: String, val title: String, val icon: ImageVector)
         fun createRoute(roomName: String) = "floor_plan/$roomName"
     }
     object EnergyAnalytics : Screen("energy_analytics", "Energy Analytics", Icons.Default.ShowChart)
+    object Solar : Screen("solar", "Solar System", Icons.Default.WbSunny)
+    object SolarBill : Screen("solar_bill", "Energy & Bill Compare", Icons.Default.CompareArrows)
     object Alerts : Screen("alerts", "Power & Node Alerts", Icons.Default.NotificationsActive)
     object Settings : Screen("settings", "More", Icons.Default.MoreHoriz)
     object Users : Screen("users", "Users & RBAC", Icons.Default.Group)

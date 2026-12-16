@@ -9,8 +9,10 @@ import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 
@@ -43,25 +45,220 @@ object FlexibleBooleanSerializer : KSerializer<Boolean> {
 
 @Serializable
 data class MobileLoginRequest(
-    val username: String = "admin",
-    val password: String = "admin123"
+    val username: String,
+    val password: String,
+    @SerialName("remember_me") val rememberMe: Boolean = true
 )
 
 @Serializable
 data class MobileLoginResponse(
     val success: Boolean = false,
     val token: String? = null,
+    @SerialName("expires_at") val expiresAt: String? = null,
     val user: UserInfo? = null,
     val server: ServerInfo? = null,
     val error: String? = null
 )
 
 @Serializable
+data class AuthMeResponse(
+    val success: Boolean = false,
+    val user: UserInfo? = null,
+    val message: String? = null,
+    val error: String? = null
+)
+
+@Serializable
+data class UserScopeModel(
+    val id: Int = 0,
+    @SerialName("scope_type") val scopeType: String = "",
+    @SerialName("scope_identifier") val scopeIdentifier: String = "",
+    @SerialName("scope_value") val scopeValue: String = "",
+    @SerialName("room_id") val roomId: Int? = null,
+    @SerialName("home_id") val homeId: Int? = null,
+    val name: String = "",
+    val description: String = "",
+    @SerialName("created_at") val createdAt: String = ""
+) {
+    val resolvedIdentifier: String
+        get() = scopeIdentifier.trim()
+            .ifBlank { scopeValue.trim() }
+            .ifBlank { roomId?.toString() ?: homeId?.toString() ?: "" }
+
+    val isGlobalScope: Boolean
+        get() = scopeType.equals("GLOBAL", true) ||
+            resolvedIdentifier == "*" ||
+            resolvedIdentifier.equals("all", true)
+
+    val isRoomScope: Boolean
+        get() = scopeType.equals("ROOM", true)
+
+    fun matchesRoom(room: RoomModel): Boolean {
+        if (isGlobalScope) return true
+        if (!isRoomScope) return false
+        val targetId = room.id.trim()
+        val targetName = room.name.trim()
+        val ident = resolvedIdentifier
+        val label = name.trim()
+        return (targetId.isNotBlank() && (
+            ident.equals(targetId, true) ||
+                ident.equals("room:$targetId", true) ||
+                ident.equals("room_$targetId", true) ||
+                (roomId != null && roomId.toString() == targetId)
+            )) ||
+            (targetName.isNotBlank() && (
+                ident.equals(targetName, true) ||
+                    label.equals(targetName, true)
+                ))
+    }
+
+    fun matchesRoomName(roomName: String): Boolean {
+        if (isGlobalScope) return true
+        if (!isRoomScope) return false
+        val clean = roomName.trim()
+        if (clean.isBlank()) return false
+        return resolvedIdentifier.equals(clean, true) || name.trim().equals(clean, true)
+    }
+}
+
+@Serializable
 data class UserInfo(
     @Serializable(with = FlexibleStringSerializer::class)
     val id: String? = null,
-    val username: String = "Admin",
-    val role: String = "mobile_admin"
+    val username: String = "",
+    @SerialName("full_name") val fullName: String = "",
+    val email: String = "",
+    val role: String = "",
+    val roles: List<String> = emptyList(),
+    val permissions: List<String> = emptyList(),
+    val scopes: List<UserScopeModel> = emptyList(),
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("is_active") val isActive: Boolean = true,
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("is_superuser") val isSuperuser: Boolean = false,
+    @SerialName("active_sessions") val activeSessions: Int = 0,
+    @SerialName("created_at") val createdAt: String = ""
+) {
+    val effectiveRoles: List<String>
+        get() = (roles + listOfNotNull(role.takeIf { it.isNotBlank() }))
+            .map { it.trim().uppercase() }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+    val effectivePermissions: Set<String>
+        get() = permissions.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+
+    val isAdmin: Boolean
+        get() = isSuperuser ||
+            effectiveRoles.any { it == "SUPER_ADMIN" || it == "ADMIN" || it == "HOME_OWNER" } ||
+            effectivePermissions.any { it == "*" || it == "users:manage" || it == "roles:manage" || it == "scopes:manage" }
+
+    val canManage: Boolean
+        get() = isAdmin ||
+            effectiveRoles.any { it == "HOME_ADMIN" || it == "DEVICE_MANAGER" || it == "DEVELOPER" } ||
+            effectivePermissions.any {
+                it == "*" || it == "rooms:manage" || it == "homes:manage" ||
+                    it == "devices:manage" || it == "config:manage" ||
+                    it == "firmware:deploy" || it == "system:manage"
+            }
+
+    val canControl: Boolean
+        get() = canManage ||
+            effectiveRoles.any { it == "FAMILY_MEMBER" || it == "GUEST" || it == "OPERATOR" } ||
+            effectivePermissions.any { it == "*" || it == "devices:control" || it == "commands:execute" }
+
+    val isViewerOnly: Boolean
+        get() = !canControl
+
+    val isFamilyOrGuestRestricted: Boolean
+        get() = !canManage
+
+    val displayName: String
+        get() = fullName.ifBlank { username.ifBlank { "Account" } }
+
+    val displayRole: String
+        get() = when {
+            isSuperuser || "SUPER_ADMIN" in effectiveRoles -> "Super Admin"
+            "ADMIN" in effectiveRoles -> "Administrator"
+            "HOME_OWNER" in effectiveRoles -> "Home Owner"
+            "HOME_ADMIN" in effectiveRoles -> "Home Admin"
+            "DEVICE_MANAGER" in effectiveRoles -> "Device Manager"
+            "DEVELOPER" in effectiveRoles -> "Developer"
+            "OPERATOR" in effectiveRoles -> "Operator"
+            "FAMILY_MEMBER" in effectiveRoles -> "Family Member"
+            "GUEST" in effectiveRoles -> "Guest"
+            "VIEWER" in effectiveRoles -> "Read-Only Viewer"
+            effectiveRoles.isNotEmpty() -> effectiveRoles.first()
+            else -> "User"
+        }
+
+    fun hasRestrictedRoomScopes(): Boolean {
+        if (canManage) return false
+        val roomScopes = scopes.filter { it.isRoomScope }
+        if (roomScopes.isEmpty()) return false
+        return scopes.none { it.isGlobalScope }
+    }
+
+    fun canAccessRoom(room: RoomModel): Boolean {
+        if (!hasRestrictedRoomScopes()) return true
+        return scopes.any { it.matchesRoom(room) }
+    }
+
+    fun canAccessRoomName(roomName: String, allRooms: List<RoomModel> = emptyList()): Boolean {
+        if (!hasRestrictedRoomScopes()) return true
+        val matched = allRooms.find { it.name.trim().equals(roomName.trim(), ignoreCase = true) }
+        if (matched != null) return canAccessRoom(matched)
+        return scopes.any { it.matchesRoomName(roomName) }
+    }
+
+    fun filterAccessibleRooms(rooms: List<RoomModel>): List<RoomModel> {
+        if (!hasRestrictedRoomScopes()) return rooms
+        return rooms.filter { canAccessRoom(it) }
+    }
+}
+
+enum class AuthSessionState {
+    CHECKING,
+    AUTHENTICATED,
+    UNAUTHENTICATED
+}
+
+@Serializable
+data class AuthSessionModel(
+    val id: String = "",
+    @SerialName("token_prefix") val tokenPrefix: String = "",
+    @SerialName("user_id") val userId: Int = 0,
+    @SerialName("ip_address") val ipAddress: String = "",
+    @SerialName("user_agent") val userAgent: String = "",
+    @SerialName("created_at") val createdAt: String = "",
+    @SerialName("last_active_at") val lastActiveAt: String = "",
+    @SerialName("expires_at") val expiresAt: String = "",
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("is_revoked") val isRevoked: Boolean = false,
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("is_current") val isCurrent: Boolean = false
+) {
+    val resolvedId: String
+        get() = id.ifBlank { tokenPrefix }.ifBlank { "${userId}_${createdAt}_${ipAddress}" }
+}
+
+@Serializable
+data class AuthSessionsResponse(
+    val success: Boolean = false,
+    val sessions: List<AuthSessionModel> = emptyList(),
+    val error: String? = null
+)
+
+@Serializable
+data class UpdateProfileRequest(
+    @SerialName("full_name") val fullName: String,
+    val email: String
+)
+
+@Serializable
+data class ChangePasswordRequest(
+    val oldPassword: String,
+    val newPassword: String
 )
 
 @Serializable
@@ -79,7 +276,10 @@ data class MobileStatusResponse(
     val uptimeSec: Long = 0,
     val centralOnline: Boolean = false,
     val nodesCount: Int = 0,
-    val breakerOnline: Boolean = false
+    val breakerOnline: Boolean = false,
+    val solarOnlineCount: Int = 0,
+    val solarPowerW: Double = 0.0,
+    val solarDailyKWh: Double = 0.0
 )
 
 @Serializable
@@ -92,7 +292,11 @@ data class BootstrapResponse(
     val nodes: List<NodeModel> = emptyList(),
     val relays: List<RelayModel> = emptyList(),
     val sensors: List<SensorModel> = emptyList(),
-    val breaker: BreakerModel = BreakerModel()
+    val breaker: BreakerModel = BreakerModel(),
+    val solar: SolarPlantSummary = SolarPlantSummary(),
+    val solarLive: SolarLiveSnapshot? = null,
+    val solarBalance: SolarBalance? = null,
+    val solarSettings: SolarSettings? = null
 )
 
 @Serializable
@@ -425,7 +629,8 @@ data class EnergySettingsModel(
 @Serializable
 data class UsersListResponse(
     val success: Boolean = false,
-    val users: List<UserRecordModel> = emptyList()
+    val users: List<UserRecordModel> = emptyList(),
+    val error: String? = null
 )
 
 @Serializable
@@ -437,20 +642,111 @@ data class UserRecordModel(
     val email: String = "",
     val role: String = "",
     val roles: List<String> = emptyList(),
+    val permissions: List<String> = emptyList(),
+    val scopes: List<UserScopeModel> = emptyList(),
+    @SerialName("active_sessions") val activeSessions: Int = 0,
     @Serializable(with = FlexibleBooleanSerializer::class)
     @SerialName("is_active") val isActive: Boolean = true,
     @Serializable(with = FlexibleBooleanSerializer::class)
-    @SerialName("is_superuser") val isSuperuser: Boolean = false
+    @SerialName("is_superuser") val isSuperuser: Boolean = false,
+    @SerialName("created_at") val createdAt: String = ""
 ) {
     val displayName: String get() = fullName.ifBlank { username }
-    val displayRole: String
+    val primaryRole: String
         get() = when {
-            isSuperuser || role.equals("SUPER_ADMIN", true) || roles.contains("super_admin") -> "Administrator"
+            isSuperuser -> "SUPER_ADMIN"
+            roles.isNotEmpty() -> roles.first()
             role.isNotBlank() -> role
-            roles.isNotEmpty() -> roles.first().replaceFirstChar { it.uppercase() }
-            else -> "User"
+            else -> "FAMILY_MEMBER"
         }
+    val displayRole: String
+        get() = UserInfo(
+            id = id,
+            username = username,
+            fullName = fullName,
+            email = email,
+            role = role,
+            roles = roles,
+            permissions = permissions,
+            scopes = scopes,
+            isActive = isActive,
+            isSuperuser = isSuperuser
+        ).displayRole
 }
+
+@Serializable
+data class AdminCreateUserRequest(
+    val username: String,
+    val password: String,
+    @SerialName("full_name") val fullName: String = "",
+    val email: String = "",
+    @SerialName("is_superuser") val isSuperuser: Boolean = false,
+    @SerialName("role_names") val roleNames: List<String> = emptyList(),
+    @SerialName("scope_ids") val scopeIds: List<Int> = emptyList()
+)
+
+@Serializable
+data class AdminUpdateUserRequest(
+    @SerialName("full_name") val fullName: String? = null,
+    val email: String? = null,
+    @SerialName("is_active") val isActive: Boolean? = null,
+    @SerialName("is_superuser") val isSuperuser: Boolean? = null,
+    @SerialName("role_names") val roleNames: List<String>? = null,
+    @SerialName("scope_ids") val scopeIds: List<Int>? = null
+)
+
+@Serializable
+data class AdminResetPasswordRequest(
+    val newPassword: String
+)
+
+@Serializable
+data class AdminUserMutationResponse(
+    val success: Boolean = false,
+    val user: UserRecordModel? = null,
+    val message: String? = null,
+    val error: String? = null
+)
+
+@Serializable
+data class RoleRecordModel(
+    val id: Int = 0,
+    val name: String = "",
+    val description: String = "",
+    @SerialName("is_system") val isSystem: Boolean = false,
+    val permissions: List<String> = emptyList()
+)
+
+@Serializable
+data class AdminRolesResponse(
+    val success: Boolean = false,
+    val roles: List<RoleRecordModel> = emptyList(),
+    val error: String? = null
+)
+
+@Serializable
+data class AdminScopesResponse(
+    val success: Boolean = false,
+    val scopes: List<UserScopeModel> = emptyList(),
+    val error: String? = null
+)
+
+@Serializable
+data class CreateScopeRequest(
+    @SerialName("scope_type") val scopeType: String = "ROOM",
+    @SerialName("scope_identifier") val scopeIdentifier: String,
+    val name: String,
+    val description: String = ""
+)
+
+@Serializable
+data class CreateScopeResponse(
+    val success: Boolean = false,
+    val scope: UserScopeModel? = null,
+    val id: Int = 0,
+    val message: String? = null,
+    val error: String? = null
+)
 
 @Serializable
 data class BatchRoomRequest(
@@ -653,4 +949,307 @@ data class CreateTaskResponse(
     val task: ScheduledTaskModel? = null,
     val message: String? = null,
     val error: String? = null
+)
+
+// ==================== Phase 8: Solar System & Utility Bill Models ====================
+
+@Serializable
+data class SolarAlertItem(
+    val inverter: String = "",
+    val message: String = ""
+)
+
+@Serializable
+data class SolarPlantSummary(
+    @SerialName("total_ac_power_w") val totalAcPowerW: Double = 0.0,
+    @SerialName("total_pv_power_w") val totalPvPowerW: Double = 0.0,
+    @SerialName("total_daily_kwh") val totalDailyKwh: Double = 0.0,
+    @SerialName("total_lifetime_kwh") val totalLifetimeKwh: Double = 0.0,
+    @SerialName("efficiency_pct") val efficiencyPct: Double = 0.0,
+    @SerialName("online_count") val onlineCount: Int = 0,
+    @SerialName("fault_count") val faultCount: Int = 0,
+    @SerialName("warning_count") val warningCount: Int = 0,
+    val faults: List<SolarAlertItem> = emptyList(),
+    val warnings: List<SolarAlertItem> = emptyList()
+)
+
+@Serializable
+data class InverterConnection(
+    @SerialName("logger_ip") val loggerIp: String = "",
+    val port: Int = 0,
+    val protocol: String = "",
+    @SerialName("logger_sn") val loggerSn: String = "",
+    @SerialName("logger_fw") val loggerFw: String = "",
+    @SerialName("wifi_ssid") val wifiSsid: String = "",
+    @SerialName("wifi_rssi") val wifiRssi: String = "",
+    @SerialName("cloud_status") val cloudStatus: String = "",
+    @SerialName("ap_node") val apNode: String = ""
+)
+
+@Serializable
+data class InverterDevice(
+    val brand: String = "",
+    val model: String = "",
+    @SerialName("serial_number") val serialNumber: String = "",
+    val firmware: String = "",
+    val country: String = ""
+)
+
+@Serializable
+data class InverterStatus(
+    val code: Int = 0,
+    val label: String = "Standby",
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    @SerialName("has_fault") val hasFault: Boolean = false,
+    val faults: List<String> = emptyList(),
+    val warnings: List<String> = emptyList(),
+    @SerialName("fault_registers") val faultRegisters: Map<String, JsonElement?> = emptyMap()
+)
+
+@Serializable
+data class InverterSnapshot(
+    val id: String = "",
+    val name: String = "",
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    val online: Boolean = false,
+    @Serializable(with = FlexibleBooleanSerializer::class)
+    val stale: Boolean = false,
+    @SerialName("latency_ms") val latencyMs: Double = 0.0,
+    val timestamp: String = "",
+    @SerialName("inverter_rtc") val inverterRtc: String = "",
+    val error: String = "",
+    @SerialName("last_error") val lastError: String = "",
+    val connection: InverterConnection = InverterConnection(),
+    val device: InverterDevice = InverterDevice(),
+    val status: InverterStatus = InverterStatus(),
+    val metrics: Map<String, JsonElement?> = emptyMap()
+) {
+    fun metricDouble(key: String): Double? {
+        val prim = metrics[key] as? JsonPrimitive ?: return null
+        return prim.doubleOrNull ?: prim.contentOrNull?.toDoubleOrNull()
+    }
+
+    fun metricText(key: String): String? {
+        val el = metrics[key] ?: return null
+        val prim = el as? JsonPrimitive ?: return el.toString()
+        return prim.contentOrNull?.takeIf { it.isNotBlank() && it != "null" }
+    }
+}
+
+@Serializable
+data class SolarHistoryPoint(
+    val t: String = "",
+    @SerialName("sm_w") val smW: Double = 0.0,
+    @SerialName("gw_w") val gwW: Double = 0.0,
+    @SerialName("total_w") val totalW: Double = 0.0,
+    @SerialName("sm_v") val smV: Double? = null,
+    @SerialName("gw_v") val gwV: Double? = null
+)
+
+@Serializable
+data class SolarLiveSnapshot(
+    val success: Boolean = true,
+    @SerialName("updated_at") val updatedAt: String = "",
+    val plant: SolarPlantSummary = SolarPlantSummary(),
+    val inverters: Map<String, InverterSnapshot> = emptyMap(),
+    val history: List<SolarHistoryPoint> = emptyList()
+)
+
+@Serializable
+data class SolarBalance(
+    @SerialName("solar_ac_power_w") val solarAcPowerW: Double = 0.0,
+    @SerialName("solar_pv_power_w") val solarPvPowerW: Double = 0.0,
+    @SerialName("conversion_efficiency_pct") val conversionEfficiencyPct: Double = 0.0,
+    @SerialName("load_power_w") val loadPowerW: Double = 0.0,
+    @SerialName("net_grid_power_w") val netGridPowerW: Double = 0.0,
+    @SerialName("self_consumed_w") val selfConsumedW: Double = 0.0,
+    @SerialName("exported_w") val exportedW: Double = 0.0,
+    @SerialName("imported_w") val importedW: Double = 0.0,
+    @SerialName("self_consumption_pct") val selfConsumptionPct: Double = 0.0,
+    @SerialName("grid_independence_pct") val gridIndependencePct: Double = 0.0,
+    @SerialName("today_solar_kwh") val todaySolarKwh: Double = 0.0,
+    @SerialName("today_load_kwh") val todayLoadKwh: Double = 0.0,
+    @SerialName("today_self_consumed_kwh") val todaySelfConsumedKwh: Double = 0.0,
+    @SerialName("today_exported_kwh") val todayExportedKwh: Double = 0.0,
+    @SerialName("today_estimated_savings") val todayEstimatedSavings: Double = 0.0,
+    @SerialName("co2_offset_today_kg") val co2OffsetTodayKg: Double = 0.0,
+    @SerialName("co2_offset_lifetime_kg") val co2OffsetLifetimeKg: Double = 0.0
+)
+
+@Serializable
+data class SolarSettings(
+    @SerialName("solar_capacity_kwp") val capacityKwp: Double = 6.0,
+    @SerialName("tariff_rate") val importTariff: Double = 7.5,
+    @SerialName("solar_export_tariff") val exportTariff: Double = 3.5,
+    @SerialName("solar_system_cost") val systemCost: Double = 250000.0,
+    @SerialName("solar_peak_sun_hours") val peakSunHours: Double = 5.0,
+    @SerialName("solar_derate_factor") val derateFactor: Double = 0.82,
+    @SerialName("solar_fixed_charge") val fixedCharge: Double = 0.0,
+    @SerialName("solar_tax_pct") val taxPct: Double = 0.0,
+    val currency: String = "₹"
+)
+
+@Serializable
+data class SolarProjection(
+    @SerialName("est_daily_kwh") val estDailyKwh: Double = 0.0,
+    @SerialName("est_monthly_kwh") val estMonthlyKwh: Double = 0.0,
+    @SerialName("est_annual_kwh") val estAnnualKwh: Double = 0.0,
+    @SerialName("est_monthly_savings") val estMonthlySavings: Double = 0.0,
+    @SerialName("est_annual_savings") val estAnnualSavings: Double = 0.0,
+    @SerialName("payback_years") val paybackYears: Double = 0.0,
+    @SerialName("annual_roi_pct") val annualRoiPct: Double = 0.0
+)
+
+@Serializable
+data class SolarCalculateResponse(
+    val success: Boolean = false,
+    val settings: SolarSettings = SolarSettings(),
+    @SerialName("live_balance") val liveBalance: SolarBalance = SolarBalance(),
+    val projection: SolarProjection = SolarProjection()
+)
+
+@Serializable
+data class SolarCalculateRequest(
+    val save: Boolean = true,
+    @SerialName("solar_capacity_kwp") val capacityKwp: Double,
+    @SerialName("tariff_rate") val importTariff: Double,
+    @SerialName("solar_export_tariff") val exportTariff: Double,
+    @SerialName("solar_system_cost") val systemCost: Double,
+    @SerialName("solar_peak_sun_hours") val peakSunHours: Double,
+    @SerialName("solar_derate_factor") val derateFactor: Double,
+    @SerialName("solar_fixed_charge") val fixedCharge: Double = 0.0,
+    @SerialName("solar_tax_pct") val taxPct: Double = 0.0,
+    val currency: String = "₹"
+)
+
+@Serializable
+data class SolarHourlyRow(
+    @SerialName("time_slot") val timeSlot: String = "",
+    val label: String = "",
+    @SerialName("inv1_kwh") val inv1Kwh: Double = 0.0,
+    @SerialName("inv1_avg_w") val inv1AvgW: Double = 0.0,
+    @SerialName("inv1_peak_w") val inv1PeakW: Double = 0.0,
+    @SerialName("inv2_kwh") val inv2Kwh: Double = 0.0,
+    @SerialName("inv2_avg_w") val inv2AvgW: Double = 0.0,
+    @SerialName("inv2_peak_w") val inv2PeakW: Double = 0.0,
+    @SerialName("combined_solar_kwh") val combinedSolarKwh: Double = 0.0,
+    @SerialName("combined_avg_w") val combinedAvgW: Double = 0.0,
+    @SerialName("combined_peak_w") val combinedPeakW: Double = 0.0,
+    @SerialName("consumption_kwh") val consumptionKwh: Double = 0.0,
+    @SerialName("self_consumed_kwh") val selfConsumedKwh: Double = 0.0,
+    @SerialName("exported_kwh") val exportedKwh: Double = 0.0,
+    @SerialName("grid_import_kwh") val gridImportKwh: Double = 0.0,
+    @SerialName("bill_without_solar") val billWithoutSolar: Double = 0.0,
+    @SerialName("net_bill_with_solar") val netBillWithSolar: Double = 0.0,
+    @SerialName("savings_amount") val savingsAmount: Double = 0.0
+)
+
+@Serializable
+data class SolarCompareTotals(
+    @SerialName("inv1_kwh") val inv1Kwh: Double = 0.0,
+    @SerialName("inv2_kwh") val inv2Kwh: Double = 0.0,
+    @SerialName("combined_solar_kwh") val combinedSolarKwh: Double = 0.0,
+    @SerialName("consumption_kwh") val consumptionKwh: Double = 0.0,
+    @SerialName("bill_without_solar") val billWithoutSolar: Double = 0.0,
+    @SerialName("net_bill_with_solar") val netBillWithSolar: Double = 0.0,
+    @SerialName("savings_amount") val savingsAmount: Double = 0.0,
+    @SerialName("peak_hour_label") val peakHourLabel: String = "—",
+    @SerialName("peak_solar_kwh") val peakSolarKwh: Double = 0.0
+)
+
+@Serializable
+data class SolarHourlyResponse(
+    val success: Boolean = false,
+    val settings: SolarSettings = SolarSettings(),
+    val hours: List<SolarHourlyRow> = emptyList(),
+    val totals: SolarCompareTotals = SolarCompareTotals()
+)
+
+@Serializable
+data class SolarDailyRow(
+    val date: String = "",
+    @SerialName("inv1_kwh") val inv1Kwh: Double = 0.0,
+    @SerialName("inv1_peak_w") val inv1PeakW: Double = 0.0,
+    @SerialName("inv2_kwh") val inv2Kwh: Double = 0.0,
+    @SerialName("inv2_peak_w") val inv2PeakW: Double = 0.0,
+    @SerialName("combined_solar_kwh") val combinedSolarKwh: Double = 0.0,
+    @SerialName("combined_peak_w") val combinedPeakW: Double = 0.0,
+    @SerialName("consumption_kwh") val consumptionKwh: Double = 0.0,
+    @SerialName("self_consumed_kwh") val selfConsumedKwh: Double = 0.0,
+    @SerialName("exported_kwh") val exportedKwh: Double = 0.0,
+    @SerialName("grid_import_kwh") val gridImportKwh: Double = 0.0,
+    @SerialName("bill_without_solar") val billWithoutSolar: Double = 0.0,
+    @SerialName("net_bill_with_solar") val netBillWithSolar: Double = 0.0,
+    @SerialName("savings_amount") val savingsAmount: Double = 0.0
+)
+
+@Serializable
+data class SolarDailyResponse(
+    val success: Boolean = false,
+    val days: Int = 30,
+    val settings: SolarSettings = SolarSettings(),
+    val rows: List<SolarDailyRow> = emptyList(),
+    val totals: SolarCompareTotals = SolarCompareTotals()
+)
+
+@Serializable
+data class UtilityBillRecord(
+    val id: Long = 0,
+    @SerialName("billing_period") val billingPeriod: String = "",
+    @SerialName("start_date") val startDate: String = "",
+    @SerialName("end_date") val endDate: String = "",
+    @SerialName("grid_import_kwh") val gridImportKwh: Double = 0.0,
+    @SerialName("grid_export_kwh") val gridExportKwh: Double = 0.0,
+    @SerialName("fixed_charges") val fixedCharges: Double = 0.0,
+    @SerialName("taxes_fees") val taxesFees: Double = 0.0,
+    @SerialName("actual_bill_amount") val actualBillAmount: Double = 0.0,
+    @SerialName("import_rate") val importRate: Double = 0.0,
+    @SerialName("export_rate") val exportRate: Double = 0.0,
+    val notes: String = "",
+    @SerialName("created_at") val createdAt: String = "",
+    @SerialName("recorded_inv1_kwh") val recordedInv1Kwh: Double = 0.0,
+    @SerialName("recorded_inv2_kwh") val recordedInv2Kwh: Double = 0.0,
+    @SerialName("recorded_solar_kwh") val recordedSolarKwh: Double = 0.0,
+    @SerialName("recorded_consumption_kwh") val recordedConsumptionKwh: Double = 0.0,
+    @SerialName("est_bill_without_solar") val estBillWithoutSolar: Double = 0.0,
+    @SerialName("est_net_bill_with_solar") val estNetBillWithSolar: Double = 0.0,
+    @SerialName("est_savings") val estSavings: Double = 0.0,
+    @SerialName("variance_vs_actual") val varianceVsActual: Double = 0.0
+)
+
+@Serializable
+data class CreateUtilityBillRequest(
+    @SerialName("billing_period") val billingPeriod: String,
+    @SerialName("start_date") val startDate: String,
+    @SerialName("end_date") val endDate: String,
+    @SerialName("grid_import_kwh") val gridImportKwh: Double,
+    @SerialName("grid_export_kwh") val gridExportKwh: Double,
+    @SerialName("fixed_charges") val fixedCharges: Double = 0.0,
+    @SerialName("taxes_fees") val taxesFees: Double = 0.0,
+    @SerialName("actual_bill_amount") val actualBillAmount: Double,
+    @SerialName("import_rate") val importRate: Double = 0.0,
+    @SerialName("export_rate") val exportRate: Double = 0.0,
+    val notes: String = ""
+)
+
+@Serializable
+data class UtilityBillsResponse(
+    val success: Boolean = false,
+    val id: Long = 0,
+    val bills: List<UtilityBillRecord> = emptyList(),
+    val error: String? = null
+)
+
+@Serializable
+data class MobileSolarResponse(
+    val success: Boolean = false,
+    @SerialName("updated_at") val updatedAt: String = "",
+    val plant: SolarPlantSummary = SolarPlantSummary(),
+    val inverters: Map<String, InverterSnapshot> = emptyMap(),
+    val history: List<SolarHistoryPoint> = emptyList(),
+    @SerialName("hourly_24h") val hourly24h: List<SolarHourlyRow> = emptyList(),
+    @SerialName("daily_7d") val daily7d: List<SolarDailyRow> = emptyList(),
+    val settings: SolarSettings = SolarSettings(),
+    val calculate: SolarCalculateResponse = SolarCalculateResponse(),
+    val bills: List<UtilityBillRecord> = emptyList()
 )

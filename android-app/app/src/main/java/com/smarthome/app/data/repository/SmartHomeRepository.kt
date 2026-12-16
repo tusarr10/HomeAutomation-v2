@@ -11,13 +11,17 @@ import com.smarthome.app.notifications.PowerNodeAlertTracker
 import com.smarthome.app.notifications.SmartHomeNotificationManager
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class SmartHomeRepository(
@@ -66,8 +70,52 @@ class SmartHomeRepository(
     private val _energyHistoryState = MutableStateFlow(EnergyHistoryResponse())
     val energyHistoryState: StateFlow<EnergyHistoryResponse> = _energyHistoryState.asStateFlow()
 
+    private val _solarLiveState = MutableStateFlow(SolarLiveSnapshot())
+    val solarLiveState: StateFlow<SolarLiveSnapshot> = _solarLiveState.asStateFlow()
+
+    private val _solarBalanceState = MutableStateFlow(SolarBalance())
+    val solarBalanceState: StateFlow<SolarBalance> = _solarBalanceState.asStateFlow()
+
+    private val _solarSettingsState = MutableStateFlow(SolarSettings())
+    val solarSettingsState: StateFlow<SolarSettings> = _solarSettingsState.asStateFlow()
+
+    private val _solarProjectionState = MutableStateFlow(SolarProjection())
+    val solarProjectionState: StateFlow<SolarProjection> = _solarProjectionState.asStateFlow()
+
+    private val _solarHourlyState = MutableStateFlow(SolarHourlyResponse())
+    val solarHourlyState: StateFlow<SolarHourlyResponse> = _solarHourlyState.asStateFlow()
+
+    private val _solarDailyState = MutableStateFlow(SolarDailyResponse())
+    val solarDailyState: StateFlow<SolarDailyResponse> = _solarDailyState.asStateFlow()
+
+    private val _solarBillsState = MutableStateFlow<List<UtilityBillRecord>>(emptyList())
+    val solarBillsState: StateFlow<List<UtilityBillRecord>> = _solarBillsState.asStateFlow()
+
     private val _usersState = MutableStateFlow<List<UserRecordModel>>(emptyList())
     val usersState: StateFlow<List<UserRecordModel>> = _usersState.asStateFlow()
+
+    private val _currentUser = MutableStateFlow<UserInfo?>(null)
+    val currentUser: StateFlow<UserInfo?> = _currentUser.asStateFlow()
+
+    private val _authSessionState = MutableStateFlow(AuthSessionState.CHECKING)
+    val authSessionState: StateFlow<AuthSessionState> = _authSessionState.asStateFlow()
+
+    private val _ownSessionsState = MutableStateFlow<List<AuthSessionModel>>(emptyList())
+    val ownSessionsState: StateFlow<List<AuthSessionModel>> = _ownSessionsState.asStateFlow()
+
+    private val _adminRolesState = MutableStateFlow<List<RoleRecordModel>>(emptyList())
+    val adminRolesState: StateFlow<List<RoleRecordModel>> = _adminRolesState.asStateFlow()
+
+    private val _adminScopesState = MutableStateFlow<List<UserScopeModel>>(emptyList())
+    val adminScopesState: StateFlow<List<UserScopeModel>> = _adminScopesState.asStateFlow()
+
+    private val _forbiddenEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val forbiddenEvents: SharedFlow<String> = _forbiddenEvents.asSharedFlow()
+
+    private val _sessionExpiredEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val sessionExpiredEvents: SharedFlow<String> = _sessionExpiredEvents.asSharedFlow()
+
+    private val handlingUnauthorized = AtomicBoolean(false)
 
     private val _connectionProfile = MutableStateFlow(ConnectionProfile())
     val connectionProfile: StateFlow<ConnectionProfile> = _connectionProfile.asStateFlow()
@@ -79,6 +127,22 @@ class SmartHomeRepository(
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
     init {
+        networkClient.onUnauthorized = { _ ->
+            if (_connectionProfile.value.authToken.isNotBlank() || _authSessionState.value == AuthSessionState.AUTHENTICATED) {
+                scope.launch {
+                    handleSessionExpired("Your session expired or was revoked. Please sign in again.")
+                }
+            }
+        }
+        networkClient.onForbidden = { msg ->
+            _forbiddenEvents.tryEmit(msg)
+        }
+        sseStreamManager.onUnauthorized = { _ ->
+            scope.launch {
+                handleSessionExpired("Live session expired (401). Please sign in again.")
+            }
+        }
+
         sseStreamManager.onPinUpdate = { event -> handlePinUpdate(event) }
         sseStreamManager.onNodeStatus = { event -> handleNodeStatus(event) }
         sseStreamManager.onBreakerTelemetry = { event -> handleBreakerTelemetry(event) }
@@ -87,13 +151,25 @@ class SmartHomeRepository(
         sseStreamManager.onSensorTelemetry = { event -> handleSensorTelemetry(event) }
         sseStreamManager.onServerNotification = { event -> alertTracker.onServerNotification(event) }
         sseStreamManager.onHierarchyUpdated = { reason -> scheduleHierarchySync(reason) }
-        sseStreamManager.onTaskUpdate = { scope.launch { refreshTasks() } }
+        sseStreamManager.onTaskUpdate = { scope.launch { if (_currentUser.value?.canManage == true) refreshTasks() } }
+        sseStreamManager.onSolarUpdate = { event -> handleSolarUpdate(event) }
         sseStreamManager.onConnectionChanged = { connected ->
             _isSseConnected.value = connected
         }
 
         scope.launch {
-            if (!hasLiveBootstrap) {
+            val savedToken = settingsRepository.loadAuthToken()
+            val savedUser = settingsRepository.loadCurrentUser()
+            if (savedToken.isBlank()) {
+                _currentUser.value = null
+                _authSessionState.value = AuthSessionState.UNAUTHENTICATED
+            } else {
+                _currentUser.value = savedUser
+                if (savedUser != null) {
+                    _authSessionState.value = AuthSessionState.AUTHENTICATED
+                }
+            }
+            if (!hasLiveBootstrap && savedToken.isNotBlank()) {
                 val cached = settingsRepository.loadCachedBootstrap()
                 if (cached != null && !hasLiveBootstrap) {
                     _bootstrapState.value = cached.copy(
@@ -143,8 +219,13 @@ class SmartHomeRepository(
                         useTlsLocal = profile.useTlsLocal,
                         remoteUrl = profile.remoteUrl,
                         authToken = profile.authToken,
+                        rememberMe = profile.rememberMe,
                         connectionMode = profile.connectionMode
                     )
+                }
+                if (profile.authToken.isBlank()) {
+                    _currentUser.value = null
+                    _authSessionState.value = AuthSessionState.UNAUTHENTICATED
                 }
                 evaluateAndConnect()
             }
@@ -230,10 +311,19 @@ class SmartHomeRepository(
         val connected = finalState == ConnectionState.CONNECTED_LAN || finalState == ConnectionState.CONNECTED_REMOTE
         alertTracker.onServerConnectionStateChanged(connected, targetBaseUrl)
 
-        if (connected) {
+        val hasToken = profile.authToken.isNotBlank()
+        if (!hasToken) {
+            sseStreamManager.stop()
+            _authSessionState.value = AuthSessionState.UNAUTHENTICATED
+        } else if (connected) {
             consecutivePollFailures = 0
-            refreshAll()
-            sseStreamManager.ensureConnected(targetBaseUrl, profile.authToken)
+            val sessionValid = validateSession()
+            if (sessionValid) {
+                refreshAll()
+                sseStreamManager.ensureConnected(targetBaseUrl, profile.authToken)
+            } else {
+                sseStreamManager.stop()
+            }
         } else {
             sseStreamManager.stop()
         }
@@ -269,7 +359,9 @@ class SmartHomeRepository(
                     tick++
                     val stillConnected = _connectionProfile.value.connectionState == ConnectionState.CONNECTED_LAN ||
                         _connectionProfile.value.connectionState == ConnectionState.CONNECTED_REMOTE
-                    if (stillConnected) {
+                    val isAuthed = _authSessionState.value == AuthSessionState.AUTHENTICATED &&
+                        _connectionProfile.value.authToken.isNotBlank()
+                    if (stillConnected && isAuthed) {
                         refreshBootstrap(silent = true)
                         refreshBreakerDetails()
                         if (tick % 2 == 0) {
@@ -285,15 +377,27 @@ class SmartHomeRepository(
     }
 
     suspend fun refreshAll() = withContext(Dispatchers.IO) {
+        if (_connectionProfile.value.authToken.isBlank()) {
+            _authSessionState.value = AuthSessionState.UNAUTHENTICATED
+            return@withContext
+        }
+        val user = _currentUser.value
+        val canManage = user?.canManage == true
+        val isAdmin = user?.isAdmin == true
         coroutineScope {
             launch { refreshBootstrap(silent = false) }
             launch { refreshFullHierarchy() }
-            launch { refreshBreakerDetails() }
             launch { refreshAutomations() }
-            launch { refreshTasks() }
-            launch { refreshEnergyHistory("24h") }
-            launch { refreshUsers() }
-            launch { syncServerNotifications() }
+            if (canManage) {
+                launch { refreshBreakerDetails() }
+                launch { refreshTasks() }
+                launch { refreshEnergyHistory("24h") }
+                launch { refreshSolarLive(forceRefresh = false) }
+                launch { syncServerNotifications() }
+            }
+            if (isAdmin) {
+                launch { refreshUsers() }
+            }
         }
     }
 
@@ -525,6 +629,14 @@ class SmartHomeRepository(
                     )
                 }
                 hasLiveBootstrap = true
+                data.solarLive?.let { sl ->
+                    if (sl.inverters.isNotEmpty() || _solarLiveState.value.inverters.isEmpty()) {
+                        _solarLiveState.value = sl
+                        alertTracker.onSolarUpdated(sl.inverters)
+                    }
+                }
+                data.solarBalance?.let { _solarBalanceState.value = it }
+                data.solarSettings?.let { _solarSettingsState.value = it }
                 settingsRepository.saveCachedBootstrap(_bootstrapState.value)
             } else {
                 Log.w(tag, "Bootstrap failed with HTTP ${response.code()}")
@@ -745,6 +857,10 @@ class SmartHomeRepository(
     }
 
     suspend fun refreshUsers() = withContext(Dispatchers.IO) {
+        if (_currentUser.value?.isAdmin != true) {
+            _usersState.value = emptyList()
+            return@withContext
+        }
         try {
             val response = networkClient.apiService.getUsers()
             if (response.isSuccessful && response.body() != null) {
@@ -1439,6 +1555,545 @@ class SmartHomeRepository(
                 } else it
             }
             current.copy(sensors = updatedSensors)
+        }
+    }
+
+    private fun handleSolarUpdate(event: SolarUpdateEvent) {
+        _solarLiveState.value = SolarLiveSnapshot(
+            success = true,
+            updatedAt = event.updatedAt,
+            plant = event.plant,
+            inverters = event.inverters,
+            history = event.history
+        )
+        recomputeLiveSolarBalance(event.plant)
+        alertTracker.onSolarUpdated(event.inverters)
+    }
+
+    private fun recomputeLiveSolarBalance(plant: SolarPlantSummary) {
+        val b = _bootstrapState.value.breaker
+        val loadW = if (b.online) b.displayPower else _solarBalanceState.value.loadPowerW
+        val solarAc = plant.totalAcPowerW
+        val selfW = minOf(maxOf(solarAc, 0.0), maxOf(loadW, 0.0))
+        val exportedW = maxOf(0.0, solarAc - loadW)
+        val importedW = maxOf(0.0, loadW - solarAc)
+        val netW = kotlin.math.round((loadW - solarAc) * 10.0) / 10.0
+        val selfPct = if (solarAc > 0.0) kotlin.math.round((selfW / solarAc) * 1000.0) / 10.0 else 0.0
+        val gridIndPct = when {
+            loadW > 0.0 -> kotlin.math.round((selfW / loadW) * 1000.0) / 10.0
+            solarAc > 0.0 -> 100.0
+            else -> 0.0
+        }
+        _solarBalanceState.update { cur ->
+            cur.copy(
+                solarAcPowerW = solarAc,
+                solarPvPowerW = plant.totalPvPowerW,
+                conversionEfficiencyPct = plant.efficiencyPct,
+                loadPowerW = loadW,
+                netGridPowerW = netW,
+                selfConsumedW = selfW,
+                exportedW = exportedW,
+                importedW = importedW,
+                selfConsumptionPct = selfPct,
+                gridIndependencePct = gridIndPct,
+                todaySolarKwh = plant.totalDailyKwh
+            )
+        }
+    }
+
+    suspend fun refreshSolarBundle() = withContext(Dispatchers.IO) {
+        try {
+            val resp = networkClient.apiService.getSolarBundle()
+            if (resp.isSuccessful && resp.body() != null) {
+                val body = resp.body()!!
+                _solarLiveState.value = SolarLiveSnapshot(
+                    success = body.success,
+                    updatedAt = body.updatedAt,
+                    plant = body.plant,
+                    inverters = body.inverters,
+                    history = body.history
+                )
+                _solarSettingsState.value = body.settings
+                _solarBalanceState.value = body.calculate.liveBalance
+                _solarProjectionState.value = body.calculate.projection
+                if (body.hourly24h.isNotEmpty()) {
+                    _solarHourlyState.value = SolarHourlyResponse(
+                        success = body.success,
+                        settings = body.settings,
+                        hours = body.hourly24h
+                    )
+                }
+                if (body.daily7d.isNotEmpty() && _solarDailyState.value.rows.isEmpty()) {
+                    _solarDailyState.value = SolarDailyResponse(
+                        success = body.success,
+                        days = 7,
+                        settings = body.settings,
+                        rows = body.daily7d
+                    )
+                }
+                _solarBillsState.value = body.bills
+                alertTracker.onSolarUpdated(body.inverters)
+            }
+        } catch (e: Exception) {
+            Log.e(tag, "Error loading solar bundle: ${e.message}")
+        }
+    }
+
+    suspend fun refreshSolarLive(forceRefresh: Boolean = false) = withContext(Dispatchers.IO) {
+        try {
+            val resp = if (forceRefresh) {
+                networkClient.apiService.refreshSolar()
+            } else {
+                networkClient.apiService.getSolarLive(refresh = false)
+            }
+            if (resp.isSuccessful && resp.body() != null) {
+                val snap = resp.body()!!
+                _solarLiveState.value = snap
+                recomputeLiveSolarBalance(snap.plant)
+                alertTracker.onSolarUpdated(snap.inverters)
+            }
+        } catch (e: Exception) {
+            Log.e(tag, "Error refreshing solar live: ${e.message}")
+        }
+    }
+
+    suspend fun refreshSolarHourly() = withContext(Dispatchers.IO) {
+        try {
+            val resp = networkClient.apiService.getSolarHourly()
+            if (resp.isSuccessful && resp.body() != null) {
+                val body = resp.body()!!
+                _solarHourlyState.value = body
+                _solarSettingsState.value = body.settings
+            }
+        } catch (e: Exception) {
+            Log.e(tag, "Error loading solar hourly: ${e.message}")
+        }
+    }
+
+    suspend fun refreshSolarDaily(days: Int = 30) = withContext(Dispatchers.IO) {
+        try {
+            val resp = networkClient.apiService.getSolarDaily(days)
+            if (resp.isSuccessful && resp.body() != null) {
+                val body = resp.body()!!
+                _solarDailyState.value = body
+                _solarSettingsState.value = body.settings
+            }
+        } catch (e: Exception) {
+            Log.e(tag, "Error loading solar daily ($days): ${e.message}")
+        }
+    }
+
+    suspend fun refreshSolarCalculation() = withContext(Dispatchers.IO) {
+        try {
+            val resp = networkClient.apiService.getSolarCalculation()
+            if (resp.isSuccessful && resp.body() != null) {
+                val body = resp.body()!!
+                _solarSettingsState.value = body.settings
+                _solarBalanceState.value = body.liveBalance
+                _solarProjectionState.value = body.projection
+            }
+        } catch (e: Exception) {
+            Log.e(tag, "Error loading solar calc: ${e.message}")
+        }
+    }
+
+    suspend fun saveSolarCalculation(req: SolarCalculateRequest): String = withContext(Dispatchers.IO) {
+        try {
+            val resp = networkClient.apiService.calculateSolar(req)
+            if (resp.isSuccessful && resp.body() != null) {
+                val body = resp.body()!!
+                _solarSettingsState.value = body.settings
+                _solarBalanceState.value = body.liveBalance
+                _solarProjectionState.value = body.projection
+                refreshSolarHourly()
+                refreshSolarDaily(_solarDailyState.value.days.coerceAtLeast(7))
+                "Tariff & ROI settings updated"
+            } else {
+                "Failed to save tariff (${resp.code()})"
+            }
+        } catch (e: Exception) {
+            "Tariff error: ${e.message}"
+        }
+    }
+
+    suspend fun refreshSolarBills() = withContext(Dispatchers.IO) {
+        try {
+            val resp = networkClient.apiService.getSolarBills()
+            if (resp.isSuccessful && resp.body() != null) {
+                _solarBillsState.value = resp.body()!!.bills
+            }
+        } catch (e: Exception) {
+            Log.e(tag, "Error loading solar bills: ${e.message}")
+        }
+    }
+
+    suspend fun createSolarBill(req: CreateUtilityBillRequest): String = withContext(Dispatchers.IO) {
+        try {
+            val resp = networkClient.apiService.createSolarBill(req)
+            if (resp.isSuccessful && resp.body() != null) {
+                _solarBillsState.value = resp.body()!!.bills
+                "Utility bill logged & compared"
+            } else {
+                resp.body()?.error ?: "Failed to save bill (${resp.code()})"
+            }
+        } catch (e: Exception) {
+            "Bill error: ${e.message}"
+        }
+    }
+
+    suspend fun deleteSolarBill(id: Long): String = withContext(Dispatchers.IO) {
+        try {
+            val resp = networkClient.apiService.deleteSolarBill(id)
+            if (resp.isSuccessful && resp.body() != null) {
+                _solarBillsState.value = resp.body()!!.bills
+                "Utility bill removed"
+            } else {
+                resp.body()?.error ?: "Delete failed (${resp.code()})"
+            }
+        } catch (e: Exception) {
+            "Delete error: ${e.message}"
+        }
+    }
+
+    // ==================== Phase 9: Auth, Sessions & RBAC Administration ====================
+
+    private fun parseHttpError(errorBodyText: String?, fallback: String): String {
+        if (errorBodyText.isNullOrBlank()) return fallback
+        return runCatching {
+            val obj = networkClient.json.parseToJsonElement(errorBodyText) as? JsonObject
+            val err = (obj?.get("error") as? JsonPrimitive)?.content
+            val msg = (obj?.get("message") as? JsonPrimitive)?.content
+            err?.takeIf { it.isNotBlank() } ?: msg?.takeIf { it.isNotBlank() } ?: fallback
+        }.getOrDefault(fallback)
+    }
+
+    suspend fun handleSessionExpired(reason: String = "Session expired or revoked") = withContext(Dispatchers.IO) {
+        if (!handlingUnauthorized.compareAndSet(false, true)) return@withContext
+        try {
+            sseStreamManager.stop()
+            settingsRepository.clearAuthSession()
+            networkClient.updateConnection(networkClient.getBaseUrl(), "")
+            _connectionProfile.update { it.copy(authToken = "") }
+            _currentUser.value = null
+            _authSessionState.value = AuthSessionState.UNAUTHENTICATED
+            _usersState.value = emptyList()
+            _adminRolesState.value = emptyList()
+            _adminScopesState.value = emptyList()
+            _ownSessionsState.value = emptyList()
+            _tasksState.value = TasksListResponse()
+            _automationsState.value = emptyList()
+            _bootstrapState.value = BootstrapResponse()
+            hasLiveBootstrap = false
+            hasFullHierarchyLoaded = false
+            _sessionExpiredEvents.tryEmit(reason)
+        } finally {
+            handlingUnauthorized.set(false)
+        }
+    }
+
+    suspend fun validateSession(): Boolean = withContext(Dispatchers.IO) {
+        val token = _connectionProfile.value.authToken.ifBlank { settingsRepository.loadAuthToken() }
+        if (token.isBlank()) {
+            _currentUser.value = null
+            _authSessionState.value = AuthSessionState.UNAUTHENTICATED
+            return@withContext false
+        }
+        networkClient.updateConnection(_connectionProfile.value.activeBaseUrl, token)
+        return@withContext try {
+            val resp = networkClient.apiService.getAuthMe()
+            when {
+                resp.isSuccessful && resp.body()?.user != null -> {
+                    val liveUser = resp.body()!!.user!!
+                    _currentUser.value = liveUser
+                    _authSessionState.value = AuthSessionState.AUTHENTICATED
+                    settingsRepository.saveCurrentUser(liveUser)
+                    true
+                }
+                resp.code() == 401 -> {
+                    handleSessionExpired("Your session expired or was revoked. Please sign in again.")
+                    false
+                }
+                else -> {
+                    val cached = _currentUser.value ?: settingsRepository.loadCurrentUser()
+                    if (cached != null) {
+                        _currentUser.value = cached
+                        _authSessionState.value = AuthSessionState.AUTHENTICATED
+                        true
+                    } else {
+                        _authSessionState.value = AuthSessionState.UNAUTHENTICATED
+                        false
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(tag, "validateSession network check skipped: ${e.message}")
+            val cached = _currentUser.value ?: settingsRepository.loadCurrentUser()
+            if (cached != null) {
+                _currentUser.value = cached
+                _authSessionState.value = AuthSessionState.AUTHENTICATED
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    suspend fun login(username: String, password: String, rememberMe: Boolean): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val cleanUser = username.trim()
+        if (cleanUser.isBlank() || password.isBlank()) {
+            return@withContext Pair(false, "Username and password are required")
+        }
+        // Ensure network client points to an active reachable gateway before authenticating
+        val profile = _connectionProfile.value
+        val baseToTry = when (profile.connectionMode) {
+            ConnectionMode.REMOTE_ONLY -> profile.remoteUrl.ifBlank { profile.localUrl }
+            ConnectionMode.LOCAL_ONLY -> profile.localUrl
+            ConnectionMode.AUTO -> {
+                val (localOk, _) = networkClient.pingUrl(profile.localUrl)
+                if (localOk) profile.localUrl else profile.remoteUrl.ifBlank { profile.localUrl }
+            }
+        }
+        networkClient.updateConnection(baseToTry, "")
+
+        return@withContext try {
+            val resp = networkClient.apiService.login(
+                MobileLoginRequest(username = cleanUser, password = password, rememberMe = rememberMe)
+            )
+            if (resp.isSuccessful && resp.body()?.success == true) {
+                val body = resp.body()!!
+                val tok = body.token.orEmpty()
+                val usr = body.user
+                if (tok.isBlank() || usr == null) {
+                    return@withContext Pair(false, "Server returned an incomplete login session")
+                }
+                settingsRepository.saveAuthSession(tok, usr, rememberMe)
+                networkClient.updateConnection(baseToTry, tok)
+                _connectionProfile.update {
+                    it.copy(
+                        authToken = tok,
+                        rememberMe = rememberMe,
+                        activeBaseUrl = baseToTry,
+                        connectionState = if (baseToTry == it.remoteUrl) ConnectionState.CONNECTED_REMOTE else ConnectionState.CONNECTED_LAN,
+                        lastErrorMessage = null
+                    )
+                }
+                _currentUser.value = usr
+                _authSessionState.value = AuthSessionState.AUTHENTICATED
+                hasLiveBootstrap = false
+                hasFullHierarchyLoaded = false
+                refreshAll()
+                sseStreamManager.ensureConnected(baseToTry, tok)
+                Pair(true, "Welcome, ${usr.displayName}")
+            } else {
+                val errTxt = resp.body()?.error ?: parseHttpError(resp.errorBody()?.string(), "Login failed (HTTP ${resp.code()})")
+                Pair(false, errTxt)
+            }
+        } catch (e: Exception) {
+            Pair(false, "Unable to reach $baseToTry: ${e.message ?: "Connection error"}")
+        }
+    }
+
+    suspend fun logout(): String = withContext(Dispatchers.IO) {
+        runCatching { networkClient.apiService.logout() }
+        handleSessionExpired("Signed out successfully")
+        "Signed out"
+    }
+
+    suspend fun updateOwnProfile(fullName: String, email: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        return@withContext try {
+            val resp = networkClient.apiService.updateOwnProfile(UpdateProfileRequest(fullName.trim(), email.trim()))
+            if (resp.isSuccessful && resp.body()?.user != null) {
+                val updated = resp.body()!!.user!!
+                _currentUser.value = updated
+                settingsRepository.saveCurrentUser(updated)
+                Pair(true, resp.body()?.message ?: "Profile updated")
+            } else {
+                Pair(false, resp.body()?.error ?: parseHttpError(resp.errorBody()?.string(), "Update failed (${resp.code()})"))
+            }
+        } catch (e: Exception) {
+            Pair(false, "Profile update failed: ${e.message}")
+        }
+    }
+
+    suspend fun changeOwnPassword(oldPassword: String, newPassword: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (oldPassword.isBlank() || newPassword.length < 6) {
+            return@withContext Pair(false, "Enter current password and a new password (min 6 chars)")
+        }
+        return@withContext try {
+            val resp = networkClient.apiService.changePassword(ChangePasswordRequest(oldPassword, newPassword))
+            if (resp.isSuccessful && resp.body()?.success == true) {
+                val msg = resp.body()?.message ?: "Password changed. Please sign in again."
+                handleSessionExpired(msg)
+                Pair(true, msg)
+            } else {
+                Pair(false, resp.body()?.error ?: parseHttpError(resp.errorBody()?.string(), "Password change failed (${resp.code()})"))
+            }
+        } catch (e: Exception) {
+            Pair(false, "Password change error: ${e.message}")
+        }
+    }
+
+    suspend fun refreshOwnSessions() = withContext(Dispatchers.IO) {
+        try {
+            val resp = networkClient.apiService.getOwnSessions()
+            if (resp.isSuccessful && resp.body() != null) {
+                _ownSessionsState.value = resp.body()!!.sessions
+            }
+        } catch (e: Exception) {
+            Log.e(tag, "Error loading active sessions: ${e.message}")
+        }
+    }
+
+    suspend fun revokeOtherOwnSessions(): String = withContext(Dispatchers.IO) {
+        try {
+            val resp = networkClient.apiService.revokeOtherOwnSessions()
+            if (resp.isSuccessful) {
+                refreshOwnSessions()
+                resp.body()?.message ?: "Other devices signed out"
+            } else {
+                parseHttpError(resp.errorBody()?.string(), "Revoke failed (${resp.code()})")
+            }
+        } catch (e: Exception) {
+            "Revoke error: ${e.message}"
+        }
+    }
+
+    suspend fun refreshAdminRoles() = withContext(Dispatchers.IO) {
+        if (_currentUser.value?.isAdmin != true) return@withContext
+        try {
+            val resp = networkClient.apiService.getAdminRoles()
+            if (resp.isSuccessful && resp.body() != null) {
+                _adminRolesState.value = resp.body()!!.roles
+            }
+        } catch (e: Exception) {
+            Log.e(tag, "Error loading roles: ${e.message}")
+        }
+    }
+
+    suspend fun refreshAdminScopes() = withContext(Dispatchers.IO) {
+        if (_currentUser.value?.isAdmin != true) return@withContext
+        try {
+            val resp = networkClient.apiService.getAdminScopes()
+            if (resp.isSuccessful && resp.body() != null) {
+                _adminScopesState.value = resp.body()!!.scopes
+            }
+        } catch (e: Exception) {
+            Log.e(tag, "Error loading scopes: ${e.message}")
+        }
+    }
+
+    suspend fun createAdminUser(request: AdminCreateUserRequest): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        return@withContext try {
+            val resp = networkClient.apiService.createUser(request)
+            if (resp.isSuccessful && resp.body()?.success == true) {
+                refreshUsers()
+                Pair(true, "User created")
+            } else {
+                Pair(false, resp.body()?.error ?: parseHttpError(resp.errorBody()?.string(), "Create failed (${resp.code()})"))
+            }
+        } catch (e: Exception) {
+            Pair(false, "Create error: ${e.message}")
+        }
+    }
+
+    suspend fun updateAdminUser(userId: String, request: AdminUpdateUserRequest): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        return@withContext try {
+            val resp = networkClient.apiService.updateUser(userId, request)
+            if (resp.isSuccessful && resp.body()?.success == true) {
+                refreshUsers()
+                if (_currentUser.value?.id == userId) {
+                    validateSession()
+                }
+                Pair(true, "User updated")
+            } else {
+                Pair(false, resp.body()?.error ?: parseHttpError(resp.errorBody()?.string(), "Update failed (${resp.code()})"))
+            }
+        } catch (e: Exception) {
+            Pair(false, "Update error: ${e.message}")
+        }
+    }
+
+    suspend fun deleteAdminUser(userId: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        return@withContext try {
+            val resp = networkClient.apiService.deleteUser(userId)
+            if (resp.isSuccessful && resp.body()?.success == true) {
+                refreshUsers()
+                Pair(true, resp.body()?.message ?: "User deleted")
+            } else {
+                Pair(false, resp.body()?.error ?: parseHttpError(resp.errorBody()?.string(), "Delete failed (${resp.code()})"))
+            }
+        } catch (e: Exception) {
+            Pair(false, "Delete error: ${e.message}")
+        }
+    }
+
+    suspend fun resetAdminUserPassword(userId: String, newPassword: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        return@withContext try {
+            val resp = networkClient.apiService.resetUserPassword(userId, AdminResetPasswordRequest(newPassword))
+            if (resp.isSuccessful && resp.body()?.success == true) {
+                refreshUsers()
+                Pair(true, resp.body()?.message ?: "Password reset")
+            } else {
+                Pair(false, resp.body()?.error ?: parseHttpError(resp.errorBody()?.string(), "Reset failed (${resp.code()})"))
+            }
+        } catch (e: Exception) {
+            Pair(false, "Reset error: ${e.message}")
+        }
+    }
+
+    suspend fun fetchAdminUserSessions(userId: String): List<AuthSessionModel> = withContext(Dispatchers.IO) {
+        return@withContext try {
+            val resp = networkClient.apiService.getUserSessions(userId)
+            if (resp.isSuccessful && resp.body() != null) resp.body()!!.sessions else emptyList()
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    suspend fun revokeAdminUserSessions(userId: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        return@withContext try {
+            val resp = networkClient.apiService.revokeUserSessions(userId)
+            if (resp.isSuccessful && resp.body()?.success == true) {
+                refreshUsers()
+                if (_currentUser.value?.id == userId) {
+                    handleSessionExpired("Your active sessions were revoked")
+                }
+                Pair(true, resp.body()?.message ?: "Sessions revoked")
+            } else {
+                Pair(false, resp.body()?.error ?: parseHttpError(resp.errorBody()?.string(), "Revoke failed (${resp.code()})"))
+            }
+        } catch (e: Exception) {
+            Pair(false, "Revoke error: ${e.message}")
+        }
+    }
+
+    suspend fun createAdminScope(scopeType: String, identifier: String, name: String, description: String = ""): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        return@withContext try {
+            val resp = networkClient.apiService.createAdminScope(
+                CreateScopeRequest(scopeType = scopeType, scopeIdentifier = identifier, name = name, description = description)
+            )
+            if (resp.isSuccessful && resp.body()?.success == true) {
+                refreshAdminScopes()
+                Pair(true, "Room scope created")
+            } else {
+                Pair(false, resp.body()?.error ?: parseHttpError(resp.errorBody()?.string(), "Scope create failed (${resp.code()})"))
+            }
+        } catch (e: Exception) {
+            Pair(false, "Scope error: ${e.message}")
+        }
+    }
+
+    suspend fun deleteAdminScope(scopeId: Int): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        return@withContext try {
+            val resp = networkClient.apiService.deleteAdminScope(scopeId)
+            if (resp.isSuccessful && resp.body()?.success == true) {
+                refreshAdminScopes()
+                Pair(true, "Scope deleted")
+            } else {
+                Pair(false, resp.body()?.error ?: parseHttpError(resp.errorBody()?.string(), "Scope delete failed (${resp.code()})"))
+            }
+        } catch (e: Exception) {
+            Pair(false, "Scope error: ${e.message}")
         }
     }
 }

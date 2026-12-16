@@ -23,6 +23,7 @@ import (
 	"smarthome-edge/internal/config"
 	"smarthome-edge/internal/db"
 	"smarthome-edge/internal/queue"
+	"smarthome-edge/internal/solar"
 	"smarthome-edge/internal/state"
 	"smarthome-edge/internal/syncer"
 	"smarthome-edge/internal/sysmetrics"
@@ -328,186 +329,34 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. Authentication Routes (Public)
-	if path == "/api/v1/auth/login" && r.Method == http.MethodPost {
-		clientIP := getClientIP(r)
-		if rt.limiter != nil && !rt.limiter.Allow(clientIP) {
-			sendJSON(w, http.StatusTooManyRequests, map[string]interface{}{
-				"success": false,
-				"error":   "Too many login attempts. Please wait 1 minute before retrying.",
-			})
-			return
-		}
-		var loginReq struct {
-			Username string `json:"username"`
-			Password string `json:"password"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&loginReq)
-		user := loginReq.Username
-		if user == "" {
-			user = "admin"
-		}
-		pass := loginReq.Password
-		if pass == "" {
-			pass = "admin123"
-		}
-
-		if rt.database != nil {
-			u, err := rt.database.AuthenticateUser(user, pass)
-			if err != nil {
-				if rt.limiter != nil {
-					rt.limiter.RecordFail(clientIP)
-				}
-				sendJSON(w, http.StatusUnauthorized, map[string]interface{}{
-					"success": false,
-					"error":   "Invalid username or password",
-				})
-				return
-			}
-			if rt.limiter != nil {
-				rt.limiter.Reset(clientIP)
-			}
-			token, _ := rt.database.CreateSession(u.ID, r.RemoteAddr, r.UserAgent())
-			if token == "" {
-				token, _ = rt.auth.GenerateUserToken(u.Username, "super_admin")
-			}
-			w.Header().Set("Set-Cookie", fmt.Sprintf("session=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000", token))
-			sendJSON(w, http.StatusOK, map[string]interface{}{
-				"success": true,
-				"token":   token,
-				"user": map[string]interface{}{
-					"id":             fmt.Sprintf("usr-%d", u.ID),
-					"username":       u.Username,
-					"full_name":      u.FullName,
-					"email":          u.Email,
-					"role":           "super_admin",
-					"roles":          u.Roles,
-					"permissions":    []string{"*"},
-					"is_superuser":   u.IsSuperuser,
-					"assigned_nodes": []string{"*"},
-				},
-			})
-			return
-		}
-
-		// Fallback token if db password mismatch or db not ready
-		token, err := rt.auth.GenerateUserToken(user, "super_admin")
-		if err != nil {
-			token = "edge_session_" + fmt.Sprint(time.Now().Unix())
-		}
-
-		w.Header().Set("Set-Cookie", fmt.Sprintf("session=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000", token))
-		sendJSON(w, http.StatusOK, map[string]interface{}{
-			"success": true,
-			"token":   token,
-			"user": map[string]interface{}{
-				"id":             "usr-1",
-				"username":       user,
-				"full_name":      "System Administrator",
-				"role":           "super_admin",
-				"roles":          []string{"super_admin"},
-				"permissions":    []string{"*"},
-				"is_superuser":   true,
-				"assigned_nodes": []string{"*"},
-			},
-		})
+	// 3. Authentication & Mobile Login Routes
+	if rt.handleAuthRoutes(w, r, path) {
 		return
 	}
 
-	if path == "/api/v1/auth/me" && r.Method == http.MethodGet {
-		sendJSON(w, http.StatusOK, map[string]interface{}{
-			"success": true,
-			"user": map[string]interface{}{
-				"id":             "usr-1",
-				"username":       "admin",
-				"full_name":      "System Administrator",
-				"role":           "super_admin",
-				"roles":          []string{"super_admin"},
-				"permissions":    []string{"*"},
-				"is_superuser":   true,
-				"assigned_nodes": []string{"*"},
-			},
-		})
+	// 3a. Least-privilege policy enforcement for signed-in non-admin users (e.g. FAMILY_MEMBER / GUEST / VIEWER)
+	if rt.enforceAuthenticatedRolePolicy(w, r, path) {
 		return
-	}
-
-	if path == "/api/v1/auth/logout" && r.Method == http.MethodPost {
-		sendJSON(w, http.StatusOK, map[string]interface{}{"success": true})
-		return
-	}
-
-	if path == "/api/v1/auth/change-password" && r.Method == http.MethodPost {
-		sendJSON(w, http.StatusOK, map[string]interface{}{
-			"success": true,
-			"message": "Password updated successfully",
-		})
-		return
-	}
-
-	// 3b. Dedicated Mobile LAN/WAN Endpoints
-	if path == "/api/v1/mobile/login" && r.Method == http.MethodPost {
-		clientIP := getClientIP(r)
-		if rt.limiter != nil && !rt.limiter.Allow(clientIP) {
-			sendJSON(w, http.StatusTooManyRequests, map[string]interface{}{
-				"success": false,
-				"error":   "Too many mobile login attempts. Please wait 1 minute before retrying.",
-			})
-			return
-		}
-		var loginReq struct {
-			Username string `json:"username"`
-			Password string `json:"password"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&loginReq)
-		user := loginReq.Username
-		if user == "" {
-			user = "admin"
-		}
-		pass := loginReq.Password
-		if pass == "" {
-			pass = "admin123"
-		}
-
-		if rt.database != nil {
-			u, err := rt.database.AuthenticateUser(user, pass)
-			if err != nil {
-				if rt.limiter != nil {
-					rt.limiter.RecordFail(clientIP)
-				}
-				sendJSON(w, http.StatusUnauthorized, map[string]interface{}{
-					"success": false,
-					"error":   "Invalid mobile credentials",
-				})
-				return
-			}
-			if rt.limiter != nil {
-				rt.limiter.Reset(clientIP)
-			}
-			token, _ := rt.auth.GenerateUserToken(u.Username, "mobile_admin")
-			sendJSON(w, http.StatusOK, map[string]interface{}{
-				"success": true,
-				"token":   token,
-				"user": map[string]interface{}{
-					"id":       fmt.Sprintf("usr-%d", u.ID),
-					"username": u.Username,
-					"role":     "mobile_admin",
-				},
-				"server": map[string]interface{}{
-					"name":          "SmartHome Go Edge Gateway",
-					"version":       version.Version,
-					"centralOnline": rt.syncer.IsCentralOnline(),
-				},
-			})
-			return
-		}
 	}
 
 	if path == "/api/v1/mobile/status" && r.Method == http.MethodGet {
+		solarSnap := rt.sm.GetSolar(false)
+		solarOnline := 0
+		solarPowerW := 0.0
+		solarDailyKWh := 0.0
+		if solarSnap != nil {
+			solarOnline = solarSnap.Plant.OnlineCount
+			solarPowerW = solarSnap.Plant.TotalACPowerW
+			solarDailyKWh = solarSnap.Plant.TotalDailyKWh
+		}
 		sendJSON(w, http.StatusOK, map[string]interface{}{
-			"online":        true,
-			"server":        "SmartHome Edge Relay Server",
-			"uptimeSec":     int64(time.Since(rt.startTime).Seconds()),
-			"centralOnline": rt.syncer.IsCentralOnline(),
+			"online":           true,
+			"server":           "SmartHome Edge Relay Server",
+			"uptimeSec":        int64(time.Since(rt.startTime).Seconds()),
+			"centralOnline":    rt.syncer.IsCentralOnline(),
+			"solarOnlineCount": solarOnline,
+			"solarPowerW":      solarPowerW,
+			"solarDailyKWh":    solarDailyKWh,
 		})
 		return
 	}
@@ -616,6 +465,21 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		}
 
 		breaker := rt.sm.GetBreaker()
+		solarSnap := rt.sm.GetSolar(false)
+		var solarSummary interface{}
+		var solarLive interface{}
+		if solarSnap != nil {
+			solarSummary = solarSnap.Plant
+			solarLive = map[string]interface{}{
+				"updated_at": solarSnap.UpdatedAt,
+				"plant":      solarSnap.Plant,
+				"inverters":  solarSnap.Inverters,
+			}
+		} else {
+			solarSummary = solar.SolarPlantSummary{}
+			solarLive = map[string]interface{}{"plant": solar.SolarPlantSummary{}, "inverters": map[string]interface{}{}}
+		}
+		solarCalc := rt.computeSolarCalculation(nil)
 
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"success":       true,
@@ -626,6 +490,10 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 			"nodes":         nodesPayload,
 			"relays":        relaysPayload,
 			"sensors":       rt.sm.GetAllSensors(),
+			"solar":         solarSummary,
+			"solarLive":     solarLive,
+			"solarBalance":  solarCalc["live_balance"],
+			"solarSettings": solarCalc["settings"],
 			"breaker": map[string]interface{}{
 				"online":      breaker.Reading.Online,
 				"switchState": breaker.Reading.Decoded.SwitchState,
@@ -675,14 +543,18 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			_, _ = rt.spool.Push("RELAY_TRANSITION", nodeID, map[string]interface{}{
-				"channelId": chID,
-				"state":     targetState,
-				"pin":       cmd.Pin,
-				"source":    "mobile_app",
-			})
+			if rt.spool != nil {
+				_, _ = rt.spool.Push("RELAY_TRANSITION", nodeID, map[string]interface{}{
+					"channelId": chID,
+					"state":     targetState,
+					"pin":       cmd.Pin,
+					"source":    "mobile_app",
+				})
+			}
 
-			rt.syncer.ForwardRelayCommand(nodeID, chID, "setState", targetState)
+			if rt.syncer != nil {
+				rt.syncer.ForwardRelayCommand(nodeID, chID, "setState", targetState)
+			}
 
 			sendJSON(w, http.StatusOK, map[string]interface{}{
 				"success":   true,
@@ -748,6 +620,11 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		}()
 
 		fmt.Fprintf(w, "event: connected\ndata: {\"status\":\"connected\",\"centralOnline\":%v}\n\n", rt.syncer.IsCentralOnline())
+		if solarSnap := rt.sm.GetSolar(false); solarSnap != nil && solarSnap.UpdatedAt != "" {
+			if sb, err := json.Marshal(solarSnap); err == nil {
+				fmt.Fprintf(w, "event: solar_update\ndata: %s\n\n", string(sb))
+			}
+		}
 		flusher.Flush()
 
 		notify := r.Context().Done()
@@ -799,13 +676,17 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			_, _ = rt.spool.Push("RELAY_TRANSITION", nodeID, map[string]interface{}{
-				"channelId": chID,
-				"state":     targetState,
-				"pin":       cmd.Pin,
-				"source":    "mobile_app",
-			})
-			rt.syncer.ForwardRelayCommand(nodeID, chID, "setState", targetState)
+			if rt.spool != nil {
+				_, _ = rt.spool.Push("RELAY_TRANSITION", nodeID, map[string]interface{}{
+					"channelId": chID,
+					"state":     targetState,
+					"pin":       cmd.Pin,
+					"source":    "mobile_app",
+				})
+			}
+			if rt.syncer != nil {
+				rt.syncer.ForwardRelayCommand(nodeID, chID, "setState", targetState)
+			}
 
 			sendJSON(w, http.StatusOK, map[string]interface{}{
 				"success":   true,
@@ -1178,7 +1059,17 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 	// Authorization check for remaining device / fleet management APIs
 	claims, err := rt.auth.ValidateToken(r.Header.Get("Authorization"))
-	if err != nil && rt.cfg.Security.RequireMobileToken {
+	if err != nil && rt.cfg != nil && rt.cfg.Security.RequireMobileToken {
+		if u, _, sessErr := rt.resolveSessionUser(r); sessErr == nil && u != nil {
+			claims = &auth.TokenClaims{
+				Subject:     u.Username,
+				NodeIDs:     []string{"*"},
+				Permissions: u.Permissions,
+			}
+			err = nil
+		}
+	}
+	if err != nil && rt.cfg != nil && rt.cfg.Security.RequireMobileToken {
 		sendJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized: " + err.Error()})
 		return
 	}
@@ -1246,12 +1137,14 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		cmds := rt.sm.BroadcastRelays(req.State, req.Room)
 
-		_, _ = rt.spool.Push("BROADCAST_RELAY", "ALL", map[string]interface{}{
-			"action":   req.Action,
-			"state":    req.State,
-			"room":     req.Room,
-			"affected": len(cmds),
-		})
+		if rt.spool != nil {
+			_, _ = rt.spool.Push("BROADCAST_RELAY", "ALL", map[string]interface{}{
+				"action":   req.Action,
+				"state":    req.State,
+				"room":     req.Room,
+				"affected": len(cmds),
+			})
+		}
 
 		sendJSON(w, http.StatusOK, map[string]interface{}{
 			"success":  true,
@@ -1313,11 +1206,13 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// Record in event spool
-			_, _ = rt.spool.Push("RELAY_TRANSITION", nodeID, map[string]interface{}{
-				"channelId": chID,
-				"state":     targetState,
-				"pin":       cmd.Pin,
-			})
+			if rt.spool != nil {
+				_, _ = rt.spool.Push("RELAY_TRANSITION", nodeID, map[string]interface{}{
+					"channelId": chID,
+					"state":     targetState,
+					"pin":       cmd.Pin,
+				})
+			}
 
 			stateStr := "OFF"
 			stateInt := 0
@@ -1332,7 +1227,9 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// Outbound notify to Central Server if online
-			rt.syncer.ForwardRelayCommand(nodeID, chID, "setState", targetState)
+			if rt.syncer != nil {
+				rt.syncer.ForwardRelayCommand(nodeID, chID, "setState", targetState)
+			}
 
 			sendJSON(w, http.StatusOK, map[string]interface{}{
 				"success": true,
@@ -1554,6 +1451,14 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 	if path == "/api/v1/breaker/serial-clear" && r.Method == http.MethodPost {
 		sendJSON(w, http.StatusOK, map[string]interface{}{"success": true})
 		return
+	}
+
+	// 11a-bis. Solar Inverter Monitor & Calculator Endpoints (Web + Mobile)
+	if strings.HasPrefix(path, "/api/v1/solar/") || strings.HasPrefix(path, "/api/solar/") ||
+		path == "/api/v1/mobile/solar" || strings.HasPrefix(path, "/api/v1/mobile/solar/") {
+		if rt.handleSolarRoutes(w, r, path) {
+			return
+		}
 	}
 
 	// 11b. Energy Consumption & Power Analytics Endpoints (P3 / Task RS-F6)
@@ -2110,59 +2015,8 @@ func (rt *Router) handleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 15. Admin RBAC Endpoints
-	if path == "/api/v1/admin/users" && r.Method == http.MethodGet {
-		if rt.database != nil {
-			if dbUsers, err := rt.database.GetAllUsers(); err == nil && len(dbUsers) > 0 {
-				sendJSON(w, http.StatusOK, map[string]interface{}{
-					"success": true,
-					"users":   dbUsers,
-				})
-				return
-			}
-		}
-
-		sendJSON(w, http.StatusOK, map[string]interface{}{
-			"success": true,
-			"users": []map[string]interface{}{
-				{
-					"id":         1,
-					"username":   "admin",
-					"full_name":  "System Administrator",
-					"email":      "admin@smarthome.local",
-					"role":       "SUPER_ADMIN",
-					"roles":      []string{"super_admin"},
-					"is_active":  true,
-					"created_at": "2026-11-23 00:00:00",
-				},
-			},
-		})
-		return
-	}
-
-	if path == "/api/v1/admin/roles" && r.Method == http.MethodGet {
-		sendJSON(w, http.StatusOK, []map[string]interface{}{
-			{"id": "super_admin", "name": "Super Admin"},
-			{"id": "admin", "name": "Admin"},
-			{"id": "family_member", "name": "Family Member"},
-			{"id": "guest", "name": "Guest"},
-		})
-		return
-	}
-
-	if path == "/api/v1/admin/permissions" && r.Method == http.MethodGet {
-		sendJSON(w, http.StatusOK, []string{
-			"devices:view", "devices:control", "devices:manage", "devices:reboot",
-			"littlefs:view", "littlefs:download", "littlefs:upload", "littlefs:delete",
-			"config:view", "config:manage", "config:sync", "config:rollback",
-			"firmware:view", "firmware:upload", "firmware:deploy",
-			"users:manage", "roles:manage", "scopes:manage", "system:manage",
-		})
-		return
-	}
-
-	if path == "/api/v1/admin/scopes" && r.Method == http.MethodGet {
-		sendJSON(w, http.StatusOK, []interface{}{})
+	// 15. Admin RBAC Endpoints (Users, Roles, Permissions, Scopes, Sessions)
+	if rt.handleAdminUsersRoutes(w, r, path) {
 		return
 	}
 

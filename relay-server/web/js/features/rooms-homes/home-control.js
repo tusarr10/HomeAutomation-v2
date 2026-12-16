@@ -96,7 +96,15 @@ export function renderHomeControlView() {
   const activeHome = homes.find(h => Number(h.id) === Number(selectedHomeControlId)) || homes[0];
   selectedHomeControlId = activeHome.id;
 
-  const homeRooms = rooms.filter(r => Number(r.home_id) === Number(activeHome.id));
+  const userScopes = Array.isArray(state.currentUser?.scopes) ? state.currentUser.scopes : [];
+  const hasGlobalScope = userScopes.length === 0 || userScopes.some(s => String(s.scope_identifier || '').toLowerCase() === 'global');
+  const allowedRoomIdents = new Set(userScopes.filter(s => String(s.scope_type || '').toUpperCase() === 'ROOM').map(s => String(s.scope_identifier || '').toLowerCase()));
+
+  let homeRooms = rooms.filter(r => Number(r.home_id) === Number(activeHome.id));
+  if (!hasGlobalScope && allowedRoomIdents.size > 0) {
+    const scoped = homeRooms.filter(r => allowedRoomIdents.has(String(r.id)) || allowedRoomIdents.has(String(r.name || '').trim().toLowerCase()));
+    if (scoped.length > 0) homeRooms = scoped;
+  }
   const activeRoom = homeRooms.find(r => Number(r.id) === Number(selectedRoomControlId)) || homeRooms[0] || rooms[0];
   selectedRoomControlId = activeRoom ? activeRoom.id : null;
   state.activeViewingRoomId = selectedRoomControlId;
@@ -124,8 +132,10 @@ export function renderHomeControlView() {
   const voltageV = Number(decoded.voltage_v || 0);
   const powerKw = Number(decoded.power_kw || (Number(decoded.power_w || 0) / 1000) || 0);
 
+  const canEdit = typeof window.canUserEditOrManage === 'function' ? window.canUserEditOrManage() : true;
+  const canMonitor = typeof window.canUserMonitor === 'function' ? window.canUserMonitor() : true;
   const getIconFn = typeof window.getIconForAppliance === 'function' ? window.getIconForAppliance : null;
-  const scenesHtml = activeRoom ? renderRoomScenesStrip(activeRoom, activeRoomRelays) : '';
+  const scenesHtml = activeRoom ? renderRoomScenesStrip(activeRoom, activeRoomRelays, { allowEdit: canEdit }) : '';
   const hasIrNode = activeRoomRelays.some(r => {
     const t = `${r.function || ''} ${r.sensor_type || ''} ${r.name || ''}`.toLowerCase();
     return t.includes('ir') || t.includes('remote');
@@ -196,21 +206,21 @@ export function renderHomeControlView() {
             </div>
 
             <div class="hc-mains-pills">
-              <div class="hc-mains-chip chip-volt" onclick="switchView('breaker')" title="View Mains Electrical Telemetry">
+              <div class="hc-mains-chip chip-volt" ${canMonitor ? 'onclick="switchView(\'breaker\')"' : 'style="cursor:default;"'} title="${canMonitor ? 'View Mains Electrical Telemetry' : 'Live Mains Voltage'}">
                 <span class="hc-mains-icon">${renderUiSvg('bolt', 18)}</span>
                 <div>
                   <div class="hc-mains-val" id="hc-mains-voltage">${isBrkOnline ? `${voltageV.toFixed(1)} V` : 'Offline'}</div>
                   <div class="hc-mains-lbl">AC RMS</div>
                 </div>
               </div>
-              <div class="hc-mains-chip chip-load" onclick="switchView('breaker')" title="Active Load">
+              <div class="hc-mains-chip chip-load" ${canMonitor ? 'onclick="switchView(\'breaker\')"' : 'style="cursor:default;"'} title="${canMonitor ? 'Active Load' : 'Live Active Load'}">
                 <span class="hc-mains-icon">${renderUiSvg('gauge', 18)}</span>
                 <div>
                   <div class="hc-mains-val" id="hc-mains-power">${isBrkOnline ? `${powerKw.toFixed(2)} kW` : '-- kW'}</div>
                   <div class="hc-mains-lbl">Live Load</div>
                 </div>
               </div>
-              <div class="hc-mains-chip ${hasAlarm ? 'chip-fault' : (brkOn && isBrkOnline ? 'chip-ok' : 'chip-off')}" onclick="switchView('breaker')" title="Main Circuit Breaker">
+              <div class="hc-mains-chip ${hasAlarm ? 'chip-fault' : (brkOn && isBrkOnline ? 'chip-ok' : 'chip-off')}" ${canMonitor ? 'onclick="switchView(\'breaker\')"' : 'style="cursor:default;"'} title="Main Circuit Breaker">
                 <span class="hc-mains-icon">${renderUiSvg('shield', 18)}</span>
                 <div>
                   <div class="hc-mains-val">Main Breaker</div>

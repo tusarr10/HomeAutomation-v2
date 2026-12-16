@@ -1,9 +1,7 @@
 package db
 
 import (
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -123,16 +121,56 @@ type SensorRecord struct {
 	ConfigJSON   string   `json:"config_json"`
 }
 
-type UserRecord struct {
+type ScopeRecord struct {
+	ID              int    `json:"id"`
+	ScopeType       string `json:"scope_type"`
+	ScopeIdentifier string `json:"scope_identifier"`
+	Name            string `json:"name"`
+	Description     string `json:"description"`
+	CreatedAt       string `json:"created_at,omitempty"`
+}
+
+type RoleRecord struct {
 	ID          int      `json:"id"`
-	Username    string   `json:"username"`
-	FullName    string   `json:"full_name"`
-	Email       string   `json:"email"`
-	IsActive    bool     `json:"is_active"`
-	IsSuperuser bool     `json:"is_superuser"`
-	CreatedAt   string   `json:"created_at"`
-	UpdatedAt   string   `json:"updated_at"`
-	Roles       []string `json:"roles"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	IsSystem    bool     `json:"is_system"`
+	Permissions []string `json:"permissions"`
+}
+
+type PermissionRecord struct {
+	ID          int    `json:"id"`
+	Code        string `json:"code"`
+	Name        string `json:"name"`
+	Category    string `json:"category"`
+	Description string `json:"description"`
+}
+
+type UserSessionRecord struct {
+	TokenPrefix  string `json:"token_prefix"`
+	UserID       int    `json:"user_id"`
+	IPAddress    string `json:"ip_address"`
+	UserAgent    string `json:"user_agent"`
+	CreatedAt    string `json:"created_at"`
+	LastActiveAt string `json:"last_active_at"`
+	ExpiresAt    string `json:"expires_at"`
+	IsRevoked    bool   `json:"is_revoked"`
+	IsCurrent    bool   `json:"is_current,omitempty"`
+}
+
+type UserRecord struct {
+	ID             int           `json:"id"`
+	Username       string        `json:"username"`
+	FullName       string        `json:"full_name"`
+	Email          string        `json:"email"`
+	IsActive       bool          `json:"is_active"`
+	IsSuperuser    bool          `json:"is_superuser"`
+	CreatedAt      string        `json:"created_at"`
+	UpdatedAt      string        `json:"updated_at"`
+	Roles          []string      `json:"roles"`
+	Permissions    []string      `json:"permissions"`
+	Scopes         []ScopeRecord `json:"scopes"`
+	ActiveSessions int           `json:"active_sessions"`
 }
 
 type AutomationRecord struct {
@@ -1898,140 +1936,7 @@ func (db *DB) GetAuditLogs(limit int) ([]AuditLogRecord, error) {
 
 // ------------------- Users & Auth -------------------
 
-func (db *DB) GetAllUsers() ([]UserRecord, error) {
-	db.mu.RLock()
-	defer db.mu.RUnlock()
-
-	rows, err := db.Query(`
-		SELECT id, username, full_name, email, is_active, is_superuser, created_at, updated_at
-		FROM users ORDER BY id ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-
-	var users []UserRecord
-	for rows.Next() {
-		var u UserRecord
-		var fn, em, cAt, uAt sql.NullString
-		var active, super int
-		err := rows.Scan(&u.ID, &u.Username, &fn, &em, &active, &super, &cAt, &uAt)
-		if err != nil {
-			continue
-		}
-		if fn.Valid { u.FullName = fn.String }
-		if em.Valid { u.Email = em.String }
-		if cAt.Valid { u.CreatedAt = cAt.String }
-		if uAt.Valid { u.UpdatedAt = uAt.String }
-		u.IsActive = active == 1
-		u.IsSuperuser = super == 1
-		u.Roles = make([]string, 0)
-		users = append(users, u)
-	}
-	rows.Close()
-
-	// Load user roles in batch
-	userRolesMap := make(map[int][]string)
-	if rRows, err := db.Query("SELECT ur.user_id, r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id"); err == nil {
-		for rRows.Next() {
-			var uid int
-			var rName string
-			if rRows.Scan(&uid, &rName) == nil {
-				userRolesMap[uid] = append(userRolesMap[uid], rName)
-			}
-		}
-		rRows.Close()
-	}
-
-	for i := range users {
-		if roles, ok := userRolesMap[users[i].ID]; ok && len(roles) > 0 {
-			users[i].Roles = roles
-		} else {
-			if users[i].IsSuperuser {
-				users[i].Roles = []string{"SUPER_ADMIN"}
-			} else {
-				users[i].Roles = []string{"VIEWER"}
-			}
-		}
-	}
-
-	return users, nil
-}
-
-func (db *DB) AuthenticateUser(username, password string) (*UserRecord, error) {
-	db.mu.RLock()
-	defer db.mu.RUnlock()
-
-	var u UserRecord
-	var passHash string
-	var active, super int
-	var fn, em, cAt, uAt sql.NullString
-
-	err := db.QueryRow(`
-		SELECT id, username, password_hash, full_name, email, is_active, is_superuser, created_at, updated_at
-		FROM users WHERE username = ?
-	`, username).Scan(
-		&u.ID, &u.Username, &passHash, &fn, &em, &active, &super, &cAt, &uAt,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("user not found")
-	}
-
-	u.IsActive = active == 1
-	u.IsSuperuser = super == 1
-	if fn.Valid { u.FullName = fn.String }
-	if em.Valid { u.Email = em.String }
-	if cAt.Valid { u.CreatedAt = cAt.String }
-	if uAt.Valid { u.UpdatedAt = uAt.String }
-
-	if !u.IsActive {
-		return nil, fmt.Errorf("account is deactivated")
-	}
-
-	if !VerifyPassword(password, passHash) {
-		return nil, fmt.Errorf("invalid credentials")
-	}
-
-	// Fetch roles
-	rRows, err := db.Query("SELECT r.name FROM roles r JOIN user_roles ur ON ur.role_id = r.id WHERE ur.user_id = ?", u.ID)
-	if err == nil {
-		for rRows.Next() {
-			var rName string
-			if rRows.Scan(&rName) == nil {
-				u.Roles = append(u.Roles, rName)
-			}
-		}
-		rRows.Close()
-	}
-	if len(u.Roles) == 0 {
-		if u.IsSuperuser {
-			u.Roles = []string{"SUPER_ADMIN"}
-		} else {
-			u.Roles = []string{"VIEWER"}
-		}
-	}
-
-	return &u, nil
-}
-
-func (db *DB) CreateSession(userID int, ip, ua string) (string, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-
-	tokenBytes := make([]byte, 32)
-	rand.Read(tokenBytes)
-	token := hex.EncodeToString(tokenBytes)
-
-	now := time.Now().UTC()
-	nowStr := now.Format(time.RFC3339)
-	expiresStr := now.Add(30 * 24 * time.Hour).Format(time.RFC3339)
-
-	_, err := db.Exec(`
-		INSERT INTO user_sessions (token, user_id, ip_address, user_agent, created_at, last_active_at, expires_at, is_revoked)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 0)
-	`, token, userID, ip, ua, nowStr, nowStr, expiresStr)
-	return token, err
-}
+// (User, Role, Scope & Session RBAC operations live in users_rbac.go)
 
 // ------------------- Overview Statistics -------------------
 

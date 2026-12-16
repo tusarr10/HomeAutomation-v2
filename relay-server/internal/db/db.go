@@ -66,6 +66,7 @@ func (db *DB) startMaintenanceLoop() {
 		for range ticker.C {
 			db.mu.Lock()
 			_, _ = db.Exec("DELETE FROM telemetry_logs WHERE epoch > 0 AND epoch < ?", float64(time.Now().Add(-72*time.Hour).Unix()))
+			_, _ = db.Exec("DELETE FROM solar_history WHERE timestamp < datetime('now', 'localtime', '-72 hours')")
 			db.mu.Unlock()
 			_, _ = db.Exec("PRAGMA wal_checkpoint(PASSIVE)")
 		}
@@ -315,6 +316,22 @@ func (db *DB) initSchema() error {
 		expires_at TEXT,
 		is_revoked INTEGER DEFAULT 0
 	);
+	CREATE INDEX IF NOT EXISTS idx_sessions_user ON user_sessions(user_id, is_revoked);
+
+	CREATE TABLE IF NOT EXISTS scopes (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		scope_type TEXT NOT NULL,
+		scope_identifier TEXT UNIQUE NOT NULL,
+		name TEXT NOT NULL,
+		description TEXT DEFAULT '',
+		created_at TEXT
+	);
+
+	CREATE TABLE IF NOT EXISTS user_scopes (
+		user_id INTEGER NOT NULL,
+		scope_id INTEGER NOT NULL,
+		PRIMARY KEY (user_id, scope_id)
+	);
 
 	CREATE TABLE IF NOT EXISTS homes (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -433,10 +450,62 @@ func (db *DB) initSchema() error {
 		completed_at TEXT DEFAULT ''
 	);
 	CREATE INDEX IF NOT EXISTS idx_tasks_due ON scheduled_tasks(status, execute_at);
+
+	CREATE TABLE IF NOT EXISTS solar_history (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		timestamp TEXT DEFAULT (datetime('now', 'localtime')),
+		inverter_id TEXT NOT NULL,
+		online INTEGER DEFAULT 1,
+		ac_power_w REAL DEFAULT 0,
+		pv_power_w REAL DEFAULT 0,
+		grid_voltage_v REAL DEFAULT 0,
+		grid_frequency_hz REAL DEFAULT 50.0,
+		daily_energy_kwh REAL DEFAULT 0,
+		total_energy_kwh REAL DEFAULT 0,
+		delta_energy_kwh REAL DEFAULT 0,
+		temp_inverter_c REAL DEFAULT 0,
+		fault_count INTEGER DEFAULT 0,
+		warning_count INTEGER DEFAULT 0
+	);
+	CREATE INDEX IF NOT EXISTS idx_solar_history_time ON solar_history(timestamp);
+	CREATE INDEX IF NOT EXISTS idx_solar_history_inv_time ON solar_history(inverter_id, timestamp);
+
+	CREATE TABLE IF NOT EXISTS solar_daily_records (
+		date TEXT NOT NULL,
+		inverter_id TEXT NOT NULL,
+		max_daily_kwh REAL DEFAULT 0,
+		peak_ac_power_w REAL DEFAULT 0,
+		peak_pv_power_w REAL DEFAULT 0,
+		avg_ac_power_w REAL DEFAULT 0,
+		samples_count INTEGER DEFAULT 0,
+		total_lifetime_kwh REAL DEFAULT 0,
+		updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+		PRIMARY KEY (date, inverter_id)
+	);
+
+	CREATE TABLE IF NOT EXISTS utility_bills (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		billing_period TEXT NOT NULL,
+		start_date TEXT NOT NULL,
+		end_date TEXT NOT NULL,
+		grid_import_kwh REAL DEFAULT 0,
+		grid_export_kwh REAL DEFAULT 0,
+		fixed_charges REAL DEFAULT 0,
+		taxes_fees REAL DEFAULT 0,
+		actual_bill_amount REAL DEFAULT 0,
+		import_rate REAL DEFAULT 0,
+		export_rate REAL DEFAULT 0,
+		notes TEXT DEFAULT '',
+		created_at TEXT DEFAULT (datetime('now', 'localtime'))
+	);
 	`
 
 	_, err := db.Exec(schema)
-	return err
+	if err != nil {
+		return err
+	}
+	_, _ = db.Exec("ALTER TABLE solar_history ADD COLUMN delta_energy_kwh REAL DEFAULT 0")
+	return nil
 }
 
 func HashPassword(password string) string {
@@ -469,21 +538,17 @@ func (db *DB) seedDefaults() error {
 		db.Exec("INSERT INTO audit_logs (timestamp_str, epoch, category, node_id, message) VALUES (?, ?, 'SERVER_START', 'RelayEdge', 'Relay Edge Server DB initialized')", now, nowEpoch)
 	}
 
-	// 2. Default user (admin / admin123)
+	// 2. Default user (admin / admin123) + RBAC Roles, Permissions & Scopes
 	var userCount int
 	db.QueryRow("SELECT COUNT(*) FROM users").Scan(&userCount)
 	if userCount == 0 {
 		hash := HashPassword("admin123")
-		res, err := db.Exec(`
+		_, _ = db.Exec(`
 			INSERT INTO users (username, password_hash, full_name, email, is_active, is_superuser, created_at, updated_at)
 			VALUES ('admin', ?, 'System Administrator', 'admin@smarthome.local', 1, 1, ?, ?)
 		`, hash, now, now)
-		if err == nil {
-			uid, _ := res.LastInsertId()
-			db.Exec("INSERT INTO roles (name, description, is_system, created_at) VALUES ('SUPER_ADMIN', 'Super Administrator', 1, ?)", now)
-			db.Exec("INSERT INTO user_roles (user_id, role_id) VALUES (?, 1)", uid)
-		}
 	}
+	db.seedRBACDefaults(now)
 
 	// 3. Default Home & Room
 	var homeCount int
@@ -519,12 +584,17 @@ func (db *DB) seedDefaults() error {
 		`, now, now)
 	}
 
-		// Seed Energy Settings
+		// Seed Energy & Solar Calculator Settings
 	_, _ = db.Exec(`
 		INSERT OR IGNORE INTO energy_settings (key, value) VALUES
 		('tariff_rate', '0.15'),
 		('currency', '$'),
-		('monthly_budget', '50.0');
+		('monthly_budget', '50.0'),
+		('solar_capacity_kwp', '6.0'),
+		('solar_export_tariff', '0.08'),
+		('solar_system_cost', '4500.0'),
+		('solar_peak_sun_hours', '5.0'),
+		('solar_derate_factor', '0.82');
 	`)
 
 	// 5. Migrate energy_history timestamps from legacy UTC to local IST if not already done

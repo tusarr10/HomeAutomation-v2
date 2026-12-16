@@ -281,6 +281,10 @@ function handleLiveEvent(type, data) {
   } else if (type === "task_update") {
     if (typeof window.refreshPendingTasksBadge === "function") window.refreshPendingTasksBadge();
     if (currentView === "tasks" && typeof window.loadTasks === "function") window.loadTasks();
+  } else if (type === "solar_update") {
+    if (currentView === "solar" && typeof window.updateSolarDom === "function") {
+      window.updateSolarDom(data);
+    }
   }
 }
 

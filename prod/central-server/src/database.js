@@ -564,6 +564,63 @@ class FleetDatabase {
       )
     `);
 
+    // 36b. Solar Inverter Generation History
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS solar_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp TEXT DEFAULT (datetime('now', 'localtime')),
+        inverter_id TEXT NOT NULL,
+        online INTEGER DEFAULT 1,
+        ac_power_w REAL DEFAULT 0,
+        pv_power_w REAL DEFAULT 0,
+        grid_voltage_v REAL DEFAULT 0,
+        grid_frequency_hz REAL DEFAULT 50.0,
+        daily_energy_kwh REAL DEFAULT 0,
+        total_energy_kwh REAL DEFAULT 0,
+        delta_energy_kwh REAL DEFAULT 0,
+        temp_inverter_c REAL DEFAULT 0,
+        fault_count INTEGER DEFAULT 0,
+        warning_count INTEGER DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_solar_history_time ON solar_history(timestamp);
+      CREATE INDEX IF NOT EXISTS idx_solar_history_inv_time ON solar_history(inverter_id, timestamp);
+
+      CREATE TABLE IF NOT EXISTS solar_daily_records (
+        date TEXT NOT NULL,
+        inverter_id TEXT NOT NULL,
+        max_daily_kwh REAL DEFAULT 0,
+        peak_ac_power_w REAL DEFAULT 0,
+        peak_pv_power_w REAL DEFAULT 0,
+        avg_ac_power_w REAL DEFAULT 0,
+        samples_count INTEGER DEFAULT 0,
+        total_lifetime_kwh REAL DEFAULT 0,
+        updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+        PRIMARY KEY (date, inverter_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS utility_bills (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        billing_period TEXT NOT NULL,
+        start_date TEXT NOT NULL,
+        end_date TEXT NOT NULL,
+        grid_import_kwh REAL DEFAULT 0,
+        grid_export_kwh REAL DEFAULT 0,
+        fixed_charges REAL DEFAULT 0,
+        taxes_fees REAL DEFAULT 0,
+        actual_bill_amount REAL DEFAULT 0,
+        import_rate REAL DEFAULT 0,
+        export_rate REAL DEFAULT 0,
+        notes TEXT DEFAULT '',
+        created_at TEXT DEFAULT (datetime('now', 'localtime'))
+      );
+    `);
+
+    try {
+      this.db.exec(`ALTER TABLE solar_history ADD COLUMN delta_energy_kwh REAL DEFAULT 0`);
+    } catch {
+      // already present
+    }
+
     // 37. Edge Replayed Events & Synced Event Spool (Relay Server Bidirectional Sync)
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS events (
@@ -790,13 +847,19 @@ class FleetDatabase {
       }
     }
 
-    // 9. Seed Default Energy Tariff Settings (if empty)
-    const energySettingsCount = this.db.prepare('SELECT COUNT(*) as count FROM energy_settings').get().count;
-    if (energySettingsCount === 0) {
-      const stmt = this.db.prepare('INSERT INTO energy_settings (key, value) VALUES (?, ?)');
-      stmt.run('tariff_rate', '0.15');
-      stmt.run('currency', '$');
-      stmt.run('monthly_budget', '50.0');
+    // 9. Seed Default Energy Tariff & Solar Calculator Settings
+    const seedSetting = this.db.prepare('INSERT OR IGNORE INTO energy_settings (key, value) VALUES (?, ?)');
+    for (const [k, v] of [
+      ['tariff_rate', '0.15'],
+      ['currency', '$'],
+      ['monthly_budget', '50.0'],
+      ['solar_capacity_kwp', '6.0'],
+      ['solar_export_tariff', '0.08'],
+      ['solar_system_cost', '4500.0'],
+      ['solar_peak_sun_hours', '5.0'],
+      ['solar_derate_factor', '0.82']
+    ]) {
+      seedSetting.run(k, v);
     }
   }
 
@@ -2540,6 +2603,176 @@ class FleetDatabase {
     return rows;
   }
 
+  /**
+   * Exports users with PBKDF2 password hashes, role names, and portable scope descriptors
+   * for trusted LAN synchronization with the Edge Relay Server.
+   */
+  exportUsersForSync({ since = '', usernames = [], recentHours = 24 } = {}) {
+    const rows = this.db.prepare(`
+      SELECT id, username, password_hash, full_name, email, is_active, is_superuser, created_at, updated_at
+      FROM users ORDER BY id ASC
+    `).all();
+
+    const sinceMs = since ? Date.parse(since) : NaN;
+    const cutoffRecentMs = (!since && recentHours > 0) ? (Date.now() - recentHours * 3600 * 1000) : NaN;
+    const matchSet = new Set(
+      (Array.isArray(usernames) ? usernames : [])
+        .map(u => String(u || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+
+    const out = [];
+    for (const r of rows) {
+      const uLower = String(r.username || '').trim().toLowerCase();
+      const updatedMs = Date.parse(r.updated_at || r.created_at || '');
+      if (matchSet.size > 0 || !Number.isNaN(sinceMs) || !Number.isNaN(cutoffRecentMs)) {
+        const matchesName = matchSet.has(uLower);
+        const matchesSince = !Number.isNaN(sinceMs) && !Number.isNaN(updatedMs) && updatedMs > sinceMs;
+        const matchesRecent = Number.isNaN(sinceMs) && !Number.isNaN(cutoffRecentMs) && !Number.isNaN(updatedMs) && updatedMs >= cutoffRecentMs;
+        if (!matchesName && !matchesSince && !matchesRecent && (since || matchSet.size > 0)) {
+          continue;
+        }
+      }
+
+      const scopes = this.getUserScopes(r.id).map(sc => ({
+        scope_type: sc.scope_type,
+        scope_identifier: sc.scope_identifier,
+        name: sc.name,
+        description: sc.description || ''
+      }));
+
+      out.push({
+        username: r.username,
+        password_hash: r.password_hash || '',
+        full_name: r.full_name || '',
+        email: r.email || '',
+        is_active: Boolean(r.is_active),
+        is_superuser: Boolean(r.is_superuser),
+        roles: this.getUserRoles(r.id),
+        scopes,
+        created_at: r.created_at || '',
+        updated_at: r.updated_at || r.created_at || ''
+      });
+    }
+    return out;
+  }
+
+  upsertSyncedUsers(users = [], deletes = []) {
+    const nowStr = new Date().toISOString();
+    let upserted = 0;
+    let deleted = 0;
+
+    const findScopeStmt = this.db.prepare('SELECT id FROM scopes WHERE UPPER(scope_type) = UPPER(?) AND LOWER(scope_identifier) = LOWER(?)');
+    const insertScopeStmt = this.db.prepare(`
+      INSERT INTO scopes (scope_type, scope_identifier, name, description)
+      VALUES (?, ?, ?, ?)
+    `);
+
+    const resolveScopeIds = (scopeList) => {
+      const ids = [];
+      for (const sc of (Array.isArray(scopeList) ? scopeList : [])) {
+        const sType = String(sc?.scope_type || '').trim().toUpperCase();
+        const sIdent = String(sc?.scope_identifier || '').trim();
+        if (!sType || !sIdent) continue;
+        let row = findScopeStmt.get(sType, sIdent);
+        if (!row) {
+          const sName = String(sc?.name || `${sType}:${sIdent}`).trim();
+          const sDesc = String(sc?.description || '').trim();
+          const ins = insertScopeStmt.run(sType, sIdent, sName, sDesc);
+          ids.push(Number(ins.lastInsertRowid));
+        } else {
+          ids.push(Number(row.id));
+        }
+      }
+      return ids;
+    };
+
+    for (const raw of (Array.isArray(users) ? users : [])) {
+      const username = String(raw?.username || '').trim();
+      if (!username) continue;
+
+      const existing = this.getUserByUsername(username);
+      const incUpdatedAt = String(raw?.updated_at || raw?.created_at || nowStr).trim();
+      const incMs = Date.parse(incUpdatedAt);
+      const roles = Array.isArray(raw?.roles) ? raw.roles.filter(Boolean) : [];
+      const hasScopes = Array.isArray(raw?.scopes);
+      const scopeIds = hasScopes ? resolveScopeIds(raw.scopes) : [];
+      const incActive = raw?.is_active === undefined ? 1 : (raw.is_active ? 1 : 0);
+      const incSuper = raw?.is_superuser ? 1 : 0;
+
+      if (!existing) {
+        if (!raw?.password_hash) continue;
+        const createdAt = String(raw?.created_at || incUpdatedAt || nowStr).trim();
+        const res = this.db.prepare(`
+          INSERT INTO users (username, password_hash, full_name, email, is_active, is_superuser, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          username,
+          String(raw.password_hash),
+          String(raw.full_name || ''),
+          String(raw.email || ''),
+          incActive,
+          incSuper,
+          createdAt,
+          incUpdatedAt
+        );
+        const uid = Number(res.lastInsertRowid);
+        if (roles.length > 0) this.assignUserRoles(uid, roles);
+        if (scopeIds.length > 0) this.assignUserScopes(uid, scopeIds);
+        upserted++;
+        continue;
+      }
+
+      const curMs = Date.parse(existing.updated_at || existing.created_at || '');
+      const shouldOverwrite = Number.isNaN(curMs) || (!Number.isNaN(incMs) && incMs > curMs);
+      if (!shouldOverwrite) continue;
+
+      const nextPass = String(raw?.password_hash || '').trim() || existing.password_hash;
+      const passChanged = nextPass !== existing.password_hash;
+      const isPrimaryAdmin = existing.username.toLowerCase() === 'admin';
+      const nextActive = isPrimaryAdmin ? 1 : incActive;
+      const nextSuper = isPrimaryAdmin ? 1 : incSuper;
+
+      this.db.prepare(`
+        UPDATE users SET password_hash = ?, full_name = ?, email = ?, is_active = ?, is_superuser = ?, updated_at = ?
+        WHERE id = ?
+      `).run(
+        nextPass,
+        raw.full_name !== undefined ? String(raw.full_name || '') : existing.full_name,
+        raw.email !== undefined ? String(raw.email || '') : existing.email,
+        nextActive,
+        nextSuper,
+        incUpdatedAt,
+        existing.id
+      );
+
+      if (roles.length > 0) {
+        this.assignUserRoles(existing.id, roles);
+      }
+      if (hasScopes) {
+        this.assignUserScopes(existing.id, scopeIds);
+      }
+      if (!nextActive || passChanged) {
+        this.revokeUserSessions(existing.id);
+      }
+      upserted++;
+    }
+
+    for (const delNameRaw of (Array.isArray(deletes) ? deletes : [])) {
+      const delName = String(delNameRaw || '').trim();
+      if (!delName || delName.toLowerCase() === 'admin') continue;
+      const existing = this.getUserByUsername(delName);
+      if (existing && this.deleteUser(existing.id)) {
+        deleted++;
+      }
+    }
+
+    if (upserted > 0 || deleted > 0) {
+      this.logAudit('USERS_SYNCED', 'System', `Synced users with Edge Relay (upserted=${upserted}, deleted=${deleted})`);
+    }
+    return { upserted, deleted };
+  }
+
   // === SESSION MANAGEMENT ===
 
   createSession(userId, ip = '', userAgent = '', expiresInDays = 30) {
@@ -3932,6 +4165,441 @@ class FleetDatabase {
   getEdgeEventsCount() {
     const row = this.db.prepare(`SELECT COUNT(*) as count FROM events`).get();
     return row?.count || 0;
+  }
+
+  // =========================================================================
+  // ☀️ SOLAR INVERTER HISTORY & CALCULATOR SETTINGS
+  // =========================================================================
+
+  getSolarSettings() {
+    const rows = this.db.prepare(`SELECT key, value FROM energy_settings`).all();
+    const s = {
+      solar_capacity_kwp: 6.0,
+      tariff_rate: 0.15,
+      solar_export_tariff: 0.08,
+      solar_system_cost: 4500.0,
+      solar_peak_sun_hours: 5.0,
+      solar_derate_factor: 0.82,
+      solar_fixed_charge: 0.0,
+      solar_tax_pct: 0.0,
+      currency: '$'
+    };
+    for (const r of rows) {
+      if (r.key === 'tariff_rate') s.tariff_rate = Number(r.value) || 0.15;
+      else if (r.key === 'currency' && r.value) s.currency = r.value;
+      else if (r.key === 'solar_capacity_kwp') s.solar_capacity_kwp = Number(r.value) || 6.0;
+      else if (r.key === 'solar_export_tariff') s.solar_export_tariff = Number(r.value) >= 0 ? Number(r.value) : 0.08;
+      else if (r.key === 'solar_system_cost') s.solar_system_cost = Number(r.value) >= 0 ? Number(r.value) : 4500.0;
+      else if (r.key === 'solar_peak_sun_hours') s.solar_peak_sun_hours = Number(r.value) || 5.0;
+      else if (r.key === 'solar_derate_factor') s.solar_derate_factor = Number(r.value) || 0.82;
+      else if (r.key === 'solar_fixed_charge') s.solar_fixed_charge = Number(r.value) >= 0 ? Number(r.value) : 0.0;
+      else if (r.key === 'solar_tax_pct') s.solar_tax_pct = Number(r.value) >= 0 ? Number(r.value) : 0.0;
+    }
+    return s;
+  }
+
+  updateSolarSettings(payload = {}) {
+    const allowed = new Set([
+      'tariff_rate', 'currency', 'solar_capacity_kwp', 'solar_export_tariff',
+      'solar_system_cost', 'solar_peak_sun_hours', 'solar_derate_factor',
+      'solar_fixed_charge', 'solar_tax_pct'
+    ]);
+    const stmt = this.db.prepare(`
+      INSERT INTO energy_settings (key, value, updated_at)
+      VALUES (?, ?, datetime('now', 'localtime'))
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `);
+    for (const [k, v] of Object.entries(payload || {})) {
+      if (allowed.has(k) && v !== undefined && v !== null) {
+        stmt.run(k, String(v));
+      }
+    }
+    return this.getSolarSettings();
+  }
+
+  recordSolarSnapshot(sample) {
+    if (!sample || !sample.inverter_id) return null;
+
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const todayStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const acW = Number(sample.ac_power_w) || 0;
+    const pvW = Number(sample.pv_power_w) || 0;
+    const dailyKWh = Number(sample.daily_energy_kwh) || 0;
+    const totalKWh = Number(sample.total_energy_kwh) || 0;
+
+    if (sample.online) {
+      this.db.prepare(`
+        INSERT INTO solar_daily_records (
+          date, inverter_id, max_daily_kwh, peak_ac_power_w, peak_pv_power_w,
+          avg_ac_power_w, samples_count, total_lifetime_kwh, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, datetime('now', 'localtime'))
+        ON CONFLICT(date, inverter_id) DO UPDATE SET
+          max_daily_kwh = MAX(solar_daily_records.max_daily_kwh, excluded.max_daily_kwh),
+          peak_ac_power_w = MAX(solar_daily_records.peak_ac_power_w, excluded.peak_ac_power_w),
+          peak_pv_power_w = MAX(solar_daily_records.peak_pv_power_w, excluded.peak_pv_power_w),
+          avg_ac_power_w = ((solar_daily_records.avg_ac_power_w * solar_daily_records.samples_count) + excluded.avg_ac_power_w) / (solar_daily_records.samples_count + 1),
+          samples_count = solar_daily_records.samples_count + 1,
+          total_lifetime_kwh = MAX(solar_daily_records.total_lifetime_kwh, excluded.total_lifetime_kwh),
+          updated_at = datetime('now', 'localtime')
+      `).run(todayStr, sample.inverter_id, dailyKWh, acW, pvW, acW, totalKWh);
+    }
+
+    const prev = this.db.prepare(`
+      SELECT ac_power_w, daily_energy_kwh, timestamp,
+             (strftime('%s', 'now', 'localtime') - strftime('%s', timestamp)) as elapsed_sec
+      FROM solar_history
+      WHERE inverter_id = ?
+      ORDER BY id DESC LIMIT 1
+    `).get(sample.inverter_id);
+
+    if (prev && Number(prev.elapsed_sec) < 20 && Math.abs(acW - (Number(prev.ac_power_w) || 0)) < 50) {
+      return null;
+    }
+
+    let deltaKWh = 0;
+    if (prev) {
+      const elapsed = Number(prev.elapsed_sec) || 0;
+      if (elapsed > 0) {
+        const effElapsed = Math.min(elapsed, 300);
+        const avgP = (Math.max(0, acW) + Math.max(0, Number(prev.ac_power_w) || 0)) / 2;
+        if (avgP > 0) {
+          deltaKWh = Number(((avgP * effElapsed) / 3600000).toFixed(5));
+        }
+        const prevDay = String(prev.timestamp || '').slice(0, 10);
+        const prevDaily = Number(prev.daily_energy_kwh) || 0;
+        if (elapsed > 300 && prevDay === todayStr && dailyKWh > prevDaily) {
+          const meterDelta = dailyKWh - prevDaily;
+          if (meterDelta > 0 && meterDelta < 50) {
+            deltaKWh = Number(meterDelta.toFixed(4));
+          }
+        }
+      }
+    }
+
+    const info = this.db.prepare(`
+      INSERT INTO solar_history (
+        inverter_id, online, ac_power_w, pv_power_w, grid_voltage_v,
+        grid_frequency_hz, daily_energy_kwh, total_energy_kwh, delta_energy_kwh, temp_inverter_c,
+        fault_count, warning_count
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      sample.inverter_id,
+      sample.online ? 1 : 0,
+      acW,
+      pvW,
+      Number(sample.grid_voltage_v) || 0,
+      Number(sample.grid_frequency_hz) || 50.0,
+      dailyKWh,
+      totalKWh,
+      deltaKWh,
+      Number(sample.temp_inverter_c) || 0,
+      Number(sample.fault_count) || 0,
+      Number(sample.warning_count) || 0
+    );
+    return info.lastInsertRowid;
+  }
+
+  getSolarDailyComparison(days = 30) {
+    const nDays = Math.max(1, Math.min(Number(days) || 30, 365));
+    const settings = this.getSolarSettings();
+    const d = new Date();
+    d.setDate(d.getDate() - (nDays - 1));
+    const pad = (n) => String(n).padStart(2, '0');
+    const sinceDate = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    const todayDate = (() => {
+      const now = new Date();
+      return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    })();
+
+    const byDate = new Map();
+    const ensureRow = (dt) => {
+      if (!byDate.has(dt)) {
+        byDate.set(dt, {
+          date: dt,
+          inv1_kwh: 0, inv1_peak_w: 0,
+          inv2_kwh: 0, inv2_peak_w: 0,
+          combined_solar_kwh: 0, combined_peak_w: 0,
+          consumption_kwh: 0, self_consumed_kwh: 0,
+          exported_kwh: 0, grid_import_kwh: 0,
+          bill_without_solar: 0, net_bill_with_solar: 0, savings_amount: 0
+        });
+      }
+      return byDate.get(dt);
+    };
+
+    const sRows = this.db.prepare(`
+      SELECT date, inverter_id, max_daily_kwh, peak_ac_power_w
+      FROM solar_daily_records
+      WHERE date >= ?
+      ORDER BY date DESC
+    `).all(sinceDate);
+    for (const r of sRows) {
+      const row = ensureRow(r.date);
+      if (r.inverter_id === 'solarman_sofar') {
+        row.inv1_kwh = Number(Number(r.max_daily_kwh || 0).toFixed(2));
+        row.inv1_peak_w = Math.round(r.peak_ac_power_w || 0);
+      } else if (r.inverter_id === 'goodwe_solargo') {
+        row.inv2_kwh = Number(Number(r.max_daily_kwh || 0).toFixed(2));
+        row.inv2_peak_w = Math.round(r.peak_ac_power_w || 0);
+      }
+    }
+
+    const eRows = this.db.prepare(`
+      SELECT date(timestamp) as d, ROUND(SUM(delta_energy_kwh), 3) as kwh
+      FROM energy_history
+      WHERE date(timestamp) >= ?
+      GROUP BY d
+      ORDER BY d DESC
+    `).all(sinceDate);
+    for (const r of eRows) {
+      if (!r.d) continue;
+      const row = ensureRow(r.d);
+      row.consumption_kwh = Number(Number(r.kwh || 0).toFixed(2));
+    }
+
+    ensureRow(todayDate);
+
+    const rows = Array.from(byDate.values()).sort((a, b) => b.date.localeCompare(a.date));
+    for (const r of rows) {
+      r.combined_solar_kwh = Number((r.inv1_kwh + r.inv2_kwh).toFixed(2));
+      r.combined_peak_w = Math.round(r.inv1_peak_w + r.inv2_peak_w);
+      if (r.consumption_kwh > 0) {
+        r.self_consumed_kwh = Number(Math.min(r.combined_solar_kwh, r.consumption_kwh).toFixed(2));
+        r.exported_kwh = Number(Math.max(0, r.combined_solar_kwh - r.consumption_kwh).toFixed(2));
+        r.grid_import_kwh = Number(Math.max(0, r.consumption_kwh - r.combined_solar_kwh).toFixed(2));
+      } else {
+        r.exported_kwh = r.combined_solar_kwh;
+      }
+      r.bill_without_solar = Number((r.consumption_kwh * settings.tariff_rate).toFixed(2));
+      r.net_bill_with_solar = Number(((r.grid_import_kwh * settings.tariff_rate) - (r.exported_kwh * settings.solar_export_tariff)).toFixed(2));
+      r.savings_amount = Number((r.bill_without_solar - r.net_bill_with_solar).toFixed(2));
+    }
+    return { rows, settings };
+  }
+
+  getSolarHourly24h() {
+    const settings = this.getSolarSettings();
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const slotMeta = [];
+    const bySlot = new Map();
+
+    for (let i = 23; i >= 0; i--) {
+      const t = new Date(now.getTime() - i * 3600 * 1000);
+      const slot = `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())} ${pad(t.getHours())}:00`;
+      const lbl = `${pad(t.getHours())}:00`;
+      const row = {
+        time_slot: slot,
+        label: lbl,
+        inv1_kwh: 0, inv1_avg_w: 0, inv1_peak_w: 0,
+        inv2_kwh: 0, inv2_avg_w: 0, inv2_peak_w: 0,
+        combined_solar_kwh: 0, combined_avg_w: 0, combined_peak_w: 0,
+        consumption_kwh: 0, self_consumed_kwh: 0,
+        exported_kwh: 0, grid_import_kwh: 0,
+        bill_without_solar: 0, net_bill_with_solar: 0, savings_amount: 0
+      };
+      slotMeta.push(slot);
+      bySlot.set(slot, row);
+    }
+
+    const since = new Date(now.getTime() - 24 * 3600 * 1000);
+    const sinceStr = `${since.getFullYear()}-${pad(since.getMonth() + 1)}-${pad(since.getDate())} 00:00:00`;
+
+    const sRows = this.db.prepare(`
+      SELECT strftime('%Y-%m-%d %H:00', timestamp) AS slot,
+             inverter_id,
+             COALESCE(SUM(delta_energy_kwh), 0) AS sum_delta,
+             COALESCE(MAX(daily_energy_kwh) - MIN(daily_energy_kwh), 0) AS meter_delta,
+             COALESCE(AVG(ac_power_w), 0) AS avg_w,
+             COALESCE(MAX(ac_power_w), 0) AS peak_w
+      FROM solar_history
+      WHERE timestamp >= ?
+      GROUP BY slot, inverter_id
+    `).all(sinceStr);
+
+    for (const r of sRows) {
+      const row = bySlot.get(r.slot);
+      if (!row) continue;
+      let kwh = Number(r.sum_delta) || 0;
+      if (kwh <= 0 && Number(r.meter_delta) > 0) kwh = Number(r.meter_delta);
+      if (r.inverter_id === 'solarman_sofar') {
+        row.inv1_kwh = Number(kwh.toFixed(3));
+        row.inv1_avg_w = Number(Number(r.avg_w || 0).toFixed(1));
+        row.inv1_peak_w = Math.round(r.peak_w || 0);
+      } else if (r.inverter_id === 'goodwe_solargo') {
+        row.inv2_kwh = Number(kwh.toFixed(3));
+        row.inv2_avg_w = Number(Number(r.avg_w || 0).toFixed(1));
+        row.inv2_peak_w = Math.round(r.peak_w || 0);
+      }
+    }
+
+    const eRows = this.db.prepare(`
+      SELECT strftime('%Y-%m-%d %H:00', timestamp) AS slot,
+             COALESCE(SUM(delta_energy_kwh), 0) AS kwh
+      FROM energy_history
+      WHERE timestamp >= ?
+      GROUP BY slot
+    `).all(sinceStr);
+
+    for (const r of eRows) {
+      const row = bySlot.get(r.slot);
+      if (row) row.consumption_kwh = Number(Number(r.kwh || 0).toFixed(3));
+    }
+
+    const rows = slotMeta.map((s) => {
+      const r = bySlot.get(s);
+      r.combined_solar_kwh = Number((r.inv1_kwh + r.inv2_kwh).toFixed(3));
+      r.combined_avg_w = Number((r.inv1_avg_w + r.inv2_avg_w).toFixed(1));
+      r.combined_peak_w = Math.round(r.inv1_peak_w + r.inv2_peak_w);
+      if (r.consumption_kwh > 0) {
+        r.self_consumed_kwh = Number(Math.min(r.combined_solar_kwh, r.consumption_kwh).toFixed(3));
+        r.exported_kwh = Number(Math.max(0, r.combined_solar_kwh - r.consumption_kwh).toFixed(3));
+        r.grid_import_kwh = Number(Math.max(0, r.consumption_kwh - r.combined_solar_kwh).toFixed(3));
+      } else {
+        r.exported_kwh = r.combined_solar_kwh;
+      }
+      r.bill_without_solar = Number((r.consumption_kwh * settings.tariff_rate).toFixed(2));
+      r.net_bill_with_solar = Number(((r.grid_import_kwh * settings.tariff_rate) - (r.exported_kwh * settings.solar_export_tariff)).toFixed(2));
+      r.savings_amount = Number((r.bill_without_solar - r.net_bill_with_solar).toFixed(2));
+      return r;
+    });
+
+    return { rows, settings };
+  }
+
+  createUtilityBill(b) {
+    const info = this.db.prepare(`
+      INSERT INTO utility_bills (
+        billing_period, start_date, end_date, grid_import_kwh, grid_export_kwh,
+        fixed_charges, taxes_fees, actual_bill_amount, import_rate, export_rate, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      String(b.billing_period || 'Monthly Bill'),
+      String(b.start_date),
+      String(b.end_date),
+      Number(b.grid_import_kwh) || 0,
+      Number(b.grid_export_kwh) || 0,
+      Number(b.fixed_charges) || 0,
+      Number(b.taxes_fees) || 0,
+      Number(b.actual_bill_amount) || 0,
+      Number(b.import_rate) || 0,
+      Number(b.export_rate) || 0,
+      String(b.notes || '')
+    );
+    return info.lastInsertRowid;
+  }
+
+  deleteUtilityBill(id) {
+    return this.db.prepare(`DELETE FROM utility_bills WHERE id = ?`).run(Number(id));
+  }
+
+  listUtilityBills() {
+    const settings = this.getSolarSettings();
+    const bills = this.db.prepare(`
+      SELECT id, billing_period, start_date, end_date, grid_import_kwh, grid_export_kwh,
+             fixed_charges, taxes_fees, actual_bill_amount, import_rate, export_rate,
+             notes, created_at
+      FROM utility_bills
+      ORDER BY start_date DESC, id DESC
+    `).all();
+
+    return bills.map((b) => {
+      const sRow = this.db.prepare(`
+        SELECT COALESCE(SUM(CASE WHEN inverter_id = 'solarman_sofar' THEN max_daily_kwh ELSE 0 END), 0) AS inv1,
+               COALESCE(SUM(CASE WHEN inverter_id = 'goodwe_solargo' THEN max_daily_kwh ELSE 0 END), 0) AS inv2
+        FROM solar_daily_records
+        WHERE date >= ? AND date <= ?
+      `).get(b.start_date, b.end_date);
+
+      const eRow = this.db.prepare(`
+        SELECT COALESCE(SUM(delta_energy_kwh), 0) AS cons
+        FROM energy_history
+        WHERE date(timestamp) >= ? AND date(timestamp) <= ?
+      `).get(b.start_date, b.end_date);
+
+      const inv1 = Number(Number(sRow?.inv1 || 0).toFixed(2));
+      const inv2 = Number(Number(sRow?.inv2 || 0).toFixed(2));
+      const solar = Number((inv1 + inv2).toFixed(2));
+      const cons = Number(Number(eRow?.cons || 0).toFixed(2));
+      const impRate = b.import_rate > 0 ? b.import_rate : settings.tariff_rate;
+      const expRate = b.export_rate > 0 ? b.export_rate : settings.solar_export_tariff;
+
+      let impKWh = Math.max(0, cons - solar);
+      let expKWh = Math.max(0, solar - cons);
+      if (cons === 0 && b.grid_import_kwh > 0) {
+        impKWh = b.grid_import_kwh;
+        expKWh = b.grid_export_kwh;
+      }
+
+      const estWithout = Number(((cons * impRate) + b.fixed_charges + b.taxes_fees).toFixed(2));
+      const estNet = Number(((impKWh * impRate) - (expKWh * expRate) + b.fixed_charges + b.taxes_fees).toFixed(2));
+      return {
+        ...b,
+        recorded_inv1_kwh: inv1,
+        recorded_inv2_kwh: inv2,
+        recorded_solar_kwh: solar,
+        recorded_consumption_kwh: cons,
+        est_bill_without_solar: estWithout,
+        est_net_bill_with_solar: estNet,
+        est_savings: Number((estWithout - estNet).toFixed(2)),
+        variance_vs_actual: Number((b.actual_bill_amount - estNet).toFixed(2))
+      };
+    });
+  }
+
+  getSolarHistory(range = '24h', inverterId = '') {
+    let groupExpr = `strftime('%Y-%m-%d %H:00', timestamp)`;
+    let labelExpr = `strftime('%H:00', timestamp)`;
+    let modifier = '-24 hours';
+    if (range === '7d') {
+      groupExpr = `date(timestamp)`;
+      labelExpr = `strftime('%m/%d', timestamp)`;
+      modifier = '-7 days';
+    } else if (range === '30d') {
+      groupExpr = `date(timestamp)`;
+      labelExpr = `strftime('%m/%d', timestamp)`;
+      modifier = '-30 days';
+    }
+
+    if (inverterId && inverterId !== 'all') {
+      return this.db.prepare(`
+        SELECT ${groupExpr} AS time_slot,
+               ${labelExpr} AS label,
+               ROUND(AVG(ac_power_w), 1) AS avg_ac_power_w,
+               ROUND(MAX(ac_power_w), 1) AS peak_ac_power_w,
+               ROUND(AVG(pv_power_w), 1) AS avg_pv_power_w,
+               ROUND(AVG(NULLIF(grid_voltage_v, 0)), 1) AS avg_grid_voltage_v,
+               ROUND(MAX(daily_energy_kwh), 2) AS daily_energy_kwh
+        FROM solar_history
+        WHERE inverter_id = ? AND timestamp >= datetime('now', 'localtime', ?)
+        GROUP BY time_slot ORDER BY time_slot ASC
+      `).all(inverterId, modifier);
+    }
+
+    return this.db.prepare(`
+      SELECT time_slot,
+             label,
+             ROUND(SUM(avg_ac), 1) AS avg_ac_power_w,
+             ROUND(SUM(peak_ac), 1) AS peak_ac_power_w,
+             ROUND(SUM(avg_pv), 1) AS avg_pv_power_w,
+             ROUND(AVG(avg_v), 1) AS avg_grid_voltage_v,
+             ROUND(SUM(daily_kwh), 2) AS daily_energy_kwh
+      FROM (
+        SELECT ${groupExpr} AS time_slot,
+               ${labelExpr} AS label,
+               inverter_id,
+               AVG(ac_power_w) AS avg_ac,
+               MAX(ac_power_w) AS peak_ac,
+               AVG(pv_power_w) AS avg_pv,
+               AVG(NULLIF(grid_voltage_v, 0)) AS avg_v,
+               MAX(daily_energy_kwh) AS daily_kwh
+        FROM solar_history
+        WHERE timestamp >= datetime('now', 'localtime', ?)
+        GROUP BY time_slot, inverter_id
+      )
+      GROUP BY time_slot ORDER BY time_slot ASC
+    `).all(modifier);
   }
 }
 

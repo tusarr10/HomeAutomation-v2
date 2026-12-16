@@ -33,7 +33,9 @@ class SseStreamManager(private val networkClient: NetworkClient) {
     var onServerNotification: ((ServerNotificationEvent) -> Unit)? = null
     var onHierarchyUpdated: ((String) -> Unit)? = null
     var onTaskUpdate: ((String) -> Unit)? = null
+    var onSolarUpdate: ((SolarUpdateEvent) -> Unit)? = null
     var onConnectionChanged: ((Boolean) -> Unit)? = null
+    var onUnauthorized: ((String) -> Unit)? = null
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -143,6 +145,10 @@ class SseStreamManager(private val networkClient: NetworkClient) {
                             "task_update" -> {
                                 onTaskUpdate?.invoke(data)
                             }
+                            "solar_update" -> {
+                                val event = json.decodeFromString<SolarUpdateEvent>(data)
+                                onSolarUpdate?.invoke(event)
+                            }
                             "fleet_update", "config_updated", "config_synced",
                             "node_updated", "node_added", "node_deleted", "node_restored",
                             "room_updated", "home_updated" -> {
@@ -165,8 +171,13 @@ class SseStreamManager(private val networkClient: NetworkClient) {
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                Log.w(tag, "SSE connection error: ${t?.message}")
+                Log.w(tag, "SSE connection error: ${t?.message ?: response?.code}")
                 onConnectionChanged?.invoke(false)
+                if (response?.code == 401) {
+                    stop()
+                    onUnauthorized?.invoke("/api/v1/mobile/stream")
+                    return
+                }
                 scheduleReconnect()
             }
         })

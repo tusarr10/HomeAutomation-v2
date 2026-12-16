@@ -14,6 +14,7 @@ import (
 	"smarthome-edge/internal/config"
 	"smarthome-edge/internal/db"
 	"smarthome-edge/internal/queue"
+	"smarthome-edge/internal/solar"
 	"smarthome-edge/internal/state"
 	"smarthome-edge/internal/tuya"
 )
@@ -24,10 +25,15 @@ type CentralSyncer struct {
 	sm               *state.StateManager
 	spool            *queue.EventSpool
 	cachePath        string
+	configPath       string
 	httpClient       *http.Client
 	isCentralAlive   bool
 	lastPingEpoch    int64
 	tuyaClient       *tuya.Client
+	solarmanClient   *solar.SolarmanClient
+	goodweClient     *solar.GoodWeClient
+	solarPollMu      sync.Mutex
+	solarFailCounts  map[string]int
 	database         *db.DB
 	breakerFailCount int
 }
@@ -38,11 +44,36 @@ func (s *CentralSyncer) SetDB(d *db.DB) {
 	s.database = d
 }
 
+func (s *CentralSyncer) SetConfigPath(path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.configPath = path
+}
+
 func NewCentralSyncer(cfg *config.Config, sm *state.StateManager, spool *queue.EventSpool, cachePath string) *CentralSyncer {
 	var tc *tuya.Client
 	if cfg.Breaker.DirectIP != "" && cfg.Breaker.DeviceID != "" && cfg.Breaker.LocalKey != "" {
 		tc = tuya.NewClient(cfg.Breaker.DirectIP, cfg.Breaker.DeviceID, cfg.Breaker.LocalKey)
 		log.Printf("[Central Syncer] Initialized Native Tuya v3.5 Direct Socket Client for %s (%s)", cfg.Breaker.DirectIP, cfg.Breaker.DeviceID)
+	}
+
+	var smc *solar.SolarmanClient
+	if cfg.Solar.Solarman.Enabled && cfg.Solar.Solarman.IP != "" {
+		smc = solar.NewSolarmanClient(
+			cfg.Solar.Solarman.IP,
+			cfg.Solar.Solarman.Port,
+			cfg.Solar.Solarman.Serial,
+			cfg.Solar.Solarman.Slave,
+			cfg.Solar.Solarman.HTTPUser,
+			cfg.Solar.Solarman.HTTPPass,
+		)
+		log.Printf("[Central Syncer] Initialized Solarman V5 Client for Sofar (%s:%d, SN %d)", cfg.Solar.Solarman.IP, cfg.Solar.Solarman.Port, cfg.Solar.Solarman.Serial)
+	}
+
+	var gwc *solar.GoodWeClient
+	if cfg.Solar.GoodWe.Enabled && cfg.Solar.GoodWe.IP != "" {
+		gwc = solar.NewGoodWeClient(cfg.Solar.GoodWe.IP, cfg.Solar.GoodWe.Port, cfg.Solar.GoodWe.Unit)
+		log.Printf("[Central Syncer] Initialized GoodWe Modbus TCP Client (%s:%d, Unit %d)", cfg.Solar.GoodWe.IP, cfg.Solar.GoodWe.Port, cfg.Solar.GoodWe.Unit)
 	}
 
 	return &CentralSyncer{
@@ -58,7 +89,10 @@ func NewCentralSyncer(cfg *config.Config, sm *state.StateManager, spool *queue.E
 				IdleConnTimeout:     30 * time.Second,
 			},
 		},
-		tuyaClient: tc,
+		tuyaClient:      tc,
+		solarmanClient:  smc,
+		goodweClient:    gwc,
+		solarFailCounts: map[string]int{"solarman_sofar": 0, "goodwe_solargo": 0},
 	}
 }
 
@@ -74,6 +108,9 @@ func (s *CentralSyncer) Start() {
 	}
 	if s.cfg.Breaker.Enabled {
 		go s.breakerPollLoop()
+	}
+	if s.cfg.Solar.Enabled {
+		go s.solarPollLoop()
 	}
 }
 
@@ -98,6 +135,9 @@ func (s *CentralSyncer) healthCheckLoop() {
 		s.checkHealth()
 		if s.IsCentralOnline() && tick%3 == 0 {
 			s.pushLiveStateSnapshot()
+		}
+		if s.IsCentralOnline() && tick%12 == 0 {
+			_, _, _, _ = s.SyncUsersWithCentral()
 		}
 	}
 }
@@ -265,6 +305,97 @@ func (s *CentralSyncer) PullCentralConfig() {
 			log.Printf("[Central Syncer] Warning: Failed to save config cache: %v", err)
 		}
 	}
+
+	// 5. Bidirectional LWW User & RBAC sync with Central Server
+	if pushed, deleted, pulled, syncErr := s.SyncUsersWithCentral(); syncErr != nil {
+		log.Printf("[Central Syncer] User RBAC sync skipped/failed: %v", syncErr)
+	} else if pushed > 0 || deleted > 0 || pulled > 0 {
+		log.Printf("[Central Syncer] User RBAC sync complete (central_upserted=%d, central_deleted=%d, local_pulled=%d)", pushed, deleted, pulled)
+	}
+}
+
+// SyncUsersWithCentral performs bidirectional Last-Write-Wins user, role, scope, and password-hash sync
+// against Central Server (/api/v1/system/sync-users).
+func (s *CentralSyncer) SyncUsersWithCentral(deletes ...string) (int, int, int, error) {
+	if !s.cfg.Central.Enabled || s.cfg.Central.URL == "" {
+		return 0, 0, 0, fmt.Errorf("central sync disabled")
+	}
+	if !s.IsCentralOnline() {
+		return 0, 0, 0, fmt.Errorf("central server offline")
+	}
+
+	s.mu.RLock()
+	dbRef := s.database
+	s.mu.RUnlock()
+	if dbRef == nil {
+		return 0, 0, 0, fmt.Errorf("database not attached")
+	}
+
+	localUsers, err := dbRef.ExportUsersForSync()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	usernames := make([]string, 0, len(localUsers))
+	for _, u := range localUsers {
+		usernames = append(usernames, u.Username)
+	}
+	since := dbRef.GetSystemSetting("last_user_sync_at")
+
+	payloadBytes, err := json.Marshal(map[string]interface{}{
+		"source":    "relay_edge_broker",
+		"users":     localUsers,
+		"deletes":   deletes,
+		"since":     since,
+		"usernames": usernames,
+	})
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	endpoint := fmt.Sprintf("%s/api/v1/system/sync-users", strings.TrimRight(s.cfg.Central.URL, "/"))
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return 0, 0, 0, fmt.Errorf("central sync-users HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+	}
+
+	var parsed struct {
+		Success    bool                `json:"success"`
+		ServerTime string              `json:"server_time"`
+		Upserted   int                 `json:"upserted"`
+		Deleted    int                 `json:"deleted"`
+		Users      []db.SyncUserRecord `json:"users"`
+		Error      string              `json:"error"`
+	}
+	if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+		return 0, 0, 0, err
+	}
+	if !parsed.Success {
+		return 0, 0, 0, fmt.Errorf("central sync-users failed: %s", parsed.Error)
+	}
+
+	pulledLocal, _, upErr := dbRef.UpsertSyncedUsers(parsed.Users, nil)
+	if upErr != nil {
+		return parsed.Upserted, parsed.Deleted, 0, upErr
+	}
+	if parsed.ServerTime != "" {
+		_ = dbRef.SetSystemSetting("last_user_sync_at", parsed.ServerTime)
+	}
+	return parsed.Upserted, parsed.Deleted, pulledLocal, nil
 }
 
 // flushOfflineSpool replays any offline spooled events to Central Server
@@ -314,12 +445,14 @@ func (s *CentralSyncer) pushLiveStateSnapshot() {
 	}
 
 	breaker := s.sm.GetBreaker()
+	solarSnap := s.sm.GetSolar(false)
 
 	snapshot := map[string]interface{}{
 		"eventType": "edge_snapshot",
 		"timestamp": time.Now().Format("2006-01-02 15:04:05"),
 		"nodes":     nodesList,
 		"breaker":   breaker,
+		"solar":     solarSnap,
 	}
 
 	payload, err := json.Marshal(snapshot)
@@ -727,6 +860,8 @@ func toFloat(v interface{}) (float64, bool) {
 	case float64:
 		return val, true
 	case int:
+		return float64(val), true
+	case int32:
 		return float64(val), true
 	case int64:
 		return float64(val), true

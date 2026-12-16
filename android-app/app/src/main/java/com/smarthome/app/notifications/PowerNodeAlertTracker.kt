@@ -1,6 +1,7 @@
 package com.smarthome.app.notifications
 
 import com.smarthome.app.data.model.BreakerModel
+import com.smarthome.app.data.model.InverterSnapshot
 import com.smarthome.app.data.model.NodeModel
 import com.smarthome.app.data.model.ServerNotificationEvent
 import com.smarthome.app.data.repository.AlertPreferences
@@ -40,6 +41,10 @@ class PowerNodeAlertTracker(
     private var wasServerConnected = false
     private var serverOutageAlertSent = false
 
+    private val solarOnlineMap = mutableMapOf<String, Boolean>()
+    private val solarFaultMap = mutableMapOf<String, Boolean>()
+    private var solarBaselineSet = false
+
     @Synchronized
     fun noteManualBreakerSwitch() {
         lastManualBreakerSwitchMs = System.currentTimeMillis()
@@ -57,6 +62,9 @@ class PowerNodeAlertTracker(
             voltageOutageActive = false
             wasServerConnected = false
             serverOutageAlertSent = false
+            solarOnlineMap.clear()
+            solarFaultMap.clear()
+            solarBaselineSet = false
         }
     }
 
@@ -336,6 +344,9 @@ class PowerNodeAlertTracker(
             title.contains("Voltage", ignoreCase = true)
         val isNode = catUpper == "NODE" || catUpper == "RESTART" ||
             title.contains("Node", ignoreCase = true)
+        val isSolar = catUpper == "SOLAR" ||
+            title.contains("Solar", ignoreCase = true) ||
+            title.contains("Inverter", ignoreCase = true)
         val isTaskFailed = catUpper == "TASK_FAILED" || title.contains("Task Failed", ignoreCase = true)
 
         val sevUpper = event.severity.trim().uppercase()
@@ -346,10 +357,11 @@ class PowerNodeAlertTracker(
             else -> AlertSeverity.INFO
         }
 
-        // Skip noisy startup / routine INFO messages unless they represent a clear power/node alert
-        if (severity == AlertSeverity.INFO && !isBreakerOrPower && !isNode && !isTaskFailed) return
+        // Skip noisy startup / routine INFO messages unless they represent a clear power/node/solar alert
+        if (severity == AlertSeverity.INFO && !isBreakerOrPower && !isNode && !isSolar && !isTaskFailed) return
 
         val category = when {
+            isSolar -> AlertCategory.SOLAR
             catUpper == "POWER" -> AlertCategory.POWER
             isBreakerOrPower -> AlertCategory.BREAKER
             isNode -> AlertCategory.NODE
@@ -357,6 +369,7 @@ class PowerNodeAlertTracker(
         }
 
         val targetRoute = when {
+            isSolar -> "solar"
             isTaskFailed -> "automation"
             isBreakerOrPower -> "breaker"
             isNode -> "devices"
@@ -365,6 +378,11 @@ class PowerNodeAlertTracker(
 
         val resolvedNodeId = event.metadata?.resolvedNodeId.orEmpty()
         val notifKey = when {
+            isSolar && severity == AlertSeverity.CRITICAL -> "solar_fault_${resolvedNodeId.ifBlank { title.hashCode() }}"
+            isSolar && (title.contains("Offline", ignoreCase = true) || message.contains("offline", ignoreCase = true)) ->
+                "solar_offline_${resolvedNodeId.ifBlank { title.hashCode() }}"
+            isSolar && severity == AlertSeverity.RECOVERY ->
+                "solar_recovered_${resolvedNodeId.ifBlank { title.hashCode() }}"
             isTaskFailed -> "task_fail_${event.id.ifBlank { title.hashCode() }}"
             title.contains("Breaker Offline", ignoreCase = true) -> "breaker_offline"
             title.contains("Power Restored", ignoreCase = true) && title.contains("Breaker", ignoreCase = true) -> "breaker_online"
@@ -387,6 +405,71 @@ class PowerNodeAlertTracker(
             serverId = event.id.takeIf { it.isNotBlank() },
             correlatedOutage = isNode && breakerSuspectedOutage
         )
+    }
+
+    @Synchronized
+    fun onSolarUpdated(inverters: Map<String, InverterSnapshot>) {
+        if (inverters.isEmpty()) return
+        if (!solarBaselineSet) {
+            solarBaselineSet = true
+            inverters.forEach { (key, inv) ->
+                solarOnlineMap[key] = inv.online
+                solarFaultMap[key] = inv.online && inv.status.hasFault
+            }
+            return
+        }
+
+        inverters.forEach { (key, inv) ->
+            val label = inv.name.ifBlank { key }
+            val prevOnline = solarOnlineMap[key]
+            if (prevOnline != null && prevOnline != inv.online) {
+                if (!inv.online) {
+                    emit(
+                        title = "Solar Inverter Offline: $label",
+                        message = "$label went offline${inv.error.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""}.",
+                        severity = AlertSeverity.WARNING,
+                        category = AlertCategory.SOLAR,
+                        notifKey = "solar_offline_$key",
+                        targetRoute = "solar"
+                    )
+                } else {
+                    val acW = inv.metricDouble("ac_power_w") ?: 0.0
+                    emit(
+                        title = "Solar Inverter Online: $label",
+                        message = "$label is back online (${"%.0f".format(acW)} W AC).",
+                        severity = AlertSeverity.RECOVERY,
+                        category = AlertCategory.SOLAR,
+                        notifKey = "solar_recovered_$key",
+                        targetRoute = "solar"
+                    )
+                }
+            }
+            solarOnlineMap[key] = inv.online
+
+            val prevFault = solarFaultMap[key] ?: false
+            val currFault = inv.online && inv.status.hasFault
+            if (!prevFault && currFault) {
+                val faultsText = inv.status.faults.joinToString(", ").ifBlank { inv.status.label }
+                emit(
+                    title = "Solar Inverter Fault: $label",
+                    message = "$label reported fault: $faultsText",
+                    severity = AlertSeverity.CRITICAL,
+                    category = AlertCategory.SOLAR,
+                    notifKey = "solar_fault_$key",
+                    targetRoute = "solar"
+                )
+            } else if (prevFault && !currFault) {
+                emit(
+                    title = "Solar Fault Cleared: $label",
+                    message = "$label returned to normal operation (${inv.status.label}).",
+                    severity = AlertSeverity.RECOVERY,
+                    category = AlertCategory.SOLAR,
+                    notifKey = "solar_recovered_$key",
+                    targetRoute = "solar"
+                )
+            }
+            solarFaultMap[key] = currFault
+        }
     }
 
     private fun isCategoryPushAllowed(severity: AlertSeverity, category: AlertCategory, notifKey: String): Boolean {

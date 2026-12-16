@@ -7,6 +7,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.smarthome.app.data.model.BootstrapResponse
 import com.smarthome.app.data.model.ConnectionMode
 import com.smarthome.app.data.model.ConnectionProfile
+import com.smarthome.app.data.model.UserInfo
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -51,6 +52,8 @@ class SettingsRepository(private val context: Context) {
         val USE_TLS_LOCAL = booleanPreferencesKey("use_tls_local")
         val REMOTE_URL = stringPreferencesKey("remote_url")
         val AUTH_TOKEN = stringPreferencesKey("auth_token")
+        val CURRENT_USER_JSON = stringPreferencesKey("current_user_json")
+        val REMEMBER_ME = booleanPreferencesKey("remember_me")
         val CONNECTION_MODE = stringPreferencesKey("connection_mode")
         val NOTIFICATIONS_ENABLED = booleanPreferencesKey("notifications_enabled")
         val BACKGROUND_MONITOR_ENABLED = booleanPreferencesKey("background_monitor_enabled")
@@ -166,6 +169,7 @@ class SettingsRepository(private val context: Context) {
             val useTlsLocal = preferences[PreferencesKeys.USE_TLS_LOCAL] ?: false
             val remoteUrl = preferences[PreferencesKeys.REMOTE_URL] ?: ""
             val authToken = preferences[PreferencesKeys.AUTH_TOKEN] ?: ""
+            val rememberMe = preferences[PreferencesKeys.REMEMBER_ME] ?: true
             val modeStr = preferences[PreferencesKeys.CONNECTION_MODE] ?: ConnectionMode.AUTO.name
             val mode = try {
                 ConnectionMode.valueOf(modeStr)
@@ -181,11 +185,57 @@ class SettingsRepository(private val context: Context) {
                 useTlsLocal = useTlsLocal,
                 remoteUrl = remoteUrl,
                 authToken = authToken,
+                rememberMe = rememberMe,
                 connectionMode = mode,
                 activeBaseUrl = defaultBaseUrl
             )
         }
         .distinctUntilChanged()
+
+    val currentUserFlow: Flow<UserInfo?> = context.dataStore.data
+        .catch { exception ->
+            if (exception is IOException) emit(emptyPreferences()) else throw exception
+        }
+        .map { preferences ->
+            val raw = preferences[PreferencesKeys.CURRENT_USER_JSON]
+            if (raw.isNullOrBlank()) null
+            else runCatching { json.decodeFromString<UserInfo>(raw) }.getOrNull()
+        }
+        .distinctUntilChanged()
+
+    suspend fun loadCurrentUser(): UserInfo? {
+        val raw = runCatching { context.dataStore.data.first()[PreferencesKeys.CURRENT_USER_JSON] }.getOrNull()
+        if (raw.isNullOrBlank()) return null
+        return runCatching { json.decodeFromString<UserInfo>(raw) }.getOrNull()
+    }
+
+    suspend fun loadAuthToken(): String {
+        return runCatching { context.dataStore.data.first()[PreferencesKeys.AUTH_TOKEN] }.getOrNull().orEmpty()
+    }
+
+    suspend fun saveAuthSession(token: String, user: UserInfo, rememberMe: Boolean) {
+        val encodedUser = json.encodeToString(user)
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.AUTH_TOKEN] = token.trim()
+            preferences[PreferencesKeys.CURRENT_USER_JSON] = encodedUser
+            preferences[PreferencesKeys.REMEMBER_ME] = rememberMe
+        }
+    }
+
+    suspend fun saveCurrentUser(user: UserInfo) {
+        val encodedUser = json.encodeToString(user)
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.CURRENT_USER_JSON] = encodedUser
+        }
+    }
+
+    suspend fun clearAuthSession() {
+        context.dataStore.edit { preferences ->
+            preferences.remove(PreferencesKeys.AUTH_TOKEN)
+            preferences.remove(PreferencesKeys.CURRENT_USER_JSON)
+            preferences.remove(PreferencesKeys.CACHED_BOOTSTRAP_JSON)
+        }
+    }
 
     suspend fun saveConnectionSettings(
         localHost: String,

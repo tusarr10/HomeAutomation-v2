@@ -11,6 +11,33 @@ interface SmartHomeApiService {
         @Body request: MobileLoginRequest
     ): Response<MobileLoginResponse>
 
+    @POST("/api/v1/auth/login")
+    suspend fun authLogin(
+        @Body request: MobileLoginRequest
+    ): Response<MobileLoginResponse>
+
+    @GET("/api/v1/auth/me")
+    suspend fun getAuthMe(): Response<AuthMeResponse>
+
+    @POST("/api/v1/auth/logout")
+    suspend fun logout(): Response<GenericSuccessResponse>
+
+    @PUT("/api/v1/auth/profile")
+    suspend fun updateOwnProfile(
+        @Body request: UpdateProfileRequest
+    ): Response<AuthMeResponse>
+
+    @POST("/api/v1/auth/change-password")
+    suspend fun changePassword(
+        @Body request: ChangePasswordRequest
+    ): Response<GenericSuccessResponse>
+
+    @GET("/api/v1/auth/sessions")
+    suspend fun getOwnSessions(): Response<AuthSessionsResponse>
+
+    @POST("/api/v1/auth/sessions/revoke-others")
+    suspend fun revokeOtherOwnSessions(): Response<GenericSuccessResponse>
+
     @GET("/api/v1/mobile/status")
     suspend fun getStatus(): Response<MobileStatusResponse>
 
@@ -228,6 +255,54 @@ interface SmartHomeApiService {
     @GET("/api/v1/admin/users")
     suspend fun getUsers(): Response<UsersListResponse>
 
+    @POST("/api/v1/admin/users")
+    suspend fun createUser(
+        @Body request: AdminCreateUserRequest
+    ): Response<AdminUserMutationResponse>
+
+    @PUT("/api/v1/admin/users/{id}")
+    suspend fun updateUser(
+        @Path("id") id: String,
+        @Body request: AdminUpdateUserRequest
+    ): Response<AdminUserMutationResponse>
+
+    @DELETE("/api/v1/admin/users/{id}")
+    suspend fun deleteUser(
+        @Path("id") id: String
+    ): Response<GenericSuccessResponse>
+
+    @POST("/api/v1/admin/users/{id}/password")
+    suspend fun resetUserPassword(
+        @Path("id") id: String,
+        @Body request: AdminResetPasswordRequest
+    ): Response<GenericSuccessResponse>
+
+    @GET("/api/v1/admin/users/{id}/sessions")
+    suspend fun getUserSessions(
+        @Path("id") id: String
+    ): Response<AuthSessionsResponse>
+
+    @POST("/api/v1/admin/users/{id}/revoke-sessions")
+    suspend fun revokeUserSessions(
+        @Path("id") id: String
+    ): Response<GenericSuccessResponse>
+
+    @GET("/api/v1/admin/roles")
+    suspend fun getAdminRoles(): Response<AdminRolesResponse>
+
+    @GET("/api/v1/admin/scopes")
+    suspend fun getAdminScopes(): Response<AdminScopesResponse>
+
+    @POST("/api/v1/admin/scopes")
+    suspend fun createAdminScope(
+        @Body request: CreateScopeRequest
+    ): Response<CreateScopeResponse>
+
+    @DELETE("/api/v1/admin/scopes/{id}")
+    suspend fun deleteAdminScope(
+        @Path("id") id: Int
+    ): Response<GenericSuccessResponse>
+
     @POST("/api/v1/nodes/batch-ping")
     suspend fun batchPingNodes(): Response<GenericSuccessResponse>
 
@@ -246,4 +321,45 @@ interface SmartHomeApiService {
 
     @DELETE("/api/v1/system/notifications/{id}")
     suspend fun deleteSystemNotification(@Path("id") id: String): Response<GenericSuccessResponse>
+
+    // Solar Plant, Inverters, 24h Hourly/Daily Generation & Utility Bill Compare
+    @GET("/api/v1/mobile/solar")
+    suspend fun getSolarBundle(): Response<MobileSolarResponse>
+
+    @GET("/api/v1/mobile/solar/live")
+    suspend fun getSolarLive(
+        @Query("refresh") refresh: Boolean = false
+    ): Response<SolarLiveSnapshot>
+
+    @POST("/api/v1/mobile/solar/refresh")
+    suspend fun refreshSolar(): Response<SolarLiveSnapshot>
+
+    @GET("/api/v1/mobile/solar/hourly")
+    suspend fun getSolarHourly(): Response<SolarHourlyResponse>
+
+    @GET("/api/v1/mobile/solar/daily")
+    suspend fun getSolarDaily(
+        @Query("days") days: Int = 30
+    ): Response<SolarDailyResponse>
+
+    @GET("/api/v1/mobile/solar/calculate")
+    suspend fun getSolarCalculation(): Response<SolarCalculateResponse>
+
+    @POST("/api/v1/mobile/solar/calculate")
+    suspend fun calculateSolar(
+        @Body request: SolarCalculateRequest
+    ): Response<SolarCalculateResponse>
+
+    @GET("/api/v1/mobile/solar/bills")
+    suspend fun getSolarBills(): Response<UtilityBillsResponse>
+
+    @POST("/api/v1/mobile/solar/bills")
+    suspend fun createSolarBill(
+        @Body request: CreateUtilityBillRequest
+    ): Response<UtilityBillsResponse>
+
+    @DELETE("/api/v1/mobile/solar/bills/{id}")
+    suspend fun deleteSolarBill(
+        @Path("id") id: Long
+    ): Response<UtilityBillsResponse>
 }

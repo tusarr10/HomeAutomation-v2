@@ -9,29 +9,53 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.smarthome.app.data.model.AuthSessionState
 import com.smarthome.app.notifications.SmartHomeNotificationManager
 import com.smarthome.app.service.SmartHomeMonitorService
 import com.smarthome.app.ui.navigation.BottomNavBar
 import com.smarthome.app.ui.navigation.Screen
 import com.smarthome.app.ui.screens.*
 import com.smarthome.app.ui.theme.BgDark
+import com.smarthome.app.ui.theme.BrandBlue
+import com.smarthome.app.ui.theme.BrandRed
+import com.smarthome.app.ui.theme.CardDark
 import com.smarthome.app.ui.theme.SmartHomeTheme
+import com.smarthome.app.ui.theme.TextPrimary
+import com.smarthome.app.ui.theme.TextSecondary
 import com.smarthome.app.viewmodel.HomeViewModel
 import com.smarthome.app.viewmodel.SettingsViewModel
 import kotlinx.coroutines.flow.first
@@ -63,36 +87,134 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             SmartHomeTheme {
-                val navController = rememberNavController()
                 val homeViewModel: HomeViewModel = viewModel()
                 val settingsViewModel: SettingsViewModel = viewModel()
+                val authSessionState by homeViewModel.authSessionState.collectAsState()
+                val currentUser by homeViewModel.currentUser.collectAsState()
                 val targetRoute by pendingNotificationRoute
+                val snackbarHostState = remember { SnackbarHostState() }
+                var sessionBanner by remember { mutableStateOf<String?>(null) }
 
-                LaunchedEffect(targetRoute) {
-                    val dest = when (targetRoute) {
-                        "breaker" -> Screen.Breaker.route
-                        "devices" -> Screen.Devices.route
-                        "alerts" -> Screen.Alerts.route
-                        else -> null
+                LaunchedEffect(homeViewModel) {
+                    launch {
+                        homeViewModel.forbiddenEvents.collect { msg ->
+                            snackbarHostState.showSnackbar(
+                                message = msg,
+                                duration = SnackbarDuration.Short
+                            )
+                        }
                     }
-                    if (dest != null) {
-                        navController.navigate(dest) { launchSingleTop = true }
-                        pendingNotificationRoute.value = null
+                    launch {
+                        homeViewModel.sessionExpiredEvents.collect { reason ->
+                            sessionBanner = reason
+                        }
                     }
                 }
 
-                Scaffold(
-                    modifier = Modifier.fillMaxSize(),
-                    containerColor = BgDark,
-                    bottomBar = {
-                        BottomNavBar(navController = navController)
+                when (authSessionState) {
+                    AuthSessionState.CHECKING -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(BgDark),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                CircularProgressIndicator(color = BrandBlue)
+                                Text(
+                                    text = "Verifying Gateway Session...",
+                                    color = TextSecondary,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
                     }
-                ) { innerPadding ->
-                    NavHost(
-                        navController = navController,
-                        startDestination = Screen.Dashboard.route,
-                        modifier = Modifier.padding(innerPadding)
-                    ) {
+
+                    AuthSessionState.UNAUTHENTICATED -> {
+                        LoginScreen(
+                            homeViewModel = homeViewModel,
+                            settingsViewModel = settingsViewModel,
+                            sessionMessage = sessionBanner,
+                            onClearSessionMessage = { sessionBanner = null }
+                        )
+                    }
+
+                    AuthSessionState.AUTHENTICATED -> {
+                        val navController = rememberNavController()
+                        val canManage = currentUser?.canManage == true
+                        val isAdmin = currentUser?.isAdmin == true
+                        val navBackStackEntry by navController.currentBackStackEntryAsState()
+                        val currentRoute = navBackStackEntry?.destination?.route
+
+                        // Enforce strict NavHost route guards for non-manager and non-admin sessions
+                        LaunchedEffect(currentRoute, canManage, isAdmin) {
+                            val route = currentRoute ?: return@LaunchedEffect
+                            val isManagerOnlyRoute = route == Screen.Devices.route ||
+                                route.startsWith("node_detail") ||
+                                route == Screen.Relays.route ||
+                                route == Screen.Sensors.route ||
+                                route == Screen.Breaker.route ||
+                                route == Screen.EnergyAnalytics.route ||
+                                route == Screen.Solar.route ||
+                                route == Screen.SolarBill.route ||
+                                route == Screen.Alerts.route ||
+                                route == Screen.SystemNetwork.route
+                            val isAdminOnlyRoute = route == Screen.Users.route
+                            if ((!canManage && isManagerOnlyRoute) || (!isAdmin && isAdminOnlyRoute)) {
+                                navController.navigate(Screen.Dashboard.route) {
+                                    popUpTo(0) { inclusive = true }
+                                    launchSingleTop = true
+                                }
+                            }
+                        }
+
+                        LaunchedEffect(targetRoute, canManage) {
+                            if (targetRoute != null && !canManage) {
+                                pendingNotificationRoute.value = null
+                                return@LaunchedEffect
+                            }
+                            val dest = when (targetRoute) {
+                                "breaker" -> Screen.Breaker.route
+                                "solar" -> Screen.Solar.route
+                                "solar_bill" -> Screen.SolarBill.route
+                                "devices" -> Screen.Devices.route
+                                "alerts" -> Screen.Alerts.route
+                                else -> null
+                            }
+                            if (dest != null) {
+                                navController.navigate(dest) { launchSingleTop = true }
+                                pendingNotificationRoute.value = null
+                            }
+                        }
+
+                        Scaffold(
+                            modifier = Modifier.fillMaxSize(),
+                            containerColor = BgDark,
+                            snackbarHost = {
+                                SnackbarHost(hostState = snackbarHostState) { data ->
+                                    Snackbar(
+                                        snackbarData = data,
+                                        containerColor = CardDark,
+                                        contentColor = TextPrimary,
+                                        actionColor = BrandRed
+                                    )
+                                }
+                            },
+                            bottomBar = {
+                                BottomNavBar(
+                                    navController = navController,
+                                    canManage = canManage
+                                )
+                            }
+                        ) { innerPadding ->
+                            NavHost(
+                                navController = navController,
+                                startDestination = Screen.Dashboard.route,
+                                modifier = Modifier.padding(innerPadding)
+                            ) {
                         // 1. Dashboard (Home)
                         composable(Screen.Dashboard.route) {
                             DashboardScreen(
@@ -103,6 +225,12 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onNavigateToBreaker = {
                                     navController.navigate(Screen.Breaker.route)
+                                },
+                                onNavigateToSolar = {
+                                    navController.navigate(Screen.Solar.route)
+                                },
+                                onNavigateToSolarBill = {
+                                    navController.navigate(Screen.SolarBill.route)
                                 },
                                 onNavigateToAnalytics = {
                                     navController.navigate(Screen.EnergyAnalytics.route)
@@ -267,6 +395,32 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
+                        // 9b. Solar System Monitor
+                        composable(Screen.Solar.route) {
+                            SolarScreen(
+                                viewModel = homeViewModel,
+                                onNavigateToBillCompare = {
+                                    navController.navigate(Screen.SolarBill.route)
+                                },
+                                onNavigateBack = {
+                                    navController.popBackStack()
+                                }
+                            )
+                        }
+
+                        // 9c. Energy Consumption & Bill Compare
+                        composable(Screen.SolarBill.route) {
+                            SolarBillCompareScreen(
+                                viewModel = homeViewModel,
+                                onNavigateToSolar = {
+                                    navController.navigate(Screen.Solar.route) { launchSingleTop = true }
+                                },
+                                onNavigateBack = {
+                                    navController.popBackStack()
+                                }
+                            )
+                        }
+
                         // 10. Settings & Management (More Hub)
                         composable(Screen.Settings.route) {
                             SettingsManagementScreen(
@@ -276,6 +430,12 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onNavigateToBreaker = {
                                     navController.navigate(Screen.Breaker.route)
+                                },
+                                onNavigateToSolar = {
+                                    navController.navigate(Screen.Solar.route)
+                                },
+                                onNavigateToSolarBill = {
+                                    navController.navigate(Screen.SolarBill.route)
                                 },
                                 onNavigateToAnalytics = {
                                     navController.navigate(Screen.EnergyAnalytics.route)
@@ -335,6 +495,8 @@ class MainActivity : ComponentActivity() {
                                     navController.popBackStack()
                                 }
                             )
+                        }
+                    }
                         }
                     }
                 }

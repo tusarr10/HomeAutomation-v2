@@ -33,5 +33,24 @@
     "local_key": "gp->j2_X[Bx=.ovC",
     "poll_interval_seconds": 3,
     "node_id": "NODE-30487DE85D5C"
+  },
+  "solar": {
+    "enabled": true,
+    "poll_interval_seconds": 4,
+    "solarman": {
+      "enabled": true,
+      "ip": "192.168.1.76",
+      "port": 8899,
+      "serial": 2964136793,
+      "slave": 1,
+      "http_user": "admin",
+      "http_pass": "admin"
+    },
+    "goodwe": {
+      "enabled": true,
+      "ip": "192.168.1.119",
+      "port": 502,
+      "unit": 247
+    }
   }
 }

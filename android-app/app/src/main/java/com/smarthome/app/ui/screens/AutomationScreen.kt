@@ -104,8 +104,12 @@ fun AutomationScreen(
     val tasksResponse by viewModel.tasksState.collectAsState()
     val bootstrap by viewModel.bootstrapState.collectAsState()
     val actionFeedback by viewModel.nodeActionResult.collectAsState()
+    val currentUser by viewModel.currentUser.collectAsState()
 
-    var selectedCategory by remember { mutableStateOf("Rules") }
+    val canManage = currentUser?.canManage == true
+    val canControl = currentUser?.canControl ?: false
+
+    var selectedCategory by remember(canManage) { mutableStateOf(if (canManage) "Rules" else "Scenes") }
     var showAddRuleDialog by remember { mutableStateOf(false) }
     var showScheduleDialog by remember { mutableStateOf(false) }
 
@@ -183,24 +187,25 @@ fun AutomationScreen(
                     Spacer(modifier = Modifier.width(6.dp))
                     Column {
                         Text(
-                            text = "Automation & Tasks",
+                            text = if (canManage) "Automation & Tasks" else "Scenes",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
                             color = TextPrimary
                         )
                         Text(
-                            text = "${automations.size} rules/scenes • $activeTaskCount active timer(s)",
+                            text = if (canManage) "${automations.size} rules/scenes • $activeTaskCount active timer(s)" else "One-tap household & room scenes",
                             fontSize = 11.sp,
                             color = TextSecondary
                         )
                     }
                 }
-                IconButton(onClick = { viewModel.refresh(); viewModel.refreshTasks() }) {
+                IconButton(onClick = { viewModel.refresh(); if (canManage) viewModel.refreshTasks() }) {
                     Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = TextSecondary)
                 }
             }
 
-            // 2. Segmented Tabs: [ Rules | Scenes | Tasks ]
+            // 2. Segmented Tabs: [ Rules | Scenes | Tasks ] (only for managers)
+            if (canManage) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -254,6 +259,7 @@ fun AutomationScreen(
                     }
                 }
             }
+            }
 
             Spacer(modifier = Modifier.height(12.dp))
 
@@ -277,7 +283,7 @@ fun AutomationScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     contentPadding = PaddingValues(bottom = 86.dp)
                 ) {
-                    if (selectedCategory == "Scenes") {
+                    if (selectedCategory == "Scenes" && canControl) {
                         item {
                             WholeHomeScenesRow(
                                 onTriggerHomePreset = { preset ->
@@ -302,7 +308,11 @@ fun AutomationScreen(
                                     )
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
-                                        text = "Tap '+ Add' below to create a live ${selectedCategory.lowercase().removeSuffix("s")}.",
+                                        text = if (canManage) {
+                                            "Tap '+ Add' below to create a live ${selectedCategory.lowercase().removeSuffix("s")}."
+                                        } else {
+                                            "No playable custom scenes configured yet."
+                                        },
                                         fontSize = 12.sp,
                                         color = TextSecondary
                                     )
@@ -314,15 +324,21 @@ fun AutomationScreen(
                             AutomationRuleCard(
                                 rule = rule,
                                 isScene = selectedCategory == "Scenes" || rule.resolvedTrigger.contains("scene", true) || rule.resolvedTrigger.contains("manual", true),
+                                canManage = canManage,
+                                canControl = canControl,
                                 onToggle = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    viewModel.toggleAutomation(rule.id)
+                                    if (canManage) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        viewModel.toggleAutomation(rule.id)
+                                    }
                                 },
                                 onRun = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    viewModel.triggerAutomation(rule.id)
+                                    if (canControl) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        viewModel.triggerAutomation(rule.id)
+                                    }
                                 },
-                                onDelete = { viewModel.deleteAutomation(rule.id) }
+                                onDelete = { if (canManage) viewModel.deleteAutomation(rule.id) }
                             )
                         }
                     }
@@ -348,7 +364,8 @@ fun AutomationScreen(
             }
         }
 
-        // 4. Contextual Floating Action Button
+        // 4. Contextual Floating Action Button (Managers & Admins only)
+        if (canManage) {
         Box(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
@@ -386,6 +403,7 @@ fun AutomationScreen(
                     color = Color.White
                 )
             }
+        }
         }
     }
 
@@ -530,6 +548,8 @@ private fun HomePresetChip(
 private fun AutomationRuleCard(
     rule: AutomationModel,
     isScene: Boolean,
+    canManage: Boolean = true,
+    canControl: Boolean = true,
     onToggle: () -> Unit,
     onRun: () -> Unit,
     onDelete: () -> Unit
@@ -595,26 +615,33 @@ private fun AutomationRuleCard(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .background(BrandBlue.copy(alpha = 0.22f))
-                            .border(1.dp, BrandBlueLight.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
-                            .clickable(onClick = onRun)
+                            .background(if (canControl) BrandBlue.copy(alpha = 0.22f) else SurfaceDark)
+                            .border(1.dp, if (canControl) BrandBlueLight.copy(alpha = 0.5f) else CardBorder, RoundedCornerShape(8.dp))
+                            .let { if (canControl) it.clickable(onClick = onRun) else it }
                             .padding(horizontal = 9.dp, vertical = 5.dp)
                     ) {
-                        Text("Run", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = BrandBlueLight)
+                        Text(
+                            text = if (canControl) "Run" else "View",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (canControl) BrandBlueLight else TextMuted
+                        )
                     }
                 }
-                Switch(
-                    checked = rule.enabled,
-                    onCheckedChange = { onToggle() },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = BgDark,
-                        checkedTrackColor = BrandGreen,
-                        uncheckedThumbColor = SwitchOffThumb,
-                        uncheckedTrackColor = SwitchOffBg
+                if (canManage) {
+                    Switch(
+                        checked = rule.enabled,
+                        onCheckedChange = { onToggle() },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = BgDark,
+                            checkedTrackColor = BrandGreen,
+                            uncheckedThumbColor = SwitchOffThumb,
+                            uncheckedTrackColor = SwitchOffBg
+                        )
                     )
-                )
-                IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.Default.Delete, contentDescription = "Delete", tint = TextMuted, modifier = Modifier.size(16.dp))
+                    IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.Delete, contentDescription = "Delete", tint = TextMuted, modifier = Modifier.size(16.dp))
+                    }
                 }
             }
         }

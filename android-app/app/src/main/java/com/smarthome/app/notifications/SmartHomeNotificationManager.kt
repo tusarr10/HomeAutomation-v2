@@ -44,6 +44,7 @@ enum class AlertCategory {
     NODE,
     BREAKER,
     POWER,
+    SOLAR,
     SERVER
 }
 
@@ -328,8 +329,9 @@ class SmartHomeNotificationManager(
             .map { ev ->
                 val catUpper = ev.category.trim().uppercase()
                 val title = ev.title.ifBlank { "System Notice" }
-                val isBreaker = catUpper == "BREAKER" || title.contains("Breaker", true) || title.contains("Leakage", true)
-                val isPower = catUpper == "POWER" || title.contains("Power", true) || title.contains("Voltage", true)
+                val isSolar = catUpper == "SOLAR" || title.contains("Solar", true) || title.contains("Inverter", true)
+                val isBreaker = !isSolar && (catUpper == "BREAKER" || title.contains("Breaker", true) || title.contains("Leakage", true))
+                val isPower = !isSolar && (catUpper == "POWER" || title.contains("Power", true) || title.contains("Voltage", true))
                 val isNode = catUpper == "NODE" || catUpper == "RESTART" || title.contains("Node", true)
                 val severity = when (ev.severity.trim().uppercase()) {
                     "ERROR" -> AlertSeverity.CRITICAL
@@ -338,12 +340,14 @@ class SmartHomeNotificationManager(
                     else -> AlertSeverity.INFO
                 }
                 val category = when {
+                    isSolar -> AlertCategory.SOLAR
                     isPower -> AlertCategory.POWER
                     isBreaker -> AlertCategory.BREAKER
                     isNode -> AlertCategory.NODE
                     else -> AlertCategory.SERVER
                 }
                 val route = when {
+                    isSolar -> "solar"
                     isBreaker || isPower -> "breaker"
                     isNode -> "devices"
                     else -> "dashboard"

@@ -47,7 +47,13 @@ func (a *Authenticator) ValidateToken(tokenStr string) (*TokenClaims, error) {
 		return nil, fmt.Errorf("empty token")
 	}
 
-	// Simple HMAC-SHA256 signed token check (or standard JWT format header.payload.signature)
+	return a.ValidateJWTClaims(tokenStr)
+}
+
+// ValidateJWTClaims strictly parses and verifies an HMAC-SHA256 JWT token regardless of RequireMobileToken.
+func (a *Authenticator) ValidateJWTClaims(tokenStr string) (*TokenClaims, error) {
+	tokenStr = strings.TrimPrefix(tokenStr, "Bearer ")
+	tokenStr = strings.TrimSpace(tokenStr)
 	parts := strings.Split(tokenStr, ".")
 	if len(parts) == 3 {
 		payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
@@ -56,7 +62,7 @@ func (a *Authenticator) ValidateToken(tokenStr string) (*TokenClaims, error) {
 		}
 
 		// Verify signature if secret provided
-		if a.cfg.SharedSecret != "" {
+		if a.cfg != nil && a.cfg.SharedSecret != "" {
 			sigExpected := a.sign(parts[0] + "." + parts[1])
 			if !hmac.Equal([]byte(sigExpected), []byte(parts[2])) {
 				return nil, fmt.Errorf("invalid token signature")

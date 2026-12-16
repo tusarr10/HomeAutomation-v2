@@ -2,6 +2,9 @@ package com.smarthome.app.data.api
 
 import com.jakewharton.retrofit2.converter.kotlinx.serialization.asConverterFactory
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -21,11 +24,26 @@ class NetworkClient {
     @Volatile
     private var currentToken: String = ""
 
+    @Volatile
+    var onUnauthorized: ((String) -> Unit)? = null
+
+    @Volatile
+    var onForbidden: ((String) -> Unit)? = null
+
     val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
         encodeDefaults = true
         coerceInputValues = true
+    }
+
+    private fun extractErrorMessage(bodyText: String): String? {
+        if (bodyText.isBlank()) return null
+        return runCatching {
+            val obj = json.parseToJsonElement(bodyText) as? JsonObject ?: return@runCatching null
+            obj["error"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: obj["message"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     private val dynamicUrlInterceptor = Interceptor { chain ->
@@ -49,7 +67,21 @@ class NetworkClient {
             }
             request = requestBuilder.build()
         }
-        chain.proceed(request)
+        val response = chain.proceed(request)
+        val path = request.url.encodedPath
+        val isLoginRequest = path.endsWith("/login")
+        if (!isLoginRequest) {
+            when (response.code) {
+                401 -> onUnauthorized?.invoke(path)
+                403 -> {
+                    val peek = runCatching { response.peekBody(4096).string() }.getOrDefault("")
+                    val msg = extractErrorMessage(peek)
+                        ?: "Permission denied (HTTP 403): restricted by your role."
+                    onForbidden?.invoke(msg)
+                }
+            }
+        }
+        response
     }
 
     // Separate client for pinging arbitrary URLs WITHOUT dynamicUrlInterceptor overriding the host

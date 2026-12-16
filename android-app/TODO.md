@@ -94,7 +94,7 @@
   - Parsed canonical metric room layout (`view`, `dimensions`, `appliances["<nodeId>:<ch>"] = { x, y, z, scale }`, `furniture[]`, `scenes[]`) plus backward-compatible fallback for legacy `posX`/`posY` arrays in `RoomLayoutModels.kt`.
   - Built `RoomStage3D.kt` with interactive **3D Isometric** (360° camera orbit, zoom, dynamic back-wall culling, 3D extruded furniture boxes, ceiling appliance stems, rotating fans, floor glow pools) and **2D Blueprint** top-down projection.
   - Added full **Edit Layout** support (`FloorPlanScreen.kt`): every furniture item (`Bed`, `Sofa`, `Wardrobe`, `TV & Console`, `Coffee Table`, `Desk`, `Split AC`, `Plant`, `Custom Block`) and every appliance node can be dragged on the floor (`unprojectFloorDelta`), rotated `45°`, elevated (`Y`), added/deleted, resized via **direct corner drag knob** or precision **W / D / H / Elev Y / Scale sliders**, and saved two-way via `POST /api/v1/rooms/{id}/layout`.
-- [ ] **Role-Clean Navigation (`EVERYDAY` / `MONITORING` / `ADMINISTRATION`):**
+- [x] **Role-Clean Navigation (`EVERYDAY` / `MONITORING` / `ADMINISTRATION`):**
   - Group Android drawer / navigation tabs into **Everyday** (`Home`, `Scenes`, `Automation`, `Pending Tasks`), **Monitoring** (`Smart Breaker`, `Sensors`, `Events`, `Notifications`), and admin-only **Administration** (`Manage Rooms & Homes`, `Devices`, `OTA`, `Settings`).
 
 ---
@@ -105,7 +105,7 @@
 
 - [x] **Smart Vector Icon Pack & Glow Parity (`RoomStage3D` & `RoomControlScreen`):**
   - Mapped appliance categories & semantic icons (`Lightbulb`, rotating `Toys` fan blades, `Tv`, `AcUnit`, `Outlet`, `Sensors`) with category ON-state accents (warm amber glow for lights, spinning cyan fan blades, blue/green active halos).
-- [ ] **Consumer Everyday Control vs Admin Setup Separation:**
+- [x] **Consumer Everyday Control vs Admin Setup Separation:**
   - Keep `Home` / `RoomControlScreen` focused on everyday control (`Switchboards | 2D Blueprint | 3D Isometric`, hiding `Edit Layout`, `+ Add Pin`, `Rename Board` for non-admin users).
   - Restrict Room/Home creation, deletion, and board/pin assignment into admin-gated **Manage Rooms & Homes** (`isAdmin` check).
 - [x] **Pending Tasks Screen (`GET / POST / DELETE /api/v1/tasks`):**
@@ -130,3 +130,84 @@
 - [x] **Redesigned Architectural 2D Blueprint (`RoomBlueprint2DCanvas.kt`):** Added dark navy CAD walls, double-line framing, window mullions, door swing arc, metric scale rulers (`0.5m` / `1.0m` grid), restrained furniture silhouettes, iterative collision avoidance (`RoomStageProjection.resolveMarkerCollisions`) with leader lines, pan/pinch-zoom/reset controls, compact markers, and a floating selection card with live Switch toggle.
 - [x] **Google Filament / SceneView `2.2.1` PBR 3D Renderer & Reusable `.glb` Library (`RoomScene3DView.kt`, `RoomModelLibrary.kt`):** Integrated 14 multi-part PBR `.glb` models (`app/src/main/assets/models/*.glb`) with async memory + disk HTTP caching (`cacheDir/glb_models/`), dynamic `LightNode(POINT)` + PBR emissive factor state binding, smooth `onFrame` ceiling fan rotation, camera orbit/pan/zoom + instant `jumpToBookmark` reset, and raycast `collisionSystem.hitTest(...)` tap selection + live Switch control.
 - [x] **Fan Vector Icon & Android 15+ FGS Stability Fix:** Replaced `Icons.Default.Toys` with `Icons.Default.Cyclone` across room/dashboard/stage views and handled `dataSync` quota exhaustion (`ForegroundServiceStartNotAllowedException` / `onTimeout`) safely in `SmartHomeMonitorService.kt`.
+
+---
+
+### Phase 8 — Solar System Monitor, 24h Hourly/Daily Generation & Bill Comparison (Mobile Integration TODO)
+
+> **Backend Ready on Both Relay Server (`:9200`) & Central Server (`:9100`):**
+> - **Bootstrap & Status**: `GET /api/v1/mobile/status` (`solarOnlineCount`, `solarPowerW`, `solarDailyKWh`), `GET /api/v1/mobile/bootstrap` (`solar`, `solarLive`, `solarBalance`, `solarSettings`)
+> - **SSE Stream**: `GET /api/v1/mobile/stream` emits initial + live `event: solar_update` frames and `SOLAR_FAULT` / `SOLAR_OFFLINE` / `SOLAR_ONLINE` notifications
+> - **Mobile REST Bundle & Sub-Routes**: `GET /api/v1/mobile/solar`, `GET /api/v1/mobile/solar/live`, `GET /api/v1/mobile/solar/hourly`, `GET /api/v1/mobile/solar/daily?days=30`, `GET|POST /api/v1/mobile/solar/calculate`, `GET|POST /api/v1/mobile/solar/bills`, `DELETE /api/v1/mobile/solar/bills/{id}`, `POST /api/v1/mobile/solar/refresh`
+
+- [x] **1. Data Models & Serialization (`BootstrapModels.kt`, `TelemetryEvents.kt`):**
+  - Add `SolarPlantSummary`, `InverterSnapshot` (connection, device, status, metrics for PV1/PV2, AC, grid, bus V, temp, insulation, total hours, faults/warnings), `SolarBalance`, `SolarSettings`, `SolarHourlyRow`, `SolarDailyRow`, `UtilityBillRecord`, `MobileSolarResponse`, and `SolarUpdateEvent`.
+  - Extend `MobileStatusResponse` (`solarOnlineCount`, `solarPowerW`, `solarDailyKWh`) and `BootstrapResponse` (`solar`, `solarLive`, `solarBalance`, `solarSettings`).
+- [x] **2. Retrofit API & Live SSE Wiring (`SmartHomeApiService.kt`, `SseStreamManager.kt`, `SmartHomeRepository.kt`, `HomeViewModel.kt`):**
+  - Add Retrofit endpoints for `/api/v1/mobile/solar`, `/api/v1/mobile/solar/live`, `/hourly`, `/daily`, `/calculate`, `/bills`, `/bills/{id}`, and `/refresh`.
+  - Handle `event: solar_update` in `SseStreamManager.kt` -> `onSolarUpdate` -> update `StateFlow<SolarLiveState>` in `SmartHomeRepository` & `HomeViewModel` (zero-flicker updates).
+  - Add `SOLAR` fault/offline alert handling (`SOLAR_FAULT`, `SOLAR_OFFLINE`, `SOLAR_RECOVERED`) in `PowerNodeAlertTracker.kt` & `SmartHomeNotificationManager.kt`.
+- [x] **3. Navigation & Home Dashboard Integration (`Screen.kt`, `SettingsScreen.kt`, `DashboardScreen.kt`):**
+  - Add `Screen.Solar` (`solar`, `"Solar System"`) and `Screen.SolarBill` (`solar_bill`, `"Energy & Bill Compare"`) routes in `Screen.kt` & `MainActivity.kt`, reachable from `SettingsScreen` (More Hub) and directly from a new **Live Solar & Net-Grid KPI Card** on `DashboardScreen.kt`.
+  - Show live **Solar AC (W)** vs **Breaker Load (W)** (`Exporting` / `Importing` pill) and **Today's Yield (kWh)** on the Home Dashboard.
+- [x] **4. Solar System Screen (`SolarScreen.kt` — Mirrors `BreakerScreen.kt`):**
+  - Top status header (`2/2 Inverters Online`, `Refresh Now` button, `Energy & Bill Compare` shortcut).
+  - 4 KPI cards (`Combined AC Output`, `Today's Generation`, `Lifetime Generation`, `Faults & Warnings`) + System Status banner.
+  - Side-by-side / stacked cards for **Inverter 1 (Sofar Solar — Solarman V5)** & **Inverter 2 (GoodWe GW3000-XS — Modbus TCP)** showing `AC Output & Grid`, `PV DC Input & Yield` (incl. `Total Hours`), `Health & Firmware`, and `Fault Registers`.
+  - **Last 24h (Hourly)** & **Daily (`7d / 30d / 90d`)** generation sub-tab showing per-hour & per-day `Inv 1 (kWh)`, `Inv 2 (kWh)`, `Combined (kWh)`, and Peak W with Compose Canvas bar/line chart.
+- [x] **5. Energy Consumption & Bill Compare Screen (`SolarBillCompareScreen.kt`):**
+  - Live Net-Metering card (`Solar AC W` vs `Breaker Load W`, `Self-Consumption %`, `Grid Independence %`, `Today Savings`).
+  - Toggleable **`Last 24h (Hourly)` / `7d` / `30d` / `90d`** comparison chart & table (`Solar Output` vs `Breaker Consumption`, `Bill Without Solar`, `Net Bill With Solar`, `Savings`).
+  - **Write & Compare Utility Bill** sheet/dialog (`POST /api/v1/mobile/solar/bills`, `DELETE .../bills/{id}`) to log monthly electricity bills and view variance against recorded Inv 1 + Inv 2 + Smart Breaker logs.
+  - **Tariff & ROI Calculator** dialog (`POST /api/v1/mobile/solar/calculate`) to edit Import/Export tariffs, fixed charge, kWp, and system cost.
+- [x] **6. Unit Tests (`SseAndSerializationTest.kt`):**
+  - Add JVM serialization tests for `SolarUpdateEvent`, `MobileSolarResponse`, `SolarHourlyRow`, `SolarDailyRow`, `UtilityBillRecord`, and enriched `BootstrapResponse` (`solarLive`, `solarBalance`).
+
+---
+
+### Phase 9 — Strict Auth, Session Management & Family Member Control-Only RBAC Parity (`v2.9.9` Relay Server)
+
+> **Backend Ready (`relay-server` v2.9.9 on `:9200`):**
+> - **Auth & Sessions:** `POST /api/v1/mobile/login`, `POST /api/v1/auth/login` (with `remember_me`), `GET /api/v1/auth/me`, `POST /api/v1/auth/logout`, `PUT /api/v1/auth/profile`, `POST /api/v1/auth/change-password`, `GET /api/v1/auth/sessions`, `POST /api/v1/auth/sessions/revoke-others`.
+> - **Admin Users & Scopes:** `GET|POST /api/v1/admin/users`, `PUT|DELETE /api/v1/admin/users/{id}`, `GET /api/v1/admin/users/{id}/sessions`, `POST /api/v1/admin/users/{id}/revoke-sessions`, `GET|POST|DELETE /api/v1/admin/scopes`.
+> - **RBAC Enforcement (`enforceAuthenticatedRolePolicy`):** `FAMILY_MEMBER` / `GUEST` / `OPERATOR` sessions may switch relays (`/api/v1/mobile/relays/*/toggle`, `/state`, `/api/v1/relays/*/command`, `/batch-room`, `/batch-home`, `/commands/dispatch`, `/nodes/*/ir/transmit`) and trigger only `trigger_type == "SCENE"` automations (`POST /api/v1/mobile/automations/{id}/trigger`). `VIEWER` gets `403` even on device control, and all non-managers get `403 Forbidden` on edits, scene/rule/task creation/deletion, settings, OTA, and `/api/v1/admin/*`, `/api/v1/system/*` (except unread count), `/audit*`, `/logs*`.
+
+- [x] **1. Auth & RBAC Data Models (`BootstrapModels.kt`, `ConnectionProfile.kt`):**
+  - Extend `UserInfo` (and/or unify with `UserRecordModel`) to parse `full_name`, `email`, `roles: List<String>`, `permissions: List<String>`, `scopes: List<UserScopeModel>`, `is_active`, and `is_superuser` returned by `/api/v1/mobile/login` & `/api/v1/auth/me`.
+  - Add `UserScopeModel` (`id`, `scope_type`, `scope_value`, `room_id`, `home_id`), `AuthSessionModel` (`id`, `user_agent`, `ip_address`, `created_at`, `expires_at`, `is_current`), `AuthSessionsResponse`, `ChangePasswordRequest`, `UpdateProfileRequest`, and `remember_me: Boolean` on `MobileLoginRequest`.
+  - Add computed RBAC helpers on the current user state:
+    - `isAdmin`: `isSuperuser` or role in `["SUPER_ADMIN", "ADMIN", "HOME_OWNER"]` or perms `users:manage` / `roles:manage` / `scopes:manage`
+    - `canManage`: `isAdmin` or role in `["HOME_ADMIN", "DEVICE_MANAGER", "DEVELOPER"]` or perms `rooms:manage` / `homes:manage` / `devices:manage` / `config:manage` / `firmware:deploy` / `system:manage`
+    - `canControl`: `canManage` or role in `["FAMILY_MEMBER", "GUEST", "OPERATOR"]` or perms `devices:control` / `commands:execute` (false for `VIEWER`)
+    - `isFamilyOrGuestRestricted`: `!canManage` (hides Automation rules editor, Pending Tasks, Monitoring tabs, and Administration screens).
+
+- [x] **2. Retrofit API, Token Interceptor & Session Persistence (`SmartHomeApiService.kt`, `NetworkClient.kt`, `SettingsRepository.kt`, `SmartHomeRepository.kt`):**
+  - Add Retrofit endpoints for `GET /api/v1/auth/me`, `POST /api/v1/auth/logout`, `PUT /api/v1/auth/profile`, `POST /api/v1/auth/change-password`, `GET /api/v1/auth/sessions`, `POST /api/v1/auth/sessions/revoke-others`, and admin routes (`/api/v1/admin/users/{id}`, `/sessions`, `/revoke-sessions`, `/api/v1/admin/scopes`).
+  - Store `currentUserJson` + `authToken` in `SettingsRepository` DataStore and clear both on `POST /api/v1/auth/logout` or whenever any endpoint returns HTTP `401 Unauthorized`.
+  - Add global `401` / `403` handling in `NetworkClient` / `SmartHomeRepository`:
+    - `401 Unauthorized` -> emit `SessionExpired` event, clear saved token/user, stop privileged SSE/pollers, and navigate to Login dialog/screen.
+    - `403 Forbidden` -> parse server `error` message (e.g., `"Family account can play Scenes only..."`) and show a non-crashing Snackbar/Banner without logging the user out.
+
+- [x] **3. Startup Session Check & Login Flow (`HomeViewModel.kt`, `SettingsViewModel.kt`, `MainActivity.kt`):**
+  - Validate saved `authToken` on app startup via `GET /api/v1/auth/me`; refresh stored `roles`, `permissions`, and `scopes` from live server state so permission or room-scope downgrades apply immediately.
+  - Require non-empty username & password in the Login UI (remove any hardcoded fallback/demo bypass), add `"Keep me signed in (30 days)"` toggle (`remember_me`), and trigger fresh `/api/v1/mobile/bootstrap` + SSE reconnect on login.
+
+- [x] **4. Role-Gated Bottom Navigation & Route Guards (`BottomNavBar.kt`, `Screen.kt`, `MainActivity.kt`):**
+  - Restrict `BottomNavBar` tabs when `!canManage` (`FAMILY_MEMBER` / `GUEST` / `VIEWER`):
+    - **Show only Home & Scenes tabs** (plus minimal Sign Out / Profile entry so users can log out or inspect their own sessions); hide `Devices`, `Automation` rules, `Pending Tasks`, and all `Monitoring` / `Administration` destinations (`Breaker`, `Solar`, `SolarBill`, `Sensors`, `EnergyAnalytics`, `Relays`, `Users`, `SystemNetwork`).
+  - Guard `NavHost` routes in `MainActivity.kt`: if `!canManage`, redirect any deep link or stale back-stack entry pointing to restricted screens back to `Screen.Dashboard` / `Screen.Rooms`.
+
+- [x] **5. Family Member / Guest Control-Only UX Across Screens:**
+  - **`DashboardScreen.kt`:** Hide admin/monitoring shortcut cards (Smart Breaker trip/config links, Solar inverter config, OTA banners, System & Network edit) for `!canManage`; keep Mains status KPI non-clickable (read-only) and keep Quick Presets (`Home`, `All ON`, `Goodnight`, `Away Mode`) playable when `canControl`. For `VIEWER` (`!canControl`), disable all relay & scene action buttons with a clear `"Read-only"` hint.
+  - **`RoomsScreen.kt` & `RoomControlScreen.kt`:**
+    - **Room Scope Filtering:** If `currentUser.scopes` contains explicit `ROOM` scopes (and no `global` scope), filter visible homes/rooms to only the assigned rooms.
+    - **Hide Edit Controls when `!canManage`:** Hide `+ Create Home`, `+ Create Room`, room rename/delete menus, `+ Add Pin` / pin assignment dialogs, board `Rename`, and appliance `advanced-config` edit dialogs; keep **Switchboards / Category filter (`Fans`, `Lights`, `Media`, `Sockets`) / Room Relay ON-OFF / Board ON-OFF / Room All ON-OFF** active when `canControl`.
+  - **`FloorPlanScreen.kt` (`2D Blueprint` & `3D View`):** Hide **`Edit Layout`**, `+ Save as Scene`, furniture add/drag/resize toolbar, and scene delete actions when `!canManage`; keep tapping appliances on 2D/3D and playing **Room Scenes** (`Sleep Mode`, `Movie / TV`, `Leave Room`, custom scenes) working when `canControl`.
+  - **`AutomationScreen.kt`:** For `!canManage`, show **only Playable Scenes** (`trigger_type == "SCENE"`) and whole-home scene presets; hide **Rules**, **Pending Tasks**, `+ Add Rule`, `+ Create Timed Scene`, rule enable/disable switches, and delete (`🗑️`) buttons.
+
+- [x] **6. Profile, Active Sessions & Admin User Management (`SettingsScreen.kt`, `UsersScreen.kt`):**
+  - Add **"My Account & Devices"** section (reachable cleanly even for family/guest users) supporting Profile edit (`PUT /api/v1/auth/profile`), Password Change (`POST /api/v1/auth/change-password` -> force re-login), Active Sessions list (`GET /api/v1/auth/sessions`), **"Sign Out Other Devices"** (`POST /api/v1/auth/sessions/revoke-others`), and **Sign Out** (`POST /api/v1/auth/logout`).
+  - Gate `UsersScreen.kt` behind `isAdmin` and wire Admin Create/Edit/Disable/Delete User, User Sessions inspector (`GET /api/v1/admin/users/{id}/sessions`), `Revoke All Sessions` (`POST .../revoke-sessions`), and Room Scope assignment (`GET|POST|DELETE /api/v1/admin/scopes`).
+
+- [x] **7. Android Unit & Integration Tests (`app/src/test/java/com/smarthome/app/`):**
+  - Add JVM tests covering `UserInfo` RBAC role/permission/scope derivation (`ADMIN`, `FAMILY_MEMBER`, `GUEST`, `VIEWER`), explicit `ROOM` scope filtering, `401` session clear behavior, and verifying `canControl` vs `canManage` UI capability flags.

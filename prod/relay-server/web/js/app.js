@@ -44,6 +44,7 @@ import * as Database from './features/database/database.js';
 import * as Settings from './features/settings/settings.js';
 import * as Logs from './features/logs/logs.js';
 import * as Breaker from './features/breaker/breaker.js';
+import * as Solar from './features/solar/solar.js';
 import * as SystemApi from './features/system-api/system-api.js';
 
 // Compatibility Layer

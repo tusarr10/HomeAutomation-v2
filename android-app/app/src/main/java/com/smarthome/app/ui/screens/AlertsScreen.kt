@@ -70,6 +70,7 @@ fun AlertsScreen(
     val filteredAlerts = remember(alerts, selectedFilter) {
         when (selectedFilter) {
             "Breaker & Power" -> alerts.filter { it.category == AlertCategory.BREAKER || it.category == AlertCategory.POWER }
+            "Solar" -> alerts.filter { it.category == AlertCategory.SOLAR }
             "Nodes Offline" -> alerts.filter { it.category == AlertCategory.NODE }
             "System" -> alerts.filter { it.category == AlertCategory.SERVER }
             else -> alerts
@@ -215,7 +216,7 @@ fun AlertsScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(listOf("All", "Breaker & Power", "Nodes Offline", "System")) { chip ->
+            items(listOf("All", "Breaker & Power", "Solar", "Nodes Offline", "System")) { chip ->
                 val active = selectedFilter == chip
                 Box(
                     modifier = Modifier

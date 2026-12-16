@@ -13,6 +13,31 @@ type Config struct {
 	Central  CentralConfig  `json:"central"`
 	Storage  StorageConfig  `json:"storage"`
 	Breaker  BreakerConfig  `json:"breaker"`
+	Solar    SolarConfig    `json:"solar"`
+}
+
+type SolarmanConfig struct {
+	Enabled  bool   `json:"enabled"`
+	IP       string `json:"ip"`
+	Port     int    `json:"port"`
+	Serial   uint32 `json:"serial"`
+	Slave    int    `json:"slave"`
+	HTTPUser string `json:"http_user"`
+	HTTPPass string `json:"http_pass"`
+}
+
+type GoodWeConfig struct {
+	Enabled bool   `json:"enabled"`
+	IP      string `json:"ip"`
+	Port    int    `json:"port"`
+	Unit    int    `json:"unit"`
+}
+
+type SolarConfig struct {
+	Enabled             bool           `json:"enabled"`
+	PollIntervalSeconds int            `json:"poll_interval_seconds"`
+	Solarman            SolarmanConfig `json:"solarman"`
+	GoodWe              GoodWeConfig   `json:"goodwe"`
 }
 
 type ServerConfig struct {
@@ -96,6 +121,25 @@ func DefaultConfig() *Config {
 			PollIntervalSeconds: 3,
 			NodeID:              "NODE-30487DE85D5C",
 		},
+		Solar: SolarConfig{
+			Enabled:             true,
+			PollIntervalSeconds: 4,
+			Solarman: SolarmanConfig{
+				Enabled:  true,
+				IP:       "192.168.1.179",
+				Port:     8899,
+				Serial:   2964136793,
+				Slave:    1,
+				HTTPUser: "admin",
+				HTTPPass: "admin",
+			},
+			GoodWe: GoodWeConfig{
+				Enabled: true,
+				IP:      "192.168.1.119",
+				Port:    502,
+				Unit:    247,
+			},
+		},
 	}
 }
 
@@ -112,4 +156,26 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config json: %w", err)
 	}
 	return cfg, nil
+}
+
+// SaveConfig persists the configuration JSON back to disk atomically.
+func SaveConfig(path string, cfg *Config) error {
+	if path == "" || cfg == nil {
+		return nil
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal config json: %w", err)
+	}
+	data = append(data, '\n')
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+		return fmt.Errorf("write temp config file: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		// Fallback for platforms where Rename over existing file may fail
+		_ = os.Remove(tmpPath)
+		return os.WriteFile(path, data, 0644)
+	}
+	return nil
 }

@@ -5,6 +5,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -24,15 +28,25 @@ import com.smarthome.app.ui.theme.*
 @Composable
 fun BottomNavBar(
     navController: NavController,
+    canManage: Boolean = true,
     modifier: Modifier = Modifier
 ) {
-    val items = listOf(
-        Screen.Dashboard,
-        Screen.Rooms,
-        Screen.Devices,
-        Screen.Automation,
-        Screen.Settings
-    )
+    val items = if (canManage) {
+        listOf(
+            Screen.Dashboard,
+            Screen.Rooms,
+            Screen.Devices,
+            Screen.Automation,
+            Screen.Settings
+        )
+    } else {
+        // Family Member / Guest / Viewer: clean Home, Scenes & Account tabs only
+        listOf(
+            Screen.Dashboard,
+            Screen.Automation,
+            Screen.Settings
+        )
+    }
 
     val navBackStackEntry = navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry.value?.destination?.route
@@ -57,12 +71,25 @@ fun BottomNavBar(
         ) {
             items.forEach { screen ->
                 val isSelected = when (screen) {
-                    Screen.Dashboard -> currentRoute == Screen.Dashboard.route
+                    Screen.Dashboard -> currentRoute == Screen.Dashboard.route ||
+                        (!canManage && (currentRoute == Screen.Rooms.route || currentRoute?.startsWith("room_control") == true))
                     Screen.Rooms -> currentRoute == Screen.Rooms.route || currentRoute?.startsWith("room_control") == true
                     Screen.Devices -> currentRoute == Screen.Devices.route || currentRoute == Screen.Relays.route || currentRoute == Screen.Sensors.route || currentRoute?.startsWith("node_detail") == true
                     Screen.Automation -> currentRoute == Screen.Automation.route
                     Screen.Settings -> currentRoute == Screen.Settings.route || currentRoute == Screen.Users.route || currentRoute == Screen.SystemNetwork.route || currentRoute == Screen.Breaker.route || currentRoute == Screen.EnergyAnalytics.route
                     else -> currentRoute == screen.route
+                }
+                val itemTitle = if (!canManage && screen == Screen.Automation) {
+                    "Scenes"
+                } else if (!canManage && screen == Screen.Settings) {
+                    "Account"
+                } else {
+                    screen.title
+                }
+                val itemIcon = if (!canManage && screen == Screen.Settings) {
+                    Icons.Default.AccountCircle
+                } else {
+                    screen.icon
                 }
 
                 Column(
@@ -101,15 +128,15 @@ fun BottomNavBar(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = screen.icon,
-                            contentDescription = screen.title,
+                            imageVector = itemIcon,
+                            contentDescription = itemTitle,
                             tint = if (isSelected) BrandBlueLight else TextMuted,
                             modifier = Modifier.size(21.dp)
                         )
                     }
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = screen.title,
+                        text = itemTitle,
                         color = if (isSelected) BrandBlueLight else TextMuted,
                         fontSize = 10.sp,
                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium

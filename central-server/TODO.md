@@ -211,3 +211,6 @@
   - Persist delayed relay commands (`scheduled_tasks` SQLite table) with live countdown UI under `EVERYDAY -> Pending Tasks`.
   - Support `delay_sec` on Scene/Rule actions and triggers (`time_window` Evening-ON / Morning-OFF `{ on_time, off_time, days }`, `timer`, `time` HH:MM, `relay_on`, `relay_off`, `motion`, `voltage`).
   - Verify delivery to ESP node on schedule; automatically schedule 1 retry (`RETRYING` after 15s) if first attempt fails, and fire an `ERROR` notification (`TASK_FAILED`) + WS/push alert if the retry also fails.
+- [ ] **Task CS-UI7: Self-Service Profile, Session Viewer & Strict RBAC Parity (Matching Relay Server `v2.9.9`)**
+  - Add `PUT /api/v1/auth/profile` (own display name & email update), `GET /api/v1/auth/sessions`, and `POST /api/v1/auth/sessions/revoke-others` endpoints alongside user modal session management (`UsersScreen` + Account modal).
+  - Restrict `FAMILY_MEMBER` & `GUEST` accounts strictly to **Home** (relay ON/OFF + Switchboards/2D/3D view) & **Play Scenes** (`+ Save as Scene`, `+ Create/Delete Scene`, `Automation`, `Pending Tasks`, `Monitoring`, and `Administration` hidden in UI + blocked with `403 Forbidden` at REST API).

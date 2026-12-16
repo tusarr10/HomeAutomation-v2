@@ -13,6 +13,7 @@ import { loadRelays } from '../features/relays/relays.js';
 import { loadRoomsAndHomes } from '../features/rooms-homes/rooms-homes.js';
 import { loadSensors } from '../features/sensors/sensors.js';
 import { loadBreakerView } from '../features/breaker/breaker.js';
+import { loadSolarView, loadSolarBillView, updateSolarDom } from '../features/solar/solar.js';
 import { loadAutomation } from '../features/automation/automation.js';
 import { loadFirmware } from '../features/firmware/firmware.js';
 import { loadTelemetry } from '../features/telemetry/telemetry.js';
@@ -104,6 +105,8 @@ function loadCurrentView() {
     case "rooms-homes": loadRoomsAndHomes(); break;
     case "sensors": loadSensors(); break;
     case "breaker": loadBreakerView(); break;
+    case "solar": loadSolarView(); break;
+    case "solar-bill": loadSolarBillView(); break;
     case "automation": loadAutomation(); break;
     case "firmware": loadFirmware(); break;
     case "telemetry": loadTelemetry(); break;

@@ -2341,6 +2341,49 @@ function createV1Router(nodeManager, db) {
     res.json({ success: true, sync: status });
   });
 
+  // GET /api/v1/system/sync-users - Export users/roles/scopes for Edge Relay sync
+  router.get('/system/sync-users', (req, res) => {
+    const since = String(req.query.since || '').trim();
+    const usernames = String(req.query.usernames || '').split(',').map(s => s.trim()).filter(Boolean);
+    const users = typeof db.exportUsersForSync === 'function'
+      ? db.exportUsersForSync({ since, usernames, recentHours: since ? 0 : 24 })
+      : [];
+    res.json({
+      success: true,
+      server_time: new Date().toISOString(),
+      users
+    });
+  });
+
+  // POST /api/v1/system/sync-users - Bidirectional LWW user sync with Edge Relay Server
+  router.post('/system/sync-users', (req, res) => {
+    try {
+      const { users = [], deletes = [], since = '', usernames = [] } = req.body || {};
+      const syncRes = typeof db.upsertSyncedUsers === 'function'
+        ? db.upsertSyncedUsers(users, deletes)
+        : { upserted: 0, deleted: 0 };
+      if (syncRes.upserted > 0 || syncRes.deleted > 0) {
+        nodeManager.broadcast('fleet_update', { source: 'sync_users', ...syncRes });
+      }
+      const submittedNames = [
+        ...(Array.isArray(usernames) ? usernames : []),
+        ...(Array.isArray(users) ? users.map(u => u?.username).filter(Boolean) : [])
+      ];
+      const canonicalUsers = typeof db.exportUsersForSync === 'function'
+        ? db.exportUsersForSync({ since: String(since || '').trim(), usernames: submittedNames, recentHours: since ? 0 : 24 })
+        : [];
+      res.json({
+        success: true,
+        server_time: new Date().toISOString(),
+        upserted: syncRes.upserted,
+        deleted: syncRes.deleted,
+        users: canonicalUsers
+      });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
 
   // --- Enhanced System & Broker Settings API ---
   router.get('/system/settings', authenticateUser(db), (req, res) => {
@@ -2973,6 +3016,207 @@ function createV1Router(nodeManager, db) {
   });
 
   // =========================================================================
+  // ☀️ SOLAR INVERTER MONITOR & CALCULATOR ENDPOINTS
+  // =========================================================================
+
+  router.get('/solar/live', authenticateUser(db), async (req, res) => {
+    try {
+      if (!nodeManager.solarBridge) {
+        return res.status(503).json({ success: false, error: 'SolarBridge not initialized' });
+      }
+      if (String(req.query.refresh || '').toLowerCase() === 'true') {
+        const snap = await nodeManager.solarBridge.pollOnce();
+        return res.json(snap);
+      }
+      return res.json(nodeManager.solarBridge.getLive(false));
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  router.get('/solar/raw', authenticateUser(db), (req, res) => {
+    if (!nodeManager.solarBridge) {
+      return res.status(503).json({ success: false, error: 'SolarBridge not initialized' });
+    }
+    res.json(nodeManager.solarBridge.getRaw());
+  });
+
+  router.post('/solar/refresh', authenticateUser(db), async (req, res) => {
+    try {
+      if (!nodeManager.solarBridge) {
+        return res.status(503).json({ success: false, error: 'SolarBridge not initialized' });
+      }
+      const snap = await nodeManager.solarBridge.pollOnce();
+      res.json(snap);
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  router.get('/solar/history', authenticateUser(db), (req, res) => {
+    try {
+      const range = req.query.range || '24h';
+      const inverterId = req.query.inverter_id || '';
+      const history = db.getSolarHistory(range, inverterId);
+      res.json({ success: true, range, inverter_id: inverterId, history });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  router.get('/solar/calculate', authenticateUser(db), (req, res) => {
+    if (!nodeManager.solarBridge) {
+      return res.status(503).json({ success: false, error: 'SolarBridge not initialized' });
+    }
+    res.json(nodeManager.solarBridge.calculateSolarMetrics({}));
+  });
+
+  router.post('/solar/calculate', authenticateUser(db), (req, res) => {
+    if (!nodeManager.solarBridge) {
+      return res.status(503).json({ success: false, error: 'SolarBridge not initialized' });
+    }
+    res.json(nodeManager.solarBridge.calculateSolarMetrics(req.body || {}));
+  });
+
+  router.get('/solar/config', authenticateUser(db), (req, res) => {
+    if (!nodeManager.solarBridge) {
+      return res.status(503).json({ success: false, error: 'SolarBridge not initialized' });
+    }
+    res.json({ success: true, config: nodeManager.solarBridge.getConfig(true) });
+  });
+
+  router.post('/solar/config', requirePermission(db, 'system:config'), (req, res) => {
+    if (!nodeManager.solarBridge) {
+      return res.status(503).json({ success: false, error: 'SolarBridge not initialized' });
+    }
+    const body = req.body || {};
+    if (body.solarman && body.solarman.enabled !== false && !String(body.solarman.ip || '').trim()) {
+      return res.status(400).json({ success: false, error: 'Sofar/Solarman IP cannot be empty' });
+    }
+    if (body.goodwe && body.goodwe.enabled !== false && !String(body.goodwe.ip || '').trim()) {
+      return res.status(400).json({ success: false, error: 'GoodWe IP cannot be empty' });
+    }
+    const saved = nodeManager.solarBridge.saveConfig(body);
+    nodeManager.solarBridge.pollOnce().catch(() => {});
+    res.json({ success: true, config: saved });
+  });
+
+  router.post('/solar/scan', requirePermission(db, 'system:config'), async (req, res) => {
+    try {
+      if (!nodeManager.solarBridge) {
+        return res.status(503).json({ success: false, error: 'SolarBridge not initialized' });
+      }
+      const result = await nodeManager.solarBridge.scanLan();
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  router.get('/solar/hourly', authenticateUser(db), (req, res) => {
+    try {
+      const { rows, settings } = db.getSolarHourly24h();
+      let inv1 = 0, inv2 = 0, combined = 0, cons = 0, billNo = 0, billYes = 0, sav = 0, peakKWh = 0;
+      let peakLabel = '—';
+      for (const rw of rows) {
+        inv1 += rw.inv1_kwh;
+        inv2 += rw.inv2_kwh;
+        combined += rw.combined_solar_kwh;
+        cons += rw.consumption_kwh;
+        billNo += rw.bill_without_solar;
+        billYes += rw.net_bill_with_solar;
+        sav += rw.savings_amount;
+        if (rw.combined_solar_kwh > peakKWh) {
+          peakKWh = rw.combined_solar_kwh;
+          peakLabel = rw.label;
+        }
+      }
+      res.json({
+        success: true,
+        settings,
+        hours: rows,
+        totals: {
+          inv1_kwh: Number(inv1.toFixed(3)),
+          inv2_kwh: Number(inv2.toFixed(3)),
+          combined_solar_kwh: Number(combined.toFixed(3)),
+          consumption_kwh: Number(cons.toFixed(3)),
+          bill_without_solar: Number(billNo.toFixed(2)),
+          net_bill_with_solar: Number(billYes.toFixed(2)),
+          savings_amount: Number(sav.toFixed(2)),
+          peak_hour_label: peakLabel,
+          peak_solar_kwh: Number(peakKWh.toFixed(3))
+        }
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  router.get('/solar/daily', authenticateUser(db), (req, res) => {
+    try {
+      const days = Math.max(1, Math.min(Number(req.query.days) || 30, 365));
+      const { rows, settings } = db.getSolarDailyComparison(days);
+      let inv1 = 0, inv2 = 0, combined = 0, cons = 0, billNo = 0, billYes = 0, sav = 0;
+      for (const rw of rows) {
+        inv1 += rw.inv1_kwh;
+        inv2 += rw.inv2_kwh;
+        combined += rw.combined_solar_kwh;
+        cons += rw.consumption_kwh;
+        billNo += rw.bill_without_solar;
+        billYes += rw.net_bill_with_solar;
+        sav += rw.savings_amount;
+      }
+      res.json({
+        success: true,
+        days,
+        settings,
+        rows,
+        totals: {
+          inv1_kwh: Number(inv1.toFixed(2)),
+          inv2_kwh: Number(inv2.toFixed(2)),
+          combined_solar_kwh: Number(combined.toFixed(2)),
+          consumption_kwh: Number(cons.toFixed(2)),
+          bill_without_solar: Number(billNo.toFixed(2)),
+          net_bill_with_solar: Number(billYes.toFixed(2)),
+          savings_amount: Number(sav.toFixed(2))
+        }
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  router.get('/solar/bills', authenticateUser(db), (req, res) => {
+    try {
+      res.json({ success: true, bills: db.listUtilityBills() });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  router.post('/solar/bills', requirePermission(db, 'devices:control'), (req, res) => {
+    try {
+      const b = req.body || {};
+      if (!b.start_date || !b.end_date) {
+        return res.status(400).json({ success: false, error: 'start_date and end_date are required' });
+      }
+      const id = db.createUtilityBill(b);
+      res.json({ success: true, id, bills: db.listUtilityBills() });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  router.delete('/solar/bills/:id', requirePermission(db, 'devices:control'), (req, res) => {
+    try {
+      db.deleteUtilityBill(req.params.id);
+      res.json({ success: true, bills: db.listUtilityBills() });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // =========================================================================
   // 📱 MOBILE APP & REAL-TIME SSE PUSH ENDPOINTS
   // =========================================================================
 
@@ -3018,12 +3262,50 @@ function createV1Router(nodeManager, db) {
   });
 
   router.get('/mobile/status', (req, res) => {
+    const solarLive = nodeManager.solarBridge ? nodeManager.solarBridge.getLive(false) : null;
+    const plant = solarLive?.plant || {};
     res.json({
       online: true,
       server: 'SmartHome Central Fleet Server',
       uptimeSec: Math.floor(process.uptime()),
-      centralOnline: true
+      centralOnline: true,
+      solarOnlineCount: Number(plant.online_count) || 0,
+      solarPowerW: Number(plant.total_ac_power_w) || 0,
+      solarDailyKWh: Number(plant.total_daily_kwh) || 0
     });
+  });
+
+  router.get('/mobile/solar', authenticateUser(db), (req, res) => {
+    try {
+      if (!nodeManager.solarBridge) {
+        return res.status(503).json({ success: false, error: 'SolarBridge not initialized' });
+      }
+      const live = nodeManager.solarBridge.getLive(false);
+      const hourly = db.getSolarHourly24h();
+      const daily = db.getSolarDailyComparison(7);
+      const calc = nodeManager.solarBridge.calculateSolarMetrics({});
+      const bills = db.listUtilityBills();
+      res.json({
+        success: true,
+        updated_at: live.updated_at,
+        plant: live.plant,
+        inverters: live.inverters,
+        history: live.history,
+        hourly_24h: hourly.rows,
+        daily_7d: daily.rows,
+        settings: daily.settings,
+        calculate: calc,
+        bills
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // Alias /api/v1/mobile/solar/* -> /api/v1/solar/* for Android mobile clients
+  router.use('/mobile/solar', (req, res, next) => {
+    req.url = '/solar' + req.url;
+    router.handle(req, res, next);
   });
 
   router.get('/mobile/bootstrap', authenticateUser(db), (req, res) => {
@@ -3053,6 +3335,8 @@ function createV1Router(nodeManager, db) {
     const breakerStatus = nodeManager.tuyaBridge ? nodeManager.tuyaBridge.getStatus() : {};
     const reading = breakerStatus.reading || {};
     const decoded = reading.decoded || {};
+    const solarLive = nodeManager.solarBridge ? nodeManager.solarBridge.getLive(false) : null;
+    const solarCalc = nodeManager.solarBridge ? nodeManager.solarBridge.calculateSolarMetrics({}) : null;
 
     res.json({
       success: true,
@@ -3063,6 +3347,10 @@ function createV1Router(nodeManager, db) {
       nodes,
       relays: db.getRelays(),
       sensors: db.getSensors ? db.getSensors() : [],
+      solar: solarLive ? solarLive.plant : null,
+      solarLive: solarLive ? { updated_at: solarLive.updated_at, plant: solarLive.plant, inverters: solarLive.inverters } : null,
+      solarBalance: solarCalc ? solarCalc.live_balance : null,
+      solarSettings: solarCalc ? solarCalc.settings : null,
       breaker: {
         online: Boolean(reading.online),
         switchState: Boolean(decoded.switch_state),
@@ -3084,6 +3372,12 @@ function createV1Router(nodeManager, db) {
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
 
     res.write(`event: connected\ndata: ${JSON.stringify({ status: 'connected', centralOnline: true })}\n\n`);
+    if (nodeManager.solarBridge) {
+      const sl = nodeManager.solarBridge.getLive(false);
+      if (sl?.updated_at) {
+        res.write(`event: solar_update\ndata: ${JSON.stringify(sl)}\n\n`);
+      }
+    }
     nodeManager.addSseClient(res);
 
     const keepAlive = setInterval(() => {

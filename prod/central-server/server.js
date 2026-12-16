@@ -9,6 +9,7 @@ const FleetDatabase = require('./src/database');
 const NodeManager = require('./src/nodeManager');
 const TcpTelemetryServer = require('./src/tcpServer');
 const TuyaBreakerBridge = require('./src/tuyaBridge');
+const { SolarBridge } = require('./src/solarBridge');
 const createV1Router = require('./src/routes/v1Router');
 const createLegacyRouter = require('./src/routes/legacyRouter');
 
@@ -42,6 +43,8 @@ const db = new FleetDatabase(dbPath);
 const nodeManager = new NodeManager(db, config);
 const tuyaBridge = new TuyaBreakerBridge(nodeManager, db, config);
 tuyaBridge.start();
+const solarBridge = new SolarBridge(nodeManager, db, config, configPath);
+solarBridge.start();
 
 // 3. Initialize Express App & HTTP Server
 const app = express();
@@ -85,7 +88,8 @@ wss.on('connection', (ws, req) => {
     data: {
       overview: nodeManager.getOverview(),
       stats: nodeManager.getFleetStats(),
-      nodes: db.getNodes()
+      nodes: db.getNodes(),
+      solar: solarBridge.getLive(false)
     }
   }));
 });

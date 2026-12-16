@@ -96,6 +96,7 @@ func main() {
 
 	centralSyncer := syncer.NewCentralSyncer(cfg, stateMgr, spool, cacheFile)
 	centralSyncer.SetDB(database)
+	centralSyncer.SetConfigPath(*configPath)
 	centralSyncer.Start()
 
 	// 3. Start TCP Gateway (Port 2000 / 2001)

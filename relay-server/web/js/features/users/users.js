@@ -98,9 +98,9 @@ async function loadUsers() {
                   <tr style="border-bottom: 1px solid var(--border-color);">
                     <td style="padding: 14px 16px;">
                       <div style="display: flex; align-items: center; gap: 10px;">
-                        <span style="font-size: 20px;">${u.is_superuser ? '⭐' : '👤'}</span>
+                        <div class="user-avatar-chip" style="width:34px; height:34px; font-size:14px;">${escapeHtml((u.full_name || u.username || 'U').trim().charAt(0).toUpperCase())}</div>
                         <div>
-                          <div style="font-weight: 600; color: var(--text-primary);">${escapeHtml(u.username)}</div>
+                          <div style="font-weight: 600; color: var(--text-primary);">${escapeHtml(u.username)} ${u.is_superuser ? '<span class="status-badge badge-sync" style="font-size:9px; margin-left:4px;">MASTER</span>' : ''}</div>
                           <div style="font-size: 12px; color: var(--text-secondary);">${escapeHtml(u.full_name || 'No full name')}</div>
                         </div>
                       </div>
@@ -114,12 +114,13 @@ async function loadUsers() {
                       <span class="status-badge ${u.is_active ? 'badge-online' : 'badge-offline'}">
                         ${u.is_active ? 'ACTIVE' : 'DEACTIVATED'}
                       </span>
+                      ${Number(u.active_sessions || 0) > 0 ? `<div style="font-size:10.5px; color:#38bdf8; margin-top:4px;">${u.active_sessions} active session${u.active_sessions === 1 ? '' : 's'}</div>` : ''}
                     </td>
                     <td style="padding: 14px 16px; text-align: right;">
-                      <div style="display: inline-flex; gap: 6px;">
+                      <div style="display: inline-flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end;">
                         <button class="btn btn-secondary" style="padding: 4px 8px; font-size: 11.5px;" onclick="openEditUserModal(${u.id})">Edit</button>
                         <button class="btn btn-secondary" style="padding: 4px 8px; font-size: 11.5px;" onclick="openResetPasswordModal(${u.id}, '${escapeHtml(u.username)}')">Password</button>
-                        <button class="btn btn-secondary" style="padding: 4px 8px; font-size: 11.5px;" onclick="revokeUserSessions(${u.id})">Revoke</button>
+                        <button class="btn btn-secondary" style="padding: 4px 8px; font-size: 11.5px;" onclick="openUserSessionsModal(${u.id}, '${escapeHtml(u.username)}')">Sessions</button>
                         ${u.username !== 'admin' ? `<button class="btn btn-danger" style="padding: 4px 8px; font-size: 11.5px;" onclick="deleteUser(${u.id}, '${escapeHtml(u.username)}')">Delete</button>` : ''}
                       </div>
                     </td>
@@ -233,10 +234,10 @@ async function handleCreateUserSubmit(e) {
       showToast({ title: 'User Created', message: `User '${username}' created successfully`, severity: 'SUCCESS' });
       loadUsers();
     } else {
-      alert('Error creating user: ' + data.error);
+      showToast(data.error || 'Error creating user', 'error');
     }
   } catch (err) {
-    alert('Server error: ' + err.message);
+    showToast('Server error: ' + err.message, 'error');
   }
 }
 
@@ -335,10 +336,10 @@ async function handleEditUserSubmit(e, userId) {
       showToast({ title: 'User Updated', message: 'User account updated successfully', severity: 'SUCCESS' });
       loadUsers();
     } else {
-      alert('Error: ' + data.error);
+      showToast(data.error || 'Failed to update user', 'error');
     }
   } catch (err) {
-    alert('Server error: ' + err.message);
+    showToast('Server error: ' + err.message, 'error');
   }
 }
 
@@ -376,11 +377,63 @@ async function handleResetPasswordSubmit(e, userId) {
     if (data.success) {
       closeModal();
       showToast({ title: 'Password Reset', message: 'Password updated and sessions revoked', severity: 'SUCCESS' });
+      loadUsers();
     } else {
-      alert('Error: ' + data.error);
+      showToast(data.error || 'Password reset failed', 'error');
     }
   } catch (err) {
-    alert('Server error: ' + err.message);
+    showToast('Server error: ' + err.message, 'error');
+  }
+}
+
+async function openUserSessionsModal(userId, username) {
+  openModal(`
+    <div class="modal-card" style="max-width: 620px; max-height: 85vh; overflow-y: auto;">
+      <div class="modal-header">
+        <h3>Login Sessions: @${escapeHtml(username)}</h3>
+        <button class="modal-close-btn" onclick="closeModal()">&times;</button>
+      </div>
+      <div id="admin-user-sessions-body" style="padding: 14px 0;">
+        <div style="color: var(--text-muted); font-size: 13px;">Loading sessions...</div>
+      </div>
+      <div class="modal-footer" style="display: flex; justify-content: space-between;">
+        <button class="btn btn-danger" onclick="revokeUserSessions(${userId})">Revoke All Active Sessions</button>
+        <button class="btn btn-secondary" onclick="closeModal()">Close</button>
+      </div>
+    </div>
+  `);
+
+  const bodyEl = document.getElementById('admin-user-sessions-body');
+  try {
+    const res = await fetchWithAuth(`${API_BASE}/admin/users/${userId}/sessions`);
+    const data = await res.json();
+    const sessions = data.sessions || [];
+    if (!bodyEl) return;
+    if (sessions.length === 0) {
+      bodyEl.innerHTML = `<div style="color: var(--text-muted); text-align:center; padding: 20px;">No login sessions recorded yet.</div>`;
+      return;
+    }
+    bodyEl.innerHTML = `
+      <div class="auth-sessions-list">
+        ${sessions.map(s => `
+          <div class="auth-session-row">
+            <div style="min-width:0; flex:1;">
+              <div style="font-size: 12.5px; font-weight: 600; color: #f8fafc;">
+                ${escapeHtml(s.ip_address || 'Unknown IP')}
+                <span class="status-badge ${s.is_revoked ? 'badge-offline' : 'badge-online'}" style="font-size: 9px; margin-left: 6px;">
+                  ${s.is_revoked ? 'REVOKED' : 'ACTIVE'}
+                </span>
+                ${s.is_current ? '<span class="status-badge badge-sync" style="font-size: 9px; margin-left: 4px;">CURRENT</span>' : ''}
+              </div>
+              <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">${escapeHtml(s.user_agent || 'Client')}</div>
+              <div style="font-size: 10.5px; color: #64748b; margin-top: 2px;">Token: <code>${escapeHtml(s.token_prefix || '')}</code> • Last active ${s.last_active_at ? timeAgo(s.last_active_at) : '--'}</div>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    `;
+  } catch (err) {
+    if (bodyEl) bodyEl.innerHTML = `<div style="color: var(--accent-red);">Failed to load sessions: ${escapeHtml(err.message)}</div>`;
   }
 }
 
@@ -391,9 +444,13 @@ async function revokeUserSessions(userId) {
     const data = await res.json();
     if (data.success) {
       showToast({ title: 'Sessions Revoked', message: 'All active sessions terminated', severity: 'INFO' });
+      closeModal();
+      loadUsers();
+    } else {
+      showToast(data.error || 'Failed to revoke sessions', 'error');
     }
   } catch (err) {
-    alert('Error: ' + err.message);
+    showToast('Error: ' + err.message, 'error');
   }
 }
 
@@ -406,10 +463,10 @@ async function deleteUser(userId, username) {
       showToast({ title: 'User Deleted', message: `User '${username}' removed`, severity: 'WARNING' });
       loadUsers();
     } else {
-      alert('Error: ' + data.error);
+      showToast(data.error || 'Delete failed', 'error');
     }
   } catch (err) {
-    alert('Error: ' + err.message);
+    showToast('Error: ' + err.message, 'error');
   }
 }
 
@@ -487,10 +544,10 @@ async function handleCreateScopeSubmit(e) {
       closeModal();
       loadUsers();
     } else {
-      alert('Error: ' + data.error);
+      showToast(data.error || 'Failed to create scope', 'error');
     }
   } catch (err) {
-    alert('Server error: ' + err.message);
+    showToast('Server error: ' + err.message, 'error');
   }
 }
 
@@ -504,10 +561,10 @@ async function deleteScope(scopeId) {
       closeModal();
       loadUsers();
     } else {
-      alert('Error: ' + data.error);
+      showToast(data.error || 'Failed to delete scope', 'error');
     }
   } catch (err) {
-    alert('Server error: ' + err.message);
+    showToast('Server error: ' + err.message, 'error');
   }
 }
 
@@ -554,24 +611,26 @@ export {
   openPermissionsModal,
   openResetPasswordModal,
   openScopesModal,
+  openUserSessionsModal,
   revokeUserSessions
 };
 
 if (typeof window !== 'undefined') {
   Object.assign(window, {
     deleteScope,
-  deleteUser,
-  handleCreateScopeSubmit,
-  handleCreateUserSubmit,
-  handleEditUserSubmit,
-  handleResetPasswordSubmit,
-  loadUsers,
-  openCreateUserModal,
-  openEditUserModal,
-  openPermissionsModal,
-  openResetPasswordModal,
-  openScopesModal,
-  revokeUserSessions
+    deleteUser,
+    handleCreateScopeSubmit,
+    handleCreateUserSubmit,
+    handleEditUserSubmit,
+    handleResetPasswordSubmit,
+    loadUsers,
+    openCreateUserModal,
+    openEditUserModal,
+    openPermissionsModal,
+    openResetPasswordModal,
+    openScopesModal,
+    openUserSessionsModal,
+    revokeUserSessions
   });
 }
 

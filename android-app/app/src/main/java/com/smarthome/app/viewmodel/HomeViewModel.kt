@@ -10,6 +10,7 @@ import com.smarthome.app.data.repository.SmartHomeRepository
 import com.smarthome.app.notifications.PowerNodeAlert
 import com.smarthome.app.service.SmartHomeMonitorService
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,6 +35,24 @@ class HomeViewModel(
 
     val usersState: StateFlow<List<UserRecordModel>> = repository.usersState
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val currentUser: StateFlow<UserInfo?> = repository.currentUser
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val authSessionState: StateFlow<AuthSessionState> = repository.authSessionState
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AuthSessionState.CHECKING)
+
+    val ownSessionsState: StateFlow<List<AuthSessionModel>> = repository.ownSessionsState
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val adminRolesState: StateFlow<List<RoleRecordModel>> = repository.adminRolesState
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val adminScopesState: StateFlow<List<UserScopeModel>> = repository.adminScopesState
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val forbiddenEvents: SharedFlow<String> = repository.forbiddenEvents
+    val sessionExpiredEvents: SharedFlow<String> = repository.sessionExpiredEvents
 
     val connectionProfile: StateFlow<ConnectionProfile> = repository.connectionProfile
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ConnectionProfile())
@@ -65,6 +84,27 @@ class HomeViewModel(
     val hierarchySyncBanner: StateFlow<String?> = repository.hierarchySyncBanner
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
+    val solarLiveState: StateFlow<SolarLiveSnapshot> = repository.solarLiveState
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SolarLiveSnapshot())
+
+    val solarBalanceState: StateFlow<SolarBalance> = repository.solarBalanceState
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SolarBalance())
+
+    val solarSettingsState: StateFlow<SolarSettings> = repository.solarSettingsState
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SolarSettings())
+
+    val solarProjectionState: StateFlow<SolarProjection> = repository.solarProjectionState
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SolarProjection())
+
+    val solarHourlyState: StateFlow<SolarHourlyResponse> = repository.solarHourlyState
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SolarHourlyResponse())
+
+    val solarDailyState: StateFlow<SolarDailyResponse> = repository.solarDailyState
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SolarDailyResponse())
+
+    val solarBillsState: StateFlow<List<UtilityBillRecord>> = repository.solarBillsState
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     private val _deviceFilter = MutableStateFlow("All")
     val deviceFilter: StateFlow<String> = _deviceFilter.asStateFlow()
 
@@ -85,19 +125,32 @@ class HomeViewModel(
     fun setDeviceSearchQuery(query: String) { _deviceSearchQuery.value = query }
     fun clearNodeActionResult() { _nodeActionResult.value = null }
 
+    private fun ensureCanControl(): Boolean {
+        val user = currentUser.value
+        if (user != null && !user.canControl) {
+            _nodeActionResult.value = "Read-only viewer account cannot switch devices"
+            return false
+        }
+        return true
+    }
+
     fun toggleRelay(nodeId: String, channelId: Int) {
+        if (!ensureCanControl()) return
         viewModelScope.launch { repository.toggleRelay(nodeId, channelId) }
     }
 
     fun batchRoom(room: String, state: Boolean) {
+        if (!ensureCanControl()) return
         viewModelScope.launch { repository.batchRoomRelays(room, state) }
     }
 
     fun setAllRelaysState(state: Boolean) {
+        if (!ensureCanControl()) return
         viewModelScope.launch { repository.setAllRelays(state) }
     }
 
     fun triggerQuickScene(sceneName: String) {
+        if (!ensureCanControl()) return
         viewModelScope.launch {
             when (sceneName.lowercase()) {
                 "all on" -> repository.setAllRelays(true)
@@ -373,5 +426,141 @@ class HomeViewModel(
 
     fun saveAlertThresholds(thresholds: AlertThresholds) {
         viewModelScope.launch { repository.saveAlertThresholds(thresholds) }
+    }
+
+    fun loadSolarBundle() {
+        viewModelScope.launch { repository.refreshSolarBundle() }
+    }
+
+    fun refreshSolarLive(forceRefresh: Boolean = true) {
+        viewModelScope.launch {
+            if (forceRefresh) _nodeActionResult.value = "Polling solar inverters..."
+            repository.refreshSolarLive(forceRefresh)
+            repository.refreshSolarCalculation()
+            if (forceRefresh) _nodeActionResult.value = "Solar telemetry updated"
+        }
+    }
+
+    fun loadSolarHourly() {
+        viewModelScope.launch { repository.refreshSolarHourly() }
+    }
+
+    fun loadSolarDaily(days: Int = 30) {
+        viewModelScope.launch { repository.refreshSolarDaily(days) }
+    }
+
+    fun loadSolarBillsAndCalc() {
+        viewModelScope.launch {
+            repository.refreshSolarCalculation()
+            repository.refreshSolarBills()
+        }
+    }
+
+    fun saveSolarCalculation(req: SolarCalculateRequest) {
+        viewModelScope.launch {
+            _nodeActionResult.value = repository.saveSolarCalculation(req)
+        }
+    }
+
+    fun createSolarBill(req: CreateUtilityBillRequest) {
+        viewModelScope.launch {
+            _nodeActionResult.value = repository.createSolarBill(req)
+        }
+    }
+
+    fun deleteSolarBill(id: Long) {
+        viewModelScope.launch {
+            _nodeActionResult.value = repository.deleteSolarBill(id)
+        }
+    }
+
+    // ==================== Phase 9: Auth, Sessions & RBAC Actions ====================
+
+    fun validateSession() {
+        viewModelScope.launch { repository.validateSession() }
+    }
+
+    suspend fun login(username: String, password: String, rememberMe: Boolean): Pair<Boolean, String> {
+        return repository.login(username, password, rememberMe)
+    }
+
+    fun logout() {
+        viewModelScope.launch { repository.logout() }
+    }
+
+    suspend fun updateOwnProfile(fullName: String, email: String): Pair<Boolean, String> {
+        val res = repository.updateOwnProfile(fullName, email)
+        _nodeActionResult.value = res.second
+        return res
+    }
+
+    suspend fun changeOwnPassword(oldPassword: String, newPassword: String): Pair<Boolean, String> {
+        val res = repository.changeOwnPassword(oldPassword, newPassword)
+        _nodeActionResult.value = res.second
+        return res
+    }
+
+    fun refreshOwnSessions() {
+        viewModelScope.launch { repository.refreshOwnSessions() }
+    }
+
+    fun revokeOtherOwnSessions() {
+        viewModelScope.launch {
+            _nodeActionResult.value = repository.revokeOtherOwnSessions()
+        }
+    }
+
+    fun refreshAdminDirectory() {
+        viewModelScope.launch {
+            repository.refreshUsers()
+            repository.refreshAdminRoles()
+            repository.refreshAdminScopes()
+        }
+    }
+
+    suspend fun createAdminUser(request: AdminCreateUserRequest): Pair<Boolean, String> {
+        val res = repository.createAdminUser(request)
+        _nodeActionResult.value = res.second
+        return res
+    }
+
+    suspend fun updateAdminUser(userId: String, request: AdminUpdateUserRequest): Pair<Boolean, String> {
+        val res = repository.updateAdminUser(userId, request)
+        _nodeActionResult.value = res.second
+        return res
+    }
+
+    fun deleteAdminUser(userId: String) {
+        viewModelScope.launch {
+            _nodeActionResult.value = repository.deleteAdminUser(userId).second
+        }
+    }
+
+    suspend fun resetAdminUserPassword(userId: String, newPassword: String): Pair<Boolean, String> {
+        val res = repository.resetAdminUserPassword(userId, newPassword)
+        _nodeActionResult.value = res.second
+        return res
+    }
+
+    suspend fun fetchAdminUserSessions(userId: String): List<AuthSessionModel> {
+        return repository.fetchAdminUserSessions(userId)
+    }
+
+    fun revokeAdminUserSessions(userId: String) {
+        viewModelScope.launch {
+            _nodeActionResult.value = repository.revokeAdminUserSessions(userId).second
+        }
+    }
+
+    suspend fun createAdminScope(scopeType: String, identifier: String, name: String, description: String = ""): Pair<Boolean, String> {
+        val res = repository.createAdminScope(scopeType, identifier, name, description)
+        _nodeActionResult.value = res.second
+        return res
+    }
+
+    fun deleteAdminScope(scopeId: Int) {
+        viewModelScope.launch {
+            _nodeActionResult.value = repository.deleteAdminScope(scopeId).second
+        }
     }
 }

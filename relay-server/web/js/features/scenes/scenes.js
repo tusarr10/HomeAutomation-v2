@@ -50,20 +50,23 @@ export function renderScenesView() {
   if (!container) return;
 
   const actuators = cachedScenesRelays.filter(r => !isSensorChannel(r));
+  const canEdit = typeof window.canUserEditOrManage === 'function' ? window.canUserEditOrManage() : true;
 
   container.innerHTML = `
     <div class="scenes-view-wrap">
       <div class="devices-topbar-actions">
         <div>
           <h2 style="font-size: 19px; font-weight: 700; color: #ffffff; margin: 0;">✨ Smart Home Scenes</h2>
-          <p style="font-size: 12px; color: #94a3b8; margin: 3px 0 0 0;">One-tap presets, timed delays, relay triggers, and sensor actions</p>
+          <p style="font-size: 12px; color: #94a3b8; margin: 3px 0 0 0;">${canEdit ? 'One-tap presets, timed delays, relay triggers, and sensor actions' : 'One-tap room & whole-home scenes ready to play'}</p>
         </div>
-        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-          <button class="btn btn-secondary" onclick="switchView('tasks')">${renderUiSvg('tasks', 14)} Pending Tasks</button>
-          <button class="btn-add-primary" onclick="window.openCreateGlobalSceneModal()">
-            <span>+ Create Timed Scene</span>
-          </button>
-        </div>
+        ${canEdit ? `
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button class="btn btn-secondary" onclick="switchView('tasks')">${renderUiSvg('tasks', 14)} Pending Tasks</button>
+            <button class="btn-add-primary" onclick="window.openCreateGlobalSceneModal()">
+              <span>+ Create Timed Scene</span>
+            </button>
+          </div>
+        ` : ''}
       </div>
 
       <!-- Whole-Home Quick Presets -->
@@ -108,7 +111,7 @@ export function renderScenesView() {
               <div class="sc-card-desc">${escapeHtml(sc.description || `${actCount} switch actions configured`)}</div>
               <div class="sc-card-actions">
                 <button class="sc-run-btn" onclick="window.triggerSavedScene(${sc.id})">▶ Activate</button>
-                <button class="action-btn delete-btn" title="Delete Scene" onclick="window.deleteSavedScene(${sc.id})">🗑️</button>
+                ${canEdit ? `<button class="action-btn delete-btn" title="Delete Scene" onclick="window.deleteSavedScene(${sc.id})">🗑️</button>` : ''}
               </div>
             </div>
           `;
